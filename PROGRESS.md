@@ -1,0 +1,23 @@
+# Phase 0 progress and handoff
+
+## Baseline
+
+Workspace attachment SplatVR Studio Requirements & Implementation Guide v1.2, 24 pages. SHA-256 c093a4c4c2325fe02d506b25ea6edc3b8e1c6c634bbce4b6010d246c4e1c2366. The attachment remains under the parent workspace's .codex-attachments directory. The cover identifies v1.2 and running headers show v1.1. Use the supplied document and its stable FR/NFR/AT references.
+
+Topic branch phase-0. Follow [AGENTS.md](AGENTS.md), [README.md](README.md) and [BACKLOG.md](BACKLOG.md). The checkout is local. The Windows Actions workflow is configured. A hosted run has no evidence because this repository has no remote.
+
+## Verified locally
+
+- Windows 11 x64 CPython 3.11.9 toolchain, locked development tooling and pinned FFmpeg. scripts/verify.ps1 passed every applicable mandatory gate; there is no database. Coverage gate reported 89.02% with branch measurement. Detailed logs and machine-readable report are in .verify/.
+- MP4 and MOV import via the CLI, including source copy, SHA-256, metadata, relative manifest, rotation, rejection of bad or missing media, no partial project publication and preservation on duplicate/collision. There is a local doctor command.
+- ES-REVIEW: APPROVE — independent review session /root/review. Verified fixes for alternate data streams, UNC/reparse traversal, local executable discovery and locked wheel development workflows.
+- ES-QA: PASS — independent session /root/qa, installed wheel with real pinned FFmpeg. Verified Unicode and spaced names, rotation, missing dependency, corrupt or disguised media, concurrent import, real NTFS ADS and junction rejection, and trusted FFprobe path discovery. Independent QA evidence and runner are at %TEMP%\splatvr-qa-recheck-f6623182.
+- Clean wheel builds were byte-identical; SHA-256 fdbbf22089224fc9c5796f2ea1f2edd724cb1bc2b26665fc7dbba63a70a71046. Wheel at .verify/dist/splatvr_studio-0.1.0-py3-none-any.whl. The build stages a clean source tree to avoid stale setuptools artifacts. The final wheel was installed with pip --no-index --no-deps in a fresh venv and passed the independent QA runner again. Rerun log at %TEMP%\splatvr-final-wheel-393ed442\qa-output.txt.
+- Unmodified OOOSplat headless Windows pipeline completed on a known multi-view dataset encoded to MP4. COLMAP registered 48/48 frames; OOOBrush generated 272,588 splats; independent COLMAP conversion yielded 9,603 genuine sparse RGB points. Both PLYs passed structural and finite-coordinate checks. Reproduction, hashes and local evidence paths are in [the reconstruction report](docs/RECONSTRUCTION-EVIDENCE.md).
+
+## Resume here
+
+1. Finish POC-01 with an original moving phone capture and real desktop preview. Collect a moving stitched ERP capture for POC-02 and record timestamp-linked pose evidence. The Phase 0 tool does not expose a reconstruction command; use the pinned upstream CLI.
+2. Complete the paired-export adapter contract and confirm frame alignment. The existing COLMAP converter proved sparse SfM provenance on one fixture. The product export flow, phone/360 dual export and render compatibility still need acceptance tests.
+3. Pin a compatible Godot/GDGS pair and exercise an attached HTC Vive. SteamVR OpenXR runtime is installed. No attached Vive was detected. Use a real viewer-only station for air-gap and portability tests. See [risks](docs/RISKS.md).
+4. Run the hosted workflow once a repository remote is available. A build wheel and local engine setup exist; offline installer, installer license inventory and network-isolation checks are open. Do not claim MVP acceptance or enable deferred AI/Unity work.
