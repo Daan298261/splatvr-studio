@@ -1,0 +1,50 @@
+# LingBot-Map Windows investigation
+
+Run date 2026-11-23. This is the separately tracked LING-01 investigation. [Decision and integration gates](adr/0003-evaluate-lingbot-map.md)
+
+## Inputs and configuration
+
+- The input was the same 8-second 48-view South Building photo sequence encoded as 1280×960 MP4 used by the [original OOOSplat run](RECONSTRUCTION-EVIDENCE.md). Video SHA-256 e1da8b1670964f9483cbc249455352083a84f5ba92ae54ce15bce31f48e9ce29. LingBot used the 48 JPEG frames emitted by OOOSplat in work/frames, in lexicographic frame order. Independent SHA-256 comparison matched every frame against the earlier COLMAP input and the profiled rerun. Its upstream crop pipeline produced 518×392 RGB frames. This is one reference fixture made from photographs. Original phone footage, native ERP and difficult low-texture recordings remain untested.
+- Windows 11 x64, RTX 5070 Ti with 16 GB, compute capability 12.0 and driver 610.88. The system Python's Torch 2.6.0 was CPU-only. A separate installed Python 3.11 environment supplied CUDA-enabled Torch 2.11.0+cu128. Torchvision 0.26.0+cu128 and opencv-python-headless 4.12.0.88 were installed in a temporary dependency folder. Other resolved versions were NumPy 2.4.6, Pillow 12.3.0, einops 0.8.2, safetensors 0.8.0, SciPy 1.17.1, tqdm 4.70.0, huggingface-hub 0.36.2 and requests 2.34.2. This records the measured environment. A complete transitive wheelhouse was outside the executable test.
+- LingBot source was pinned to b9dd1b1de535e6d36e777fb42b8433c781bfd783. The publisher's balanced lingbot-map.pt at model revision e8984048a940fbdfa19909f8cc0c0ad834c1ee5a was 4,632,303,465 bytes. Verified SHA-256 ee665103348e07e6b826d529b8e61de8f413d5432a4f2e84970d6c8fd2e1cd72. [Pinned source](https://github.com/Robbyant/lingbot-map/tree/b9dd1b1de535e6d36e777fb42b8433c781bfd783) · [Pinned publisher model files](https://huggingface.co/robbyant/lingbot-map/tree/e8984048a940fbdfa19909f8cc0c0ad834c1ee5a)
+- Provisioning fetched the checkpoint into RAM to stay within available disk space. Python socket connects and DNS resolution were blocked after provisioning and before model construction, with HF_HUB_OFFLINE=1. The headless runner loaded all keys strictly from the verified checkpoint with torch.load(weights_only=True) on CPU, then moved the model to CUDA. No FlashInfer, sky segmentation, viewer or compiler was used. This tests headless local inference after staging. Clean disconnected installation and OS-level egress capture remain open.
+- Standard cache used 8 scale frames, a 64-frame sliding window and every frame as a keyframe. All LingBot runs used SDPA, CPU-resident inputs and output offload, BF16 aggregator, FP32 heads and 4 camera refinement iterations. The scale-only trial passed 2 scale frames to inference on the same 8-anchor cache model. The separate lower-memory configuration sets both model and inference to 2 scale frames, a 12-frame window and a keyframe every 4 frames.
+
+## Geometry and pose measurements
+
+Matched cameras by exact image name with the original COLMAP model. Fit one orientation-preserving Sim(3) using all corresponding camera centers. Normalize position and nearest-neighbor distances by the diameter of the reference camera path. The camera metrics measure agreement with COLMAP and the relative-rotation metric captures adjacent-view stability. The geometry metric is the distance from each original SfM point to its nearest aligned predicted point. This one-way metric reports agreement at sparse observed locations and is sensitive to prediction density. The COLMAP rerun row applies the same analysis to two conventional reconstructions to show baseline repeatability. It provides neither independent surface accuracy nor completeness. No ground-truth trajectory or independent depth was available.
+
+| Configuration | Position RMSE | Adjacent rotation median / p95 | SfM-to-cloud median / p90 | XYZ/RGB vertices |
+|---|---:|---:|---:|---:|
+| COLMAP rerun vs. original COLMAP | 0.037% | 0.017° / 0.059° | 0.029% / 0.078% | 9,119 |
+| SDPA bounded cache 2/12/4 | 1.081% | 0.790° / 1.711° | 0.221% / 0.507% | 86,369 |
+| SDPA standard 8/64/1 | 0.683% | 0.531° / 1.483° | 0.308% / 0.718% | 88,086 |
+| SDPA scale-only 2/64/1, original anchor cache | 0.675% | 0.583° / 1.443° | 0.308% / 0.547% | 87,307 |
+
+Clouds use upstream depth unprojection through the corresponding W2C and K, matched RGB samples, a 10-pixel stride, finite/positive depth and confidence ≥1.5. The filter did not fuse overlapping surfaces or calibrate confidence. Binary little-endian PLY files contain ordinary float XYZ and uchar RGB. The standard 88,086-point cloud SHA-256 is 6f9a217f57d5b95c63358c9a030dc05f431e7c85304a617e53146d224ea8dfa3. Both scale-only runs produced the identical 87,307-point PLY SHA-256 ea5a47b87a8e796a739d4542650ee4e3b4eaa713ceecf536e64afe17ab9dd3ad. Both bounded-cache runs produced the same 86,369-point PLY SHA-256 92ac6e74f7d08b4b6846d8bbeb7ef184b841a02ed33608d087a401e7dffcacfc. Independent artifact checks confirmed complete rows, finite XYZ and proper camera rotations. Keep these files identified as learned predictions alongside the original 9,603-point track-based SfM export.
+
+## Runtime and memory
+
+| Configuration | Measured stage | Elapsed | Observed peak memory |
+|---|---|---:|---:|
+| OOOSplat/COLMAP profiled rerun | Process start through first training-stage event | 45.72 s | 1,903 MiB sampled device-wide |
+| OOOSplat/COLMAP/Brush profiled rerun | Full pipeline, 8,000 Brush steps | 111.77 s wall clock | 1,903 MiB sampled device-wide |
+| LingBot SDPA bounded cache | Two 48-frame inference runs | 5.98 / 4.98 s | 5.12 / 6.84 GiB and 5.12 / 6.89 GiB PyTorch; 8,071 / 7,739 MiB sampled device-wide |
+| LingBot SDPA standard | 48-frame inference | 27.32 s | 10.01 / 23.39 GiB PyTorch |
+| LingBot SDPA scale-only | Two 48-frame inference runs | 83.07 / 92.44 s | 10.00 / 26.61 GiB and 10.00 / 26.76 GiB PyTorch |
+
+The bounded-cache run also spent 5.71 s on model setup with weights staged in RAM and 0.19 s on preprocessing. The original standard/scale-only setup took 6.60 s plus 0.19 s of preprocessing. The profiled COLMAP run began with 788 MiB of device-wide VRAM in use. The baseline and bounded-cache peaks include desktop activity and were sampled roughly every 250 ms plus query overhead. PyTorch values report allocated / reserved memory. These inference timings exclude provisioning, model setup, export and Gaussian training. PyTorch allocated and reserved counters are distinct from physical device-resident VRAM. Windows reported allocator expandable-segment support was unavailable for this stack. Some allocator reservations exceeded the physical 16 GB card, and the scale-only runs slowed sharply late in the sequence. A device-wide spot reading during the third inference showed 15,122 MiB used and 874 MiB free. This is a spot reading without process attribution. Reducing only the number of scale input frames did not fix the observed memory pressure.
+
+## Brush handoff
+
+Converted matching resized images, per-frame K, and W2C poses into a Nerfstudio transforms.json with OpenGL C2W matrices and a plain RGB point seed. The pinned OOOBrush CLI loaded 48 training views and initialized from 86,369 learned XYZ/RGB points. Both bounded-cache point files were byte-identical; the trainer log confirms the selected seed. It ran 64 iterations on Vulkan and exported 86,369 Gaussian splats. The 20,384,703-byte PLY had correct Gaussian fields, a complete payload and finite values throughout. SHA-256 4e430793e0d7dac5421ebf9caeeefc375b8af8e724c382d133900651d2a14cc1. The 0.66 s training loop is an interoperability smoke test with zero evaluation views. It is incomparable to the 8,000-step baseline as a scene-quality or end-to-end performance result.
+
+## Reproduction and artifacts
+
+Use local paths and a fresh output directory. Keep COLMAP, the learned backend and Brush sequential so VRAM measurements stay interpretable. The subject video, reference model and original frame folders are described in the [original Windows evidence](RECONSTRUCTION-EVIDENCE.md). Convert the original model to TXT with COLMAP model_converter to compute matching-camera and SfM agreement. The local investigation directory is %TEMP%\splatvr-lingbot-run. It contains benchmark.py, benchmark-low.py, compare.py, baseline.py, logs and the measured camera/PLY outputs. The upstream checkout is %TEMP%\splatvr-lingbot-audit.
+
+To rerun with staged assets, use the audited CUDA Python environment or an equivalent offline wheelhouse. Put the pinned source and optional local wheel staging directory on PYTHONPATH. Pass a local verified checkpoint via --checkpoint to the experimental runner. Check the camera and export artifacts independently, and compare resource use with the same fixture and an otherwise idle target. The scratch scripts are research tools. No LingBot runtime dependency, model, downloader or adapter was added to the application.
+
+To repeat the trainer handoff, run the comparison script on results-low to write transforms.json and call the pinned OOOBrush CLI with --total-train-iters 64 --export-every 64 --export-name hybrid.ply --max-splats 150000 against that folder and a separate --export-path. Baseline logs are baseline.log, baseline-metrics.json, baseline-gpu.csv and baseline-agreement.json. The independent check produced qa_independent.jsonl and qa_independent_low.jsonl. Brush logs are in hybrid-verified.log and its exported file in hybrid-ply-verified/hybrid.ply.
+
+ES-REVIEW APPROVE for ADR 0003 by independent session /root/lingbot_review. ES-QA PASS by independent session /root/lingbot_qa scoped to checkpoint provenance, matched frames, poses, PLYs and agreement calculations. The baseline and LingBot artifacts establish interoperability and a short-fixture speed advantage for the bounded cache. The camera agreement is weaker than COLMAP's repeatability, and absolute quality, long sequence reliability, native 360°, and full air-gap installation remain unverified.\

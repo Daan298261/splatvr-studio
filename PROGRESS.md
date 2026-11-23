@@ -15,6 +15,10 @@ Topic branch phase-0. Follow [AGENTS.md](AGENTS.md), [README.md](README.md) and 
 - The verifier passed again in a fresh local checkout using the archived FFmpeg ZIP. Its wheel matched the main workspace build byte for byte (tracked LF line endings). SHA-256 f876ff64f59d1c553b192ccd06000fcdc5d1dc3cbd8b77006ba272fa506cc314. Fresh-checkout report at %TEMP%\splatvr-clean-checkout-f935c2a3\.verify\report.json. Wheel at .verify/dist/splatvr_studio-0.1.0-py3-none-any.whl. The build stages a clean source tree to avoid stale setuptools artifacts. The final wheel was installed with pip --no-index --no-deps in a separate venv and passed the independent QA runner again. Rerun log at %TEMP%\splatvr-final-wheel-bac028d2\qa-output.txt.
 - Unmodified OOOSplat headless Windows pipeline completed on a known multi-view dataset encoded to MP4. COLMAP registered 48/48 frames; OOOBrush generated 272,588 splats; independent COLMAP conversion yielded 9,603 genuine sparse RGB points. Both PLYs passed structural and finite-coordinate checks. Reproduction, hashes and local evidence paths are in [the reconstruction report](docs/RECONSTRUCTION-EVIDENCE.md).
 
+## Separate investigation — LingBot-Map
+
+LING-01 is complete. The pinned headless model ran on Windows SDPA with the same 48 fixture frames. Two bounded-cache runs took 4.98–5.98 s of inference at up to 8,071 MiB sampled device-wide. Each produced 86,369 predicted RGB points. The pinned Brush trainer consumed the converted cameras and point seed and exported a structurally valid Gaussian PLY. The same fixture's COLMAP rerun was more consistent with the original COLMAP pose and geometry results. Keep OOOSplat primary. LING-02 records the optional follow-up and its separate 360°, quality, air-gap and checkpoint redistribution gates. [ADR](docs/adr/0003-evaluate-lingbot-map.md) · [Evidence](docs/LINGBOT-MAP-EVIDENCE.md)
+
 ## Resume here
 
 1. Finish POC-01 with an original moving phone capture and real desktop preview. Collect a moving stitched ERP capture for POC-02 and record timestamp-linked pose evidence. The Phase 0 tool does not expose a reconstruction command; use the pinned upstream CLI.
