@@ -1,0 +1,79 @@
+# Mandatory quality gates (engineering-standards v1.0.2).
+# Every one of the 15 mandatory gates must stay declared. Allowed statuses:
+#   required        -> 'run' is executed; non-zero exit fails verify
+#   not_applicable  -> needs a reason (>= 15 chars)
+#   waived          -> needs reason + owner + expires (<= 120 days); never for secret_scan/static_analysis
+# Add project gates under [gates.extra.<id>]. "{python}" = the interpreter running es_verify.
+
+[project]
+name = "splatvr-studio"
+profile = "python"
+standards_version = "1.0.2"
+
+[gates.install]
+status = "required"
+run = [["{python}", "-m", "pip", "install", "--disable-pip-version-check", "-q", "-r", "requirements.lock", "-r", "requirements-dev.lock"],
+       ["{python}", "-m", "pip", "install", "--disable-pip-version-check", "-q", "--no-deps", "--no-build-isolation", "-e", "."]]
+
+[gates.format]
+status = "required"
+run = ["{python}", "-m", "ruff", "format", "--check", "."]
+
+[gates.lint]
+status = "required"
+run = ["{python}", "-m", "ruff", "check", "."]
+
+[gates.static_analysis]
+status = "required"
+run = ["{python}", "scripts/quality/es_stubs.py"]
+
+[gates.typecheck]
+status = "required"
+run = ["{python}", "-m", "mypy"]
+
+# Coverage includes the real FFprobe integrations.
+[gates.unit_tests]
+status = "required"
+run = ["{python}", "-m", "pytest", "tests/unit", "tests/integration", "--cov", "--cov-branch", "--cov-report=term-missing",
+       "--cov-report=xml:.verify/coverage.xml", "--cov-fail-under=85"]
+
+[gates.integration_tests]
+status = "required"
+run = ["{python}", "-m", "pytest", "tests/integration"]
+
+[gates.contract_tests]
+status = "required"
+run = ["{python}", "-m", "pytest", "tests/contract"]
+
+[gates.db_migrations]
+status = "not_applicable"
+reason = "No database yet. Switch to required (alembic upgrade/downgrade round-trip on a temp DB) when a schema is added."
+
+[gates.build]
+status = "required"
+run = ["{python}", "scripts/build_wheel.py", "--outdir", ".verify/dist"]
+
+[gates.startup]
+status = "required"
+run = ["{python}", "-m", "splatvr_studio", "--help"]
+timeout = 120
+
+[gates.health_checks]
+status = "required"
+run = ["{python}", "-m", "splatvr_studio", "doctor"]
+timeout = 120
+
+[gates.e2e_tests]
+status = "required"
+run = ["{python}", "-m", "pytest", "tests/e2e"]
+timeout = 300
+
+[gates.dependency_scan]
+status = "required"
+run = ["{python}", "-m", "pip_audit", "--strict", "--progress-spinner", "off", "--no-deps", "--disable-pip",
+       "-r", "requirements.lock", "-r", "requirements-dev.lock"]
+timeout = 600
+
+[gates.secret_scan]
+status = "required"
+run = ["{python}", "scripts/quality/es_secrets.py"]

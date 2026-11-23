@@ -1,0 +1,20 @@
+# SplatVR Studio
+
+Phase 0 Windows groundwork for offline video-to-splat reconstruction. See [progress](PROGRESS.md), [backlog](BACKLOG.md), [architecture](docs/ARCHITECTURE.md) and [upstream audit](docs/UPSTREAM.md).
+
+## Windows setup
+
+Use Windows 11 x64, Git, PowerShell 7 and CPython 3.11.9. The setup script checks the same pinned FFmpeg ZIP used by CI. Pass -Archive to provision from an existing local ZIP. Build-time tooling installation and dependency auditing use the network.
+
+~~~powershell
+$bin = ./scripts/setup-ffmpeg.ps1
+$env:Path = "$bin;$env:Path"
+./scripts/verify.ps1
+./scripts/build.ps1
+./.venv/Scripts/python.exe -m splatvr_studio doctor
+./.venv/Scripts/python.exe -m splatvr_studio import 'D:\Media\clip.mov' 'D:\Projects\Example'
+~~~
+
+The destination must be new and its parent must already exist. Import copies the source to source/ and writes its metadata and SHA-256 to project.json. The wheel lands in .verify/dist. It can be installed with pip --no-index --no-deps using an existing Python environment. Put pinned FFprobe on PATH or set SPLATVR_FFPROBE to its trusted local executable path.
+
+For the independent upstream checkout use Node 24.14.0, the upstream Rust 1.100.0 x64 MSVC pin, Visual Studio 2022 C++ Build Tools/Windows SDK, and current local NVIDIA drivers. WebView2 is needed for desktop work. Run ./scripts/audit-ooosplat.ps1 -Upstream <checkout> -PrepareEngines. Provisioning may download engines.

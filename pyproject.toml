@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools==84.2.1", "wheel==0.48.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "splatvr-studio"
+version = "0.1.0"
+description = "Offline Windows reconstruction groundwork"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+splatvr-studio = "splatvr_studio.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = [".verify", ".venv", "scripts/quality"]
+
+[tool.ruff.lint]
+# E/F/W core, I imports, B bugbear, S security (bandit), BLE blind except, UP pyupgrade,
+# PGH (no blanket type: ignore / noqa), RUF, T20 (no print in library code), SIM, PL subset.
+select = ["E", "F", "W", "I", "B", "S", "BLE", "UP", "PGH", "RUF", "T20", "SIM", "PLE", "PLW", "TRY"]
+ignore = ["TRY003", "TRY400"]  # TRY400: config errors are logged without traceback on purpose
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S603", "S607", "S310", "T20", "PLW1510"]
+"scripts/**" = ["T20", "S603", "S310"]
+
+[tool.mypy]
+strict = true
+python_version = "3.11"
+mypy_path = "src"
+files = ["src", "tests"]
+
+[tool.pytest.ini_options]
+addopts = "-ra --strict-markers --strict-config"
+testpaths = ["tests"]
+pythonpath = ["src"]
+xfail_strict = true
+filterwarnings = ["error"]
+
+[tool.coverage.run]
+branch = true
+source = ["splatvr_studio"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
