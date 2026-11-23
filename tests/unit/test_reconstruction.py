@@ -1,0 +1,98 @@
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from splatvr_studio.reconstruction import project_source, read_native_result
+
+
+def test_source_is_local_and_matches_manifest(tmp_path: Path) -> None:
+    source = tmp_path / "source" / "clip.mp4"
+    source.parent.mkdir()
+    source.write_bytes(b"source")
+    manifest = tmp_path / "project.json"
+    source_entry = {
+        "type": "video",
+        "relativePath": "source/clip.mp4",
+        "sha256": hashlib.sha256(b"source").hexdigest(),
+    }
+    entry = {"schemaVersion": 1, "source": source_entry}
+    manifest.write_text(json.dumps(entry), encoding="utf-8")
+    assert project_source(tmp_path) == (source, source_entry["sha256"])
+    source.write_bytes(b"edited")
+    with pytest.raises(ValueError, match="checksum"):
+        project_source(tmp_path)
+    source_entry["relativePath"] = "source/../../outside.mp4"
+    manifest.write_text(json.dumps(entry), encoding="utf-8")
+    with pytest.raises(ValueError, match="relative"):
+        project_source(tmp_path)
+
+
+def test_reads_native_summary_and_checks_scope(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    run.mkdir()
+    log = tmp_path / "native.log"
+    report = {
+        "projectPath": str(run),
+        "inputImages": 430,
+        "registeredImages": 61,
+        "splatCount": 129577,
+        "points3d": 3388,
+        "durationMs": 183064,
+        "warning": None,
+    }
+    log.write_text("66% Training\n" + json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    result = read_native_result(log, tmp_path)
+    assert result.run == run
+    assert result.registered_images == 61
+    assert result.limited_coverage
+    assert result.registered_ratio == 61 / 430
+    report["projectPath"] = str(tmp_path.parent)
+    log.write_text(json.dumps(report), encoding="utf-8")
+    with pytest.raises(ValueError, match="job"):
+        read_native_result(log, tmp_path)
+    report["projectPath"] = str(run)
+    report["registeredImages"] = 431
+    log.write_text(json.dumps(report), encoding="utf-8")
+    with pytest.raises(ValueError, match="registered"):
+        read_native_result(log, tmp_path)
+    log.write_text("No successful result", encoding="utf-8")
+    with pytest.raises(ValueError, match="summary"):
+        read_native_result(log, tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("manifest", "message"),
+    [
+        ([], "version 1"),
+        ({"schemaVersion": 2}, "version 1"),
+        ({"schemaVersion": 1, "source": {"type": "images"}}, "phone video"),
+        ({"schemaVersion": 1, "source": {"type": "video"}}, "relative source path"),
+        (
+            {"schemaVersion": 1, "source": {"type": "video", "relativePath": "source/a.mp4"}},
+            "missing",
+        ),
+    ],
+)
+def test_rejects_projects_before_launch(tmp_path: Path, manifest: object, message: str) -> None:
+    (tmp_path / "project.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises((ValueError, TypeError), match=message):
+        project_source(tmp_path)
+
+
+def test_rejects_relative_and_malformed_native_results(tmp_path: Path) -> None:
+    log = tmp_path / "native.log"
+    for report, message in [
+        ({}, "invalid reconstruction summary"),
+        ({"projectPath": "a relative project"}, "relative job path"),
+        ({"projectPath": str(tmp_path / "missing")}, "outside"),
+    ]:
+        log.write_text(json.dumps(report), encoding="utf-8")
+        with pytest.raises((TypeError, ValueError), match=message):
+            read_native_result(log, tmp_path)
+    run = tmp_path / "native"
+    run.mkdir()
+    log.write_text(json.dumps({"projectPath": str(run), "inputImages": True}), encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid reconstruction counts"):
+        read_native_result(log, tmp_path)

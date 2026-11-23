@@ -23,9 +23,13 @@ LING-01 is complete. The pinned headless model ran on Windows SDPA with the same
 
 The supplied original phone recording ran through the pinned native Windows chain, distinct PLY exports, and a local desktop browser preview. The full input registered 61 of 430 candidate views, all within two short passages. It produced 129,577 Gaussian splats and 3,388 genuine COLMAP sparse points. The narrower diagnostic segment registered 44 of 153 views and produced its own paired outputs. New development scripts collect validated artifacts and bundle local preview HTML. [Metrics, limits and reproduction](docs/PHONE-POC.md)
 
+## Local reconstruction command
+
+The development command runs the verified OOOSplat pipeline using an imported perspective project and publishes validated scene and sparse PLYs with a versioned per-run report. Reports distinguish registration coverage from completed artifact generation. The import manifest stays immutable. The previous results survive interrupted, failed and retried runs. [Usage and output contract](docs/LOCAL-WORKFLOW.md)
+
 ## Resume here
 
-1. Collect a moving stitched ERP capture for POC-02 and record timestamp-linked pose evidence. Raise coverage on representative perspective recordings before adopting a default sampling policy. Use the pinned upstream CLI for reconstruction and the development scripts for output collection and preview.
+1. Collect a moving stitched ERP capture for POC-02 and record timestamp-linked pose evidence. Raise coverage on representative perspective recordings before adopting a default sampling policy. Use the [local reconstruction command](docs/LOCAL-WORKFLOW.md) for perspective projects and the proof-of-concept procedure for desktop preview.
 2. Complete the product paired-export adapter and validate frame alignment across capture models. The fixture and original phone runs verified genuine sparse SfM export and the phone model opened in the browser preview. The product export flow and 360 paired export remain open.
 3. Pin a compatible Godot/GDGS pair and exercise an attached HTC Vive. SteamVR OpenXR runtime is installed. No attached Vive was detected. Use a real viewer-only station for air-gap and portability tests. See [risks](docs/RISKS.md).
 4. Run the hosted workflow once a repository remote is available. A build wheel and local engine setup exist; offline installer, installer license inventory and network-isolation checks are open. Do not claim MVP acceptance or enable deferred AI/Unity work.

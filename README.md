@@ -4,6 +4,8 @@ Phase 0 Windows groundwork for offline video-to-splat reconstruction. See [progr
 
 The [phone proof of concept](docs/PHONE-POC.md) documents real capture reconstruction, paired export and a self-contained desktop preview.
 
+Use the [local reconstruction workflow](docs/LOCAL-WORKFLOW.md) to turn an imported phone project into paired PLYs and a coverage report.
+
 ## Windows setup
 
 Use Windows 11 x64, Git, PowerShell 7 and CPython 3.11.9. The setup script checks the same pinned FFmpeg ZIP used by CI. Pass -Archive to provision from an existing local ZIP. Build-time tooling installation and dependency auditing use the network.

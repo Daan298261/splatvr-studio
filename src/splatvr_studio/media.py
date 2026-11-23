@@ -45,11 +45,11 @@ def ffprobe_executable() -> str:
     raise FileNotFoundError("FFprobe is required. See the Windows setup instructions.")
 
 
-def probe_video(path: Path) -> VideoMetadata:
+def probe_video(path: Path, *, executable: str | None = None) -> VideoMetadata:
     # The source is a local staged copy. Restrict both protocol and demuxer,
     # and prevent MOV external data references from resolving.
     args = [
-        ffprobe_executable(),
+        executable or ffprobe_executable(),
         "-v",
         "error",
         "-protocol_whitelist",
