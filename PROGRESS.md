@@ -19,9 +19,13 @@ Topic branch phase-0. Follow [AGENTS.md](AGENTS.md), [README.md](README.md) and 
 
 LING-01 is complete. The pinned headless model ran on Windows SDPA with the same 48 fixture frames. Two bounded-cache runs took 4.98–5.98 s of inference at up to 8,071 MiB sampled device-wide. Each produced 86,369 predicted RGB points. The pinned Brush trainer consumed the converted cameras and point seed and exported a structurally valid Gaussian PLY. The same fixture's COLMAP rerun was more consistent with the original COLMAP pose and geometry results. Keep OOOSplat primary. LING-02 records the optional follow-up and its separate 360°, quality, air-gap and checkpoint redistribution gates. [ADR](docs/adr/0003-evaluate-lingbot-map.md) · [Evidence](docs/LINGBOT-MAP-EVIDENCE.md)
 
+## Phone proof of concept
+
+The supplied original phone recording ran through the pinned native Windows chain, distinct PLY exports, and a local desktop browser preview. The full input registered 61 of 430 candidate views, all within two short passages. It produced 129,577 Gaussian splats and 3,388 genuine COLMAP sparse points. The narrower diagnostic segment registered 44 of 153 views and produced its own paired outputs. New development scripts collect validated artifacts and bundle local preview HTML. [Metrics, limits and reproduction](docs/PHONE-POC.md)
+
 ## Resume here
 
-1. Finish POC-01 with an original moving phone capture and real desktop preview. Collect a moving stitched ERP capture for POC-02 and record timestamp-linked pose evidence. The Phase 0 tool does not expose a reconstruction command; use the pinned upstream CLI.
-2. Complete the paired-export adapter contract and confirm frame alignment. The existing COLMAP converter proved sparse SfM provenance on one fixture. The product export flow, phone/360 dual export and render compatibility still need acceptance tests.
+1. Collect a moving stitched ERP capture for POC-02 and record timestamp-linked pose evidence. Raise coverage on representative perspective recordings before adopting a default sampling policy. Use the pinned upstream CLI for reconstruction and the development scripts for output collection and preview.
+2. Complete the product paired-export adapter and validate frame alignment across capture models. The fixture and original phone runs verified genuine sparse SfM export and the phone model opened in the browser preview. The product export flow and 360 paired export remain open.
 3. Pin a compatible Godot/GDGS pair and exercise an attached HTC Vive. SteamVR OpenXR runtime is installed. No attached Vive was detected. Use a real viewer-only station for air-gap and portability tests. See [risks](docs/RISKS.md).
 4. Run the hosted workflow once a repository remote is available. A build wheel and local engine setup exist; offline installer, installer license inventory and network-isolation checks are open. Do not claim MVP acceptance or enable deferred AI/Unity work.

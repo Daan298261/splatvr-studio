@@ -2,6 +2,8 @@
 
 Phase 0 Windows groundwork for offline video-to-splat reconstruction. See [progress](PROGRESS.md), [backlog](BACKLOG.md), [architecture](docs/ARCHITECTURE.md) and [upstream audit](docs/UPSTREAM.md).
 
+The [phone proof of concept](docs/PHONE-POC.md) documents real capture reconstruction, paired export and a self-contained desktop preview.
+
 ## Windows setup
 
 Use Windows 11 x64, Git, PowerShell 7 and CPython 3.11.9. The setup script checks the same pinned FFmpeg ZIP used by CI. Pass -Archive to provision from an existing local ZIP. Build-time tooling installation and dependency auditing use the network.
