@@ -4,7 +4,7 @@
 
 Workspace attachment SplatVR Studio Requirements & Implementation Guide v1.2, 24 pages. SHA-256 c093a4c4c2325fe02d506b25ea6edc3b8e1c6c634bbce4b6010d246c4e1c2366. The attachment remains under the parent workspace's .codex-attachments directory. The cover identifies v1.2 and running headers show v1.1. Use the supplied document and its stable FR/NFR/AT references.
 
-Topic branch phase-0. Follow [AGENTS.md](AGENTS.md), [README.md](README.md) and [BACKLOG.md](BACKLOG.md). The checkout is local. The Windows Actions workflow is configured. A hosted run has no evidence because this repository has no remote.
+Topic branch phase-0. Follow [AGENTS.md](AGENTS.md), [README.md](README.md) and [BACKLOG.md](BACKLOG.md). The checkout is local. The Windows Actions workflow is configured. A hosted run has no evidence because this repository has no remote. The reusable secret-scan and PR-hygiene jobs require Actions access to the private engineering-standards repository.
 
 ## Verified locally
 
@@ -12,7 +12,7 @@ Topic branch phase-0. Follow [AGENTS.md](AGENTS.md), [README.md](README.md) and 
 - MP4 and MOV import via the CLI, including source copy, SHA-256, metadata, relative manifest, rotation, rejection of bad or missing media, no partial project publication and preservation on duplicate/collision. There is a local doctor command.
 - ES-REVIEW: APPROVE — independent review session /root/review. Verified fixes for alternate data streams, UNC/reparse traversal, local executable discovery and locked wheel development workflows.
 - ES-QA: PASS — independent session /root/qa, installed wheel with real pinned FFmpeg. Verified Unicode and spaced names, rotation, missing dependency, corrupt or disguised media, concurrent import, real NTFS ADS and junction rejection, and trusted FFprobe path discovery. Independent QA evidence and runner are at %TEMP%\splatvr-qa-recheck-f6623182.
-- Clean wheel builds were byte-identical; SHA-256 fdbbf22089224fc9c5796f2ea1f2edd724cb1bc2b26665fc7dbba63a70a71046. Wheel at .verify/dist/splatvr_studio-0.1.0-py3-none-any.whl. The build stages a clean source tree to avoid stale setuptools artifacts. The final wheel was installed with pip --no-index --no-deps in a fresh venv and passed the independent QA runner again. Rerun log at %TEMP%\splatvr-final-wheel-393ed442\qa-output.txt.
+- The verifier passed again in a fresh local checkout using the archived FFmpeg ZIP. Its wheel matched the main workspace build byte for byte (tracked LF line endings). SHA-256 f876ff64f59d1c553b192ccd06000fcdc5d1dc3cbd8b77006ba272fa506cc314. Fresh-checkout report at %TEMP%\splatvr-clean-checkout-f935c2a3\.verify\report.json. Wheel at .verify/dist/splatvr_studio-0.1.0-py3-none-any.whl. The build stages a clean source tree to avoid stale setuptools artifacts. The final wheel was installed with pip --no-index --no-deps in a separate venv and passed the independent QA runner again. Rerun log at %TEMP%\splatvr-final-wheel-bac028d2\qa-output.txt.
 - Unmodified OOOSplat headless Windows pipeline completed on a known multi-view dataset encoded to MP4. COLMAP registered 48/48 frames; OOOBrush generated 272,588 splats; independent COLMAP conversion yielded 9,603 genuine sparse RGB points. Both PLYs passed structural and finite-coordinate checks. Reproduction, hashes and local evidence paths are in [the reconstruction report](docs/RECONSTRUCTION-EVIDENCE.md).
 
 ## Resume here
