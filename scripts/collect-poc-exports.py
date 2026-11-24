@@ -5,6 +5,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import sys
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,6 +19,44 @@ def sha256(path: Path) -> str:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def build_preview(
+    upstream: Path, colmap: Path, training_model: Path, workspace: Path, scene: Path
+) -> dict[str, str]:
+    text_model = workspace / "camera-model"
+    text_model.mkdir()
+    subprocess.run(
+        [
+            str(colmap),
+            "model_converter",
+            "--input_path",
+            str(training_model),
+            "--output_path",
+            str(text_model),
+            "--output_type",
+            "TXT",
+        ],
+        cwd=text_model,
+        check=True,
+        timeout=60,
+    )
+    preview = scene.with_name("preview.html")
+    builder = Path(__file__).with_name("build-poc-preview.py")
+    subprocess.run(
+        [
+            sys.executable,
+            str(builder),
+            str(upstream),
+            str(scene),
+            str(text_model),
+            str(preview),
+            "--colmap-text",
+        ],
+        check=True,
+        timeout=90,
+    )
+    return {"path": preview.name, "format": "offline-html", "sha256": sha256(preview)}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
@@ -25,6 +64,9 @@ def main() -> None:
         "colmap", type=Path, help="Trusted executable from the verified engine bundle"
     )
     parser.add_argument("output", type=Path)
+    parser.add_argument(
+        "--preview-upstream", type=Path, help="Verified checkout with offline viewer assets"
+    )
     args = parser.parse_args()
     run, colmap, output = map(local_path, (args.run, args.colmap, args.output))
     if colmap.name.lower() != "colmap.exe" or not colmap.is_file():
@@ -62,7 +104,7 @@ def main() -> None:
             timeout=120,
         )
         sparse_info = validate_ply(sparse, "sparse")
-        manifest = {
+        manifest: dict[str, object] = {
             "schemaVersion": 1,
             "scene": {"path": scene.name, "format": "gaussian-ply", **asdict(gaussian_info)},
             "points": {
@@ -73,6 +115,10 @@ def main() -> None:
             "sourceModelSha256": hashes,
             "trainingModelByteMatch": training_matches,
         }
+        if args.preview_upstream is not None:
+            manifest["preview"] = build_preview(
+                local_path(args.preview_upstream), colmap, training_model, Path(work), scene
+            )
         (staged / "exports.json").write_text(
             json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8"
         )

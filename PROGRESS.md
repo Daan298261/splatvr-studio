@@ -27,6 +27,10 @@ The supplied original phone recording ran through the pinned native Windows chai
 
 The development command runs the verified OOOSplat pipeline using an imported perspective project and publishes validated scene and sparse PLYs with a versioned per-run report. Reports distinguish registration coverage from completed artifact generation. The import manifest stays immutable. The previous results survive interrupted, failed and retried runs. [Usage and output contract](docs/LOCAL-WORKFLOW.md)
 
+## Automatic offline preview
+
+A standalone offline preview now derives its opening camera from the trained COLMAP model, with no manual view JSON. The real phone output rendered in Chrome offline and retained orbit and reset. The optional --preview reconstruction flag publishes preview.html with the paired exports. Standalone preview passed review and artifact QA. A fresh end-to-end --preview run remains unverified because the local engine bundle needs restoration and disk space is limited. [Usage and evidence](docs/LOCAL-WORKFLOW.md#automatic-preview-verification)
+
 ## Resume here
 
 1. Collect a moving stitched ERP capture for POC-02 and record timestamp-linked pose evidence. Raise coverage on representative perspective recordings before adopting a default sampling policy. Use the [local reconstruction command](docs/LOCAL-WORKFLOW.md) for perspective projects and the proof-of-concept procedure for desktop preview.

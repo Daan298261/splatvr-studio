@@ -27,7 +27,9 @@ def check_source_snapshot(source: Path, expected: str) -> None:
         raise ValueError("Imported source changed while creating the reconstruction snapshot.")
 
 
-def reconstruct(project: Path, upstream: Path, fps: float, quality: str) -> Path:
+def reconstruct(
+    project: Path, upstream: Path, fps: float, quality: str, *, preview: bool = False
+) -> Path:
     if not math.isfinite(fps) or not 0.1 <= fps <= 30:
         raise ValueError("Choose a frame sampling rate from 0.1 to 30 FPS.")
     project, upstream = local_path(project), local_path(upstream)
@@ -49,6 +51,8 @@ def reconstruct(project: Path, upstream: Path, fps: float, quality: str) -> Path
         raise FileNotFoundError(
             "Prepare the trusted native OOOSplat checkout with audit-ooosplat.ps1."
         )
+    if preview and not local_path(upstream / ".cache/html-viewer/runtime.js").is_file():
+        raise FileNotFoundError("Build the offline viewer with npm run build:html-viewer.")
     binaries = {name: file_sha256(path) for name, path in tools.items()}
     profile = os.environ.get("LOCALAPPDATA")
     if not profile:
@@ -104,14 +108,23 @@ def reconstruct(project: Path, upstream: Path, fps: float, quality: str) -> Path
                     )
                 result = read_native_result(log, native)
                 collector = Path(__file__).with_name("collect-poc-exports.py")
+                collect_args = [
+                    sys.executable,
+                    str(collector),
+                    str(result.run),
+                    str(colmap),
+                    str(staged),
+                ]
+                if preview:
+                    collect_args.extend(["--preview-upstream", str(upstream)])
                 with log.open("ab") as output:
                     subprocess.run(
-                        [sys.executable, str(collector), str(result.run), str(colmap), str(staged)],
+                        collect_args,
                         env=native_env,
                         stdout=output,
                         stderr=subprocess.STDOUT,
                         check=True,
-                        timeout=180,
+                        timeout=360,
                     )
             exports = json.loads((staged / "exports.json").read_text("utf-8"))
             if (
@@ -138,6 +151,8 @@ def reconstruct(project: Path, upstream: Path, fps: float, quality: str) -> Path
                 "exports": "exports.json",
                 "nativeLog": "../native.log",
             }
+            if "preview" in exports:
+                report["preview"] = exports["preview"]["path"]
             (staged / "result.json").write_text(
                 json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
             )
@@ -160,9 +175,15 @@ def main() -> int:
     )
     parser.add_argument("--fps", default=3.0, type=float)
     parser.add_argument("--quality", choices=("fast", "balanced", "high"), default="fast")
+    parser.add_argument(
+        "--preview", action="store_true", help="Include a self-contained offline preview"
+    )
     args = parser.parse_args()
     try:
-        sys.stdout.write(f"{reconstruct(args.project, args.upstream, args.fps, args.quality)}\n")
+        result = reconstruct(
+            args.project, args.upstream, args.fps, args.quality, preview=args.preview
+        )
+        sys.stdout.write(f"{result}\n")
     except (OSError, TypeError, ValueError) as error:
         sys.stderr.write(f"{error}\n")
         return 1

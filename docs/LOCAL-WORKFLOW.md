@@ -6,7 +6,7 @@ The development command runs reconstruction and paired export from a project cre
 .\.venv\Scripts\python.exe scripts\reconstruct.py 'D:\Projects\Example' --upstream 'D:\Engines\ooosplat' --fps 3 --quality fast
 ~~~
 
-Use the pinned checkout prepared by scripts/audit-ooosplat.ps1. Supply a trusted checkout on a local volume. For perspective phone footage the command starts at 3 FPS and the Fast upstream preset, as used in the [phone proof of concept](PHONE-POC.md). The sampling rate and native preset can be selected explicitly. Use the prior offline-preview procedure for desktop inspection.
+Use the pinned checkout prepared by scripts/audit-ooosplat.ps1. Supply a trusted checkout on a local volume. For perspective phone footage the command starts at 3 FPS and the Fast upstream preset, as used in the [phone proof of concept](PHONE-POC.md). The sampling rate and native preset can be selected explicitly. Add --preview to include a self-contained preview.html in the result. Build the viewer first with npm run build:html-viewer in the verified OOOSplat checkout. The starting view is derived from a registered Brush training camera with strong sparse-track support. The command stores the preview path and checksum with the exports.
 
 ## Output and recovery
 
@@ -23,3 +23,13 @@ The workflow supports perspective MP4/MOV projects. Rig support, end-user deskto
 The command completed on the original 119.61-second phone sample in 175.636 seconds of native processing. Run 3f4773dbe9c7 registered 61 of 430 views, raised the coverage warning, and published 121,614 Gaussian splats and 3,433 sparse RGB points. The outputs passed independent finite-value, schema, count, bounds and checksum checks. The result recorded all five executable hashes and matched the imported source checksum. The source model matched Brush's input model. Its project-local report is at .verify/phone-poc/imported/runs/3f4773dbe9c7/result/result.json.
 
 An interrupted run and a forged manifest pointing at a disguised playlist both left earlier successful results intact. The playlist was rejected by real bundled FFprobe before native reconstruction. A persistent E2E test rejects a changed imported source without creating a run. Local Windows quality gates passed. ES-REVIEW APPROVE by /root/workflow_review. ES-QA PASS by /root/workflow_qa.
+
+## Automatic preview verification
+
+The preview builder also accepts an existing COLMAP text model. This reproduces the automatic camera without rerunning the source recording.
+
+~~~powershell
+& $python scripts/build-poc-preview.py $upstream $scene $colmapText $preview --colmap-text
+~~~
+
+The real phone sample produced .verify/phone-poc/full-artifacts/preview-auto.html. A Chrome run with the browser context offline loaded the WebGPU scene, moved the camera and exercised reset with zero external requests or page errors. Independent QA confirmed the embedded PLY and renderer bytes match their sources and the camera matches the previous manually derived camera within floating-point tolerance. SHA-256 2184b1b918ca8f3b9478c40efbc24053680359dc9b88ba31764710149ae4bab6. ES-REVIEW APPROVE by /root/workflow_review. ES-QA PASS for the standalone preview by /root/workflow_qa. The new one-command --preview route awaits a fresh native run. The temporary native engine installation was missing and there was insufficient local disk space to restore it during verification.

@@ -9,14 +9,18 @@ from tempfile import TemporaryDirectory
 
 from splatvr_studio.local_files import local_path
 from splatvr_studio.ply import validate_ply
+from splatvr_studio.preview_camera import camera_view
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("upstream", type=Path, help="Trusted pinned OOOSplat checkout")
     parser.add_argument("scene", type=Path)
-    parser.add_argument("view", type=Path, help="Local camera view in OOOSplat HTML-view format")
+    parser.add_argument(
+        "view", type=Path, help="View JSON, or a COLMAP text model with --colmap-text"
+    )
     parser.add_argument("output", type=Path)
+    parser.add_argument("--colmap-text", action="store_true")
     args = parser.parse_args()
     upstream, scene, view, output = map(
         local_path, (args.upstream, args.scene, args.view, args.output)
@@ -24,8 +28,9 @@ def main() -> None:
     if output.exists():
         raise FileExistsError(output)
     info = validate_ply(scene, "gaussian")
+    camera = camera_view(view) if args.colmap_text else json.loads(view.read_text("utf-8"))
     settings = json.dumps(
-        {"locale": "en", "splatCount": info.vertices, "view": json.loads(view.read_text("utf-8"))},
+        {"locale": "en", "splatCount": info.vertices, "view": camera},
         allow_nan=False,
     ).replace("<", "\\u003c")
     style = local_path(upstream / "html-viewer/style.css").read_text("utf-8")
