@@ -4,7 +4,7 @@
 
 Workspace attachment SplatVR Studio Requirements & Implementation Guide v1.2, 24 pages. SHA-256 c093a4c4c2325fe02d506b25ea6edc3b8e1c6c634bbce4b6010d246c4e1c2366. The attachment remains under the parent workspace's .codex-attachments directory. The cover identifies v1.2 and running headers show v1.1. Use the supplied document and its stable FR/NFR/AT references.
 
-Topic branch local-360-exports continues phase-0. Follow [AGENTS.md](AGENTS.md), [README.md](README.md) and [BACKLOG.md](BACKLOG.md). The origin is the private GitHub repository Daan298261/splatvr-studio. Run quality gates locally per the owner's instruction to skip hosted CI and GitHub spending.
+Topic branch desktop-case-workspace continues local-360-exports. Follow [AGENTS.md](AGENTS.md), [README.md](README.md) and [BACKLOG.md](BACKLOG.md). The origin is the private GitHub repository Daan298261/splatvr-studio. Run quality gates locally per the owner's instruction to skip hosted CI and GitHub spending.
 
 ## Verified locally
 
@@ -47,6 +47,10 @@ POC-02 and EXP-01 passed locally. The physical Temple2 capture registered 52/52 
 ES-REVIEW APPROVE by /root/workflow_review and ES-QA PASS by /root/workflow_qa. The latter checked physical source PTS against actual video packets, verified the camera rotations and translation, and matched every sparse XYZ/RGB record to the tracked COLMAP model. Chrome offline rendered the 360° preview, orbit changed the rendered frame, and reset was exercised without external requests or page errors.
 
 The normal import-to-preview command completed on the physical ERP clip in run 0022ea5c78dc. It published 562,393 Gaussian splats, 12,525 XYZ/RGB points and one offline preview with the original project unchanged. A modified copy of the real Brush seed was rejected without publishing exports. A wrongly selected ERP projection on the phone clip was rejected before native startup. All 38 local automated tests passed, with 92.90% branch-aware Python coverage and 14 applicable local gates passing.
+
+## Native Windows desktop workspace
+
+The repo launcher opens the offline, Forensic Collector-inspired desktop interface with source import and reopen, explicit perspective/ERP settings, native stage progress, a log shortcut and export and preview actions. The live phone segment run 20040ab7d28c completed through the UI and the HTML rendered offline. APP-01 is in development because full guide acceptance also covers image-folder input, drag and drop and dual-fisheye selection. [Desktop workflow and verification](docs/DESKTOP.md)
 
 ## Resume here
 

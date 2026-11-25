@@ -11,7 +11,7 @@ from .local_files import local_path
 from .media import probe_video
 
 
-def import_video(source: Path, project: Path) -> Path:
+def import_video(source: Path, project: Path, *, executable: str | None = None) -> Path:
     source = local_path(source)
     project = local_path(project)
     if source.suffix.lower() not in {".mp4", ".mov"} or not source.is_file():
@@ -26,7 +26,7 @@ def import_video(source: Path, project: Path) -> Path:
         copied = staged / "source" / source.name
         copied.parent.mkdir(parents=True)
         shutil.copyfile(source, copied)
-        metadata = probe_video(copied)
+        metadata = probe_video(copied, executable=executable)
         with copied.open("rb") as file:
             checksum = hashlib.file_digest(file, "sha256").hexdigest()
         manifest = {

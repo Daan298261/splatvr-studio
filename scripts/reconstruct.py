@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -39,6 +40,7 @@ def run_native(command: list[str], root: Path, env: dict[str, str], log: Path) -
                 stderr=subprocess.STDOUT,
                 check=True,
                 timeout=1800,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
     except subprocess.CalledProcessError as error:
         with log.open("rb") as diagnostic:
@@ -69,6 +71,7 @@ def reconstruct(
     *,
     preview: bool = False,
     projection: str = "perspective",
+    on_log: Callable[[Path], None] | None = None,
 ) -> Path:
     if not math.isfinite(fps) or not 0.1 <= fps <= 30:
         raise ValueError("Choose a frame sampling rate from 0.1 to 30 FPS.")
@@ -105,8 +108,11 @@ def reconstruct(
     job.mkdir(parents=True)
     log = job / "native.log"
     log.touch()
-    sys.stderr.write(f"Reconstructing locally. Progress log: {log}\n")
-    sys.stderr.flush()
+    if on_log is not None:
+        on_log(log)
+    else:
+        sys.stderr.write(f"Reconstructing locally. Progress log: {log}\n")
+        sys.stderr.flush()
 
     try:
         with TemporaryDirectory(prefix=".publish-", dir=job) as workspace:
@@ -141,8 +147,11 @@ def reconstruct(
                 run_native(command, native, native_env, log)
                 result = read_native_result(log, native)
                 collector = Path(__file__).with_name("collect-poc-exports.py")
+                python = Path(sys.executable)
+                if python.name.lower() == "pythonw.exe":
+                    python = python.with_name("python.exe")
                 collect_args = [
-                    sys.executable,
+                    str(python),
                     str(collector),
                     str(result.run),
                     str(colmap),
@@ -160,6 +169,7 @@ def reconstruct(
                         stderr=subprocess.STDOUT,
                         check=True,
                         timeout=360,
+                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                     )
             exports = json.loads((staged / "exports.json").read_text("utf-8"))
             if (
@@ -194,7 +204,7 @@ def reconstruct(
             staged.rename(job / "result")
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         raise ValueError(f"Reconstruction stopped: {error}\nLog: {log}") from error
-    if result.limited_coverage:
+    if result.limited_coverage and on_log is None:
         sys.stderr.write(
             f"Limited coverage: {result.registered_images}/{result.input_images} views registered. "
             "Inspect the scene before relying on whole-recording coverage.\n"

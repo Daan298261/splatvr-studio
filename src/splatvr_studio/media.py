@@ -70,7 +70,13 @@ def probe_video(path: Path, *, executable: str | None = None) -> VideoMetadata:
     ]
     try:
         result = subprocess.run(  # noqa: S603 - trusted executable and separate local arguments
-            args, check=True, capture_output=True, encoding="utf-8", errors="replace", timeout=20
+            args,
+            check=True,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
     except subprocess.TimeoutExpired as error:
         raise ValueError("FFprobe timed out while reading the video.") from error

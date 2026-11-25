@@ -8,6 +8,8 @@ The [360° proof of concept](docs/ERP-POC.md) verifies spherical camera poses, B
 
 Use the [local reconstruction workflow](docs/LOCAL-WORKFLOW.md) to turn an imported phone or stitched 360° video into paired PLYs and a coverage report.
 
+On Windows, double-click [Launch SplatVR Studio.cmd](Launch%20SplatVR%20Studio.cmd) after local setup to use the [desktop case workspace](docs/DESKTOP.md).
+
 ## Windows setup
 
 Use Windows 11 x64, Git, PowerShell 7 and CPython 3.11.9. The setup script checks the same pinned FFmpeg ZIP used by CI. Pass -Archive to provision from an existing local ZIP. Build-time tooling installation and dependency auditing use the network.
