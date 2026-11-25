@@ -4,7 +4,7 @@
 
 Workspace attachment SplatVR Studio Requirements & Implementation Guide v1.2, 24 pages. SHA-256 c093a4c4c2325fe02d506b25ea6edc3b8e1c6c634bbce4b6010d246c4e1c2366. The attachment remains under the parent workspace's .codex-attachments directory. The cover identifies v1.2 and running headers show v1.1. Use the supplied document and its stable FR/NFR/AT references.
 
-Topic branch phase-0. Follow [AGENTS.md](AGENTS.md), [README.md](README.md) and [BACKLOG.md](BACKLOG.md). The checkout is local. The Windows Actions workflow is configured. A hosted run has no evidence because this repository has no remote. The reusable secret-scan and PR-hygiene jobs require Actions access to the private engineering-standards repository.
+Topic branch phase-0. Follow [AGENTS.md](AGENTS.md), [README.md](README.md) and [BACKLOG.md](BACKLOG.md). The origin is the private GitHub repository Daan298261/splatvr-studio. GitHub accepted the Windows Actions workflow, including the reusable standards jobs. The runner declined to start the jobs because of an account billing or spending-limit issue. [Hosted run](https://github.com/Daan298261/splatvr-studio/actions/runs/45474537003)
 
 ## Verified locally
 
@@ -29,11 +29,11 @@ The development command runs the verified OOOSplat pipeline using an imported pe
 
 ## Automatic offline preview
 
-A standalone offline preview now derives its opening camera from the trained COLMAP model, with no manual view JSON. The real phone output rendered in Chrome offline and retained orbit and reset. The optional --preview reconstruction flag publishes preview.html with the paired exports. Standalone preview passed review and artifact QA. A fresh end-to-end --preview run remains unverified because the local engine bundle needs restoration and disk space is limited. [Usage and evidence](docs/LOCAL-WORKFLOW.md#automatic-preview-verification)
+A standalone offline preview now derives its opening camera from the trained COLMAP model, with no manual view JSON. The real phone output rendered in Chrome offline and retained orbit and reset. The optional --preview reconstruction flag publishes preview.html with the paired exports. Standalone preview passed review and artifact QA. Fresh end-to-end run 67b478b71d6f on Windows restored the pinned engines and published both PLYs and the HTML preview. Chrome rendered and exercised the preview offline. The run retained the limited-coverage warning at 61 of 430 registered views. [Usage and evidence](docs/LOCAL-WORKFLOW.md#automatic-preview-verification)
 
 ## Resume here
 
 1. Collect a moving stitched ERP capture for POC-02 and record timestamp-linked pose evidence. Raise coverage on representative perspective recordings before adopting a default sampling policy. Use the [local reconstruction command](docs/LOCAL-WORKFLOW.md) for perspective projects and the proof-of-concept procedure for desktop preview.
 2. Complete the product paired-export adapter and validate frame alignment across capture models. The fixture and original phone runs verified genuine sparse SfM export and the phone model opened in the browser preview. The product export flow and 360 paired export remain open.
 3. Pin a compatible Godot/GDGS pair and exercise an attached HTC Vive. SteamVR OpenXR runtime is installed. No attached Vive was detected. Use a real viewer-only station for air-gap and portability tests. See [risks](docs/RISKS.md).
-4. Run the hosted workflow once a repository remote is available. A build wheel and local engine setup exist; offline installer, installer license inventory and network-isolation checks are open. Do not claim MVP acceptance or enable deferred AI/Unity work.
+4. Rerun the hosted workflow after the GitHub Actions billing issue clears. A build wheel and local engine setup exist; offline installer, installer license inventory and network-isolation checks are open. Do not claim MVP acceptance or enable deferred AI/Unity work.
