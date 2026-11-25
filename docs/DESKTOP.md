@@ -8,6 +8,8 @@ The Windows development UI uses the same local video importer, pinned OOOSplat e
 4. Choose **Perspective** or **360° (stitched ERP)**, select a quality preset, and confirm the sampling rate. Select **Run reconstruction**. Use **Open log folder** to inspect the native trace while an engine run is active.
 5. Use **Open exports** for the completed result and **Open offline preview** for its self-contained local HTML. Use **Open project folder** to reach past runs after reopening a project.
 
+Record a static, textured scene with slow movement between viewpoints and substantial overlap. For stitched 360° footage, translate the camera while recording and export a full monoscopic equirectangular MP4. Avoid fixed-tripod sweeps, very fast motion, and prominent moving subjects. Review the registered-view count and preview before using the result.
+
 The desktop app runs directly with the Windows Python distribution's Tk toolkit and adds no installed runtime packages or network service. The background worker invokes the existing local adapter. UI controls remain available for reading the progress and opening logs while an operation runs. Import and reconstruction both use the existing source hash checks and staged publish boundary.
 
 The launcher uses the prepared repository environment. The UI currently supports MP4/MOV project import, with stitched ERP limited to compatible MP4. The image-folder workflow, drag and drop, native dual-fisheye ingest, in-app history, cancellation, and standalone installer remain open.

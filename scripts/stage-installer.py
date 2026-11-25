@@ -1,0 +1,140 @@
+"""Assemble the offline Windows installer from already provisioned local files."""
+
+import argparse
+import json
+import shutil
+import sys
+import sysconfig
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
+
+from splatvr_studio.local_files import local_path
+from splatvr_studio.reconstruction import file_sha256
+
+UPSTREAM_COMMIT = "d6ae37b46d507f67889a8da66070ae7f69556769"
+PINNED = {
+    "engines/manifest.json": "6e12d2004af9c075a1f76789a32aea94e2c62c9a2dd54dc08c4eb2e5f81355cd",
+    "src-tauri/target/debug/splatstudio.exe": (
+        "b9ab7ff39a0e999674b0b0d50a989eeeca8e4507630ebe1d466f5d680d8d3357"
+    ),
+    ".cache/html-viewer/runtime.js": (
+        "ce8b683fd3d0e03d14672636f2e3f7643b1d1ac16faf20fee4f4aa3774d3d280"
+    ),
+    "html-viewer/body.html": "e96ef8e249bb904364355a71583be9acd86788f7f91ffd498cb1287f0fb658a6",
+    "html-viewer/style.css": "cc6640e96d981e502d3e8047e96d5fa9c2519087637fa9fcf7395bbfab089d74",
+    "LICENSE": "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+    "NOTICE": "314693261c5506ab46f65d0f760129a683f5b3f3205f6a3b5760c552fb6dddeb",
+}
+PYTHON_RUNTIME = (
+    "python.exe",
+    "pythonw.exe",
+    "python3.dll",
+    "python311.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "LICENSE.txt",
+)
+APP_SCRIPTS = ("desktop.py", "reconstruct.py", "collect-poc-exports.py", "build-poc-preview.py")
+EXCLUDE_DIRS = {"site-packages", "__pycache__", "test", "tests", "ensurepip", "idlelib"}
+
+
+def copy_file(source: Path, target: Path, digest: str | None = None) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(local_path(source), target)
+    if digest and file_sha256(target) != digest.lower():
+        raise ValueError(f"Pinned runtime checksum mismatch: {source.name}")
+
+
+def copy_tree(source: Path, target: Path) -> None:
+    for path in local_path(source).rglob("*"):
+        relative = path.relative_to(source)
+        if EXCLUDE_DIRS.intersection(relative.parts) or path.suffix in {".pyc", ".pyo"}:
+            continue
+        if local_path(path).is_file():
+            copy_file(path, target / relative)
+
+
+def copy_colmap(upstream: Path, backend: Path) -> None:
+    relative = "engines/colmap"
+    sums = backend / relative / "SHA256SUMS"
+    for row in sums.read_text(encoding="utf-8").splitlines():
+        digest, filename = row.split(maxsplit=1)
+        parts = PurePosixPath(filename).parts
+        if (
+            not parts
+            or ".." in parts
+            or filename != "/".join(parts)
+            or ":" in filename
+            or "\\" in filename
+        ):
+            raise ValueError("Invalid path in the pinned COLMAP inventory.")
+        copy_file(upstream.joinpath(relative, *parts), backend.joinpath(relative, *parts), digest)
+
+
+def stage(upstream: Path, destination: Path) -> None:
+    if sys.version_info[:3] != (3, 11, 9) or sysconfig.get_platform() != "win-amd64":
+        raise ValueError(
+            "Installer staging requires official Windows x64 CPython 3.11.9 with Tcl/Tk."
+        )
+    repo = Path(__file__).resolve().parents[1]
+    upstream, destination = local_path(upstream), local_path(destination)
+    if destination.exists():
+        raise FileExistsError(destination)
+    python = local_path(Path(sys.base_prefix))
+    with TemporaryDirectory(prefix="installer-", dir=destination.parent) as temporary:
+        payload = Path(temporary) / "payload"
+        runtime = payload / "runtime"
+        app = payload / "app"
+        backend = payload / "backend"
+        for filename in PYTHON_RUNTIME:
+            copy_file(python / filename, runtime / filename)
+        for folder in ("Lib", "DLLs", "tcl"):
+            copy_tree(python / folder, runtime / folder)
+        (runtime / "python311._pth").write_text(
+            ".\nLib\nDLLs\n../app\n../app/scripts\n", encoding="ascii"
+        )
+        copy_tree(repo / "src/splatvr_studio", app / "splatvr_studio")
+        for script in APP_SCRIPTS:
+            copy_file(repo / "scripts" / script, app / "scripts" / script)
+        for filename, digest in PINNED.items():
+            copy_file(upstream / filename, backend / filename, digest)
+        manifest = json.loads((backend / "engines/manifest.json").read_text("utf-8"))
+        for entry in manifest["requiredFiles"]:
+            filename = entry["path"]
+            copy_file(upstream / filename, backend / filename, entry["sha256"])
+        copy_colmap(upstream, backend)
+        copy_tree(upstream / "licenses", backend / "licenses")
+        brush = next(engine for engine in manifest["engines"] if engine["name"] == "Brush")
+        for filename, key in (("LICENSE", "licenseSha256"), ("BUILDINFO.json", "buildInfoSha256")):
+            relative = f"engines/brush/{filename}"
+            copy_file(upstream / relative, backend / relative, brush[key])
+        for filename in (
+            "INSTALL-INFO.json",
+            "UPSTREAM-README.md",
+            "UPSTREAM-SHA256SUMS",
+        ):
+            relative = f"engines/brush/{filename}"
+            copy_file(upstream / relative, backend / relative)
+        copy_file(repo / "docs/INSTALLER.md", payload / "INSTALLER.md")
+        receipt = {
+            "schemaVersion": 1,
+            "upstreamCommit": UPSTREAM_COMMIT,
+            "python": "3.11.9",
+            "files": {
+                path.relative_to(payload).as_posix(): file_sha256(path)
+                for path in sorted(payload.rglob("*"))
+                if path.is_file()
+            },
+        }
+        (payload / "payload.json").write_text(
+            json.dumps(receipt, indent=2) + "\n", encoding="utf-8"
+        )
+        payload.rename(destination)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("upstream", type=Path)
+    parser.add_argument("destination", type=Path)
+    options = parser.parse_args()
+    stage(options.upstream, options.destination)

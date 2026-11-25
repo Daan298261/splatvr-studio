@@ -48,6 +48,7 @@ def build_preview(
     subprocess.run(
         [
             sys.executable,
+            "-B",
             str(builder),
             str(upstream),
             str(scene),

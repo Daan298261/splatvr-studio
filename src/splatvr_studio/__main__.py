@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .media import ffprobe_executable
 from .projects import import_video
+from .scene_package import export_package, unpack_package
 
 
 def main() -> int:
@@ -16,15 +17,25 @@ def main() -> int:
     importer.add_argument("source", type=Path)
     importer.add_argument("project", type=Path)
     commands.add_parser("doctor", help="Check the local FFprobe prerequisite")
+    exporter = commands.add_parser("pack-scene", help="Package a completed reconstruction result")
+    exporter.add_argument("result", type=Path)
+    exporter.add_argument("output", type=Path)
+    unpacker = commands.add_parser("unpack-scene", help="Verify and unpack a scene package locally")
+    unpacker.add_argument("archive", type=Path)
+    unpacker.add_argument("output", type=Path)
     args = parser.parse_args()
     try:
         if args.command == "doctor":
             subprocess.run(  # noqa: S603 - trusted executable with fixed arguments
                 [ffprobe_executable(), "-version"], check=True, timeout=10
             )
-        else:
+        elif args.command == "import":
             sys.stdout.write(f"{import_video(args.source, args.project)}\n")
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        elif args.command == "pack-scene":
+            sys.stdout.write(f"{export_package(args.result, args.output)}\n")
+        else:
+            sys.stdout.write(f"{unpack_package(args.archive, args.output)}\n")
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         sys.stderr.write(f"{error}\n")
         return 1
     return 0

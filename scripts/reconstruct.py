@@ -152,6 +152,7 @@ def reconstruct(
                     python = python.with_name("python.exe")
                 collect_args = [
                     str(python),
+                    "-B",
                     str(collector),
                     str(result.run),
                     str(colmap),

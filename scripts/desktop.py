@@ -17,6 +17,7 @@ from reconstruct import reconstruct
 from splatvr_studio.local_files import local_path
 from splatvr_studio.projects import import_video
 from splatvr_studio.reconstruction import project_source
+from splatvr_studio.scene_package import export_package
 
 NAVY = "#062745"
 BLUE = "#004682"
@@ -250,10 +251,14 @@ class CaseWorkspace:
         self.preview_button.pack(side="left", padx=(0, 7))
         self.files_button = ttk.Button(actions, text="Open exports", command=self.show_output)
         self.files_button.pack(side="left")
+        more = tk.Frame(results, bg=PAPER)
+        more.pack(anchor="w", padx=20, pady=(0, 12))
         self.project_button = ttk.Button(
-            results, text="Open project folder", command=self.show_project
+            more, text="Open project folder", command=self.show_project
         )
-        self.project_button.pack(anchor="w", padx=20, pady=(0, 12))
+        self.project_button.pack(side="left", padx=(0, 7))
+        self.package_button = ttk.Button(more, text="Package scene…", command=self.package_scene)
+        self.package_button.pack(side="left")
 
     @staticmethod
     def wrapped(parent: tk.Frame, value: tk.StringVar) -> None:
@@ -392,6 +397,24 @@ class CaseWorkspace:
 
         threading.Thread(target=worker).start()
 
+    def package_scene(self) -> None:
+        result = self.output
+        if result is None or self.busy:
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Save scene package",
+            defaultextension=".zip",
+            filetypes=[("Scene package", "*.zip")],
+        )
+        if path:
+            self.log = None
+            self.start(
+                "Packaging scene",
+                "Verifying Gaussian and sparse output checksums.",
+                lambda: ("package", export_package(result, Path(path))),
+            )
+
     def poll(self) -> None:
         while True:
             try:
@@ -444,6 +467,11 @@ class CaseWorkspace:
             splats = exports["scene"]["vertices"]
             points = exports["points"]["vertices"]
             self.result_text.set(f"{splats:,} Gaussian splats\n{points:,} sparse XYZ/RGB points")
+        elif kind == "package":
+            self.percent.set(100)
+            self.stage.configure(fg=GREEN)
+            self.activity.set("Scene package saved")
+            self.detail.set(str(value))
         else:
             self.stage.configure(fg=RED)
             self.activity.set("Action stopped")
@@ -463,6 +491,9 @@ class CaseWorkspace:
         self.log_button.state(["disabled"] if self.log is None else ["!disabled"])
         self.files_button.state(["disabled"] if self.output is None else ["!disabled"])
         self.project_button.state(["disabled"] if self.project is None else ["!disabled"])
+        self.package_button.state(
+            ["disabled"] if self.output is None or self.busy else ["!disabled"]
+        )
         self.preview_button.state(["!disabled"] if self.has_preview else ["disabled"])
 
     def is_active_source(self) -> bool:

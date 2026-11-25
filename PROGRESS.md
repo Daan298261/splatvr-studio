@@ -4,7 +4,7 @@
 
 Workspace attachment SplatVR Studio Requirements & Implementation Guide v1.2, 24 pages. SHA-256 c093a4c4c2325fe02d506b25ea6edc3b8e1c6c634bbce4b6010d246c4e1c2366. The attachment remains under the parent workspace's .codex-attachments directory. The cover identifies v1.2 and running headers show v1.1. Use the supplied document and its stable FR/NFR/AT references.
 
-Topic branch desktop-case-workspace continues local-360-exports. Follow [AGENTS.md](AGENTS.md), [README.md](README.md) and [BACKLOG.md](BACKLOG.md). The origin is the private GitHub repository Daan298261/splatvr-studio. Run quality gates locally per the owner's instruction to skip hosted CI and GitHub spending.
+Topic branch windows-installer-mvp continues desktop-case-workspace. Follow [AGENTS.md](AGENTS.md), [README.md](README.md) and [BACKLOG.md](BACKLOG.md). The origin is the private GitHub repository Daan298261/splatvr-studio. Run quality gates locally per the owner's instruction to skip hosted CI and GitHub spending.
 
 ## Verified locally
 
@@ -52,9 +52,13 @@ The normal import-to-preview command completed on the physical ERP clip in run 0
 
 The repo launcher opens the offline, Forensic Collector-inspired desktop interface with source import and reopen, explicit perspective/ERP settings, native stage progress, a log shortcut and export and preview actions. The live phone segment run 20040ab7d28c completed through the UI and the HTML rendered offline. APP-01 is in development because full guide acceptance also covers image-folder input, drag and drop and dual-fisheye selection. [Desktop workflow and verification](docs/DESKTOP.md)
 
+## Offline installer and scene transfer
+
+The Windows x64 per-user preview installs the independently verified Python/Tk runtime, pinned FFmpeg/COLMAP/Brush backend and offline preview. From a fresh installed copy, the phone and physical ERP workflows ran on Windows 11 Pro build 26300 with an RTX 5070 Ti. Both previews rendered in an offline browser context. Uninstall preserved both test projects and their PLYs byte for byte. The scene ZIP round-tripped the real artifacts and rejects dangerous or malformed members before publication. [Installer](docs/INSTALLER.md) · [Package format](docs/SCENE-PACKAGE.md) · [MVP acceptance](docs/MVP-ACCEPTANCE.md)
+
 ## Resume here
 
 1. Raise coverage on representative perspective recordings and measure other 360° cameras before adopting a default sampling policy. Use the [local reconstruction command](docs/LOCAL-WORKFLOW.md) for both supported projections.
 2. Prioritize the no-terminal desktop flow and stage recovery. Native dual-fisheye input remains future work. Existing stitched ERP results can exercise the viewer packaging path.
 3. Pin a compatible Godot/GDGS pair and exercise an attached HTC Vive. SteamVR OpenXR runtime is installed. No attached Vive was detected. Use a real viewer-only station for air-gap and portability tests. See [risks](docs/RISKS.md).
-4. Use the local verifier and pinned engines. The build wheel exists. The offline installer, installer license inventory and network-isolation checks are open. Deferred AI and Unity work remain outside this phase.
+4. Validate the installer on a separate clean offline Windows machine. Complete redistribution review, full network-isolation checks, stage recovery and image-folder intake. Deferred AI and Unity work remain outside this phase.
