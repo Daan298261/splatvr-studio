@@ -1,4 +1,4 @@
-"""Check the native OOOSplat artifacts from the moving synthetic 360° fixture."""
+"""Check the native Fast artifacts from a moving stitched 360° fixture."""
 
 import argparse
 import json
@@ -98,21 +98,33 @@ def check_tracks(folder: Path, cameras: set[int], sparse_ply: Path) -> None:
     require(actual == expected, "Sparse PLY XYZ/RGB records differ from COLMAP tracks")
 
 
-def check_faces(manifest: Path, times: Path, sphere: dict, faces: dict) -> np.ndarray:
+def check_faces(
+    manifest: Path, times: Path, sphere: dict, faces: dict, *, physical: bool
+) -> np.ndarray:
     cache = json.loads(manifest.read_text(encoding="utf-8"))
     time_rows = json.loads(times.read_text(encoding="utf-8"))
-    require(len(time_rows) == len(sphere) == 36, "Expected every frame to register")
-    require(len(cache["faces"]) == len(faces) == 216, "Expected all six faces per frame")
+    if not physical:
+        require(len(time_rows) == len(sphere) == 36, "Expected every synthetic frame to register")
+    timestamps = {row["sourceFrameIndex"]: row for row in time_rows}
+    require(
+        len(cache["faces"]) == len(faces) == 6 * len(sphere),
+        "Expected all six faces per registered frame",
+    )
+    ordinals = {
+        index: ordinal
+        for ordinal, index in enumerate(
+            sorted({face["source_frame_index"] for face in cache["faces"]})
+        )
+    }
     grouped = defaultdict(set)
     centers = {}
     for face in cache["faces"]:
         index, direction = face["source_frame_index"], face["face"]
-        timestamp = time_rows[index]
+        timestamp = timestamps[index]
         require(
-            timestamp["sourceFrameIndex"] == index
-            and face["pts"] == timestamp["pts"]
+            face["pts"] == timestamp["pts"]
             and abs(face["timestamp_seconds"] - timestamp["timestampSeconds"]) < 1e-9
-            and abs(face["timestamp_seconds"] - index / 6) < 1e-6,
+            and (physical or abs(face["timestamp_seconds"] - index / 6) < 1e-6),
             "Face timestamps do not match the source video",
         )
         erp_name, (center, rotation) = sphere[face["erp_image_id"]]
@@ -121,7 +133,7 @@ def check_faces(manifest: Path, times: Path, sphere: dict, faces: dict) -> np.nd
         require(erp_name == face["erp_name"], "ERP image identifier mismatch")
         require(
             pinhole_name == face["image_name"]
-            and pinhole_name == f"frame_{index:010}/{direction}.png"
+            and pinhole_name == f"frame_{ordinals[index]:010}/{direction}.png"
             and (manifest.parent / "images" / pinhole_name).is_file(),
             "Training image identifier mismatch",
         )
@@ -140,12 +152,12 @@ def check_faces(manifest: Path, times: Path, sphere: dict, faces: dict) -> np.nd
             "Faces disagree on the source image",
         )
     require(
-        len(grouped) == 36
-        and len(set(centers.values())) == 36
+        len(grouped) == len(sphere)
+        and len(set(centers.values())) == len(sphere)
         and all(directions == FACE_ROTATIONS.keys() for directions in grouped.values()),
         "Incomplete or duplicated mapping between ERP and training views",
     )
-    return np.array([sphere[centers[index]][1][0] for index in range(36)])
+    return np.array([sphere[centers[index]][1][0] for index in sorted(centers)])
 
 
 def path_error(centers: np.ndarray) -> float:
@@ -164,6 +176,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("manifest", "times", "authoritative", "sphere", "training", "gaussian", "sparse"):
         parser.add_argument(name, type=Path)
+    parser.add_argument(
+        "--physical", action="store_true", help="Check translation without known poses"
+    )
     args = parser.parse_args()
     authoritative = read_poses(args.authoritative, "EQUIRECTANGULAR")
     sphere = read_poses(args.sphere, "EQUIRECTANGULAR")
@@ -177,9 +192,20 @@ def main() -> None:
         "Spherical training poses differ from the authoritative solution",
     )
     faces = read_poses(args.training, "PINHOLE")
-    centers = check_faces(args.manifest, args.times, sphere, faces)
-    error = path_error(centers)
-    require(error < 0.05, f"Aligned camera path error exceeds 5% ({error:.2%})")
+    face_count = len(faces)
+    centers = check_faces(args.manifest, args.times, sphere, faces, physical=args.physical)
+    if args.physical:
+        geometry = np.loadtxt(args.authoritative / "points3D.txt", usecols=(1, 2, 3), ndmin=2)
+        reference_range = float(np.median(np.linalg.norm(geometry - centers.mean(axis=0), axis=1)))
+        require(np.isfinite(reference_range) and reference_range > 0, "Invalid sparse scene range")
+        span = max(float(np.max(np.linalg.norm(centers - center, axis=1))) for center in centers)
+        span_ratio = span / reference_range
+        require(span_ratio >= 0.01, "Registered camera span is below 1% of median scene range")
+        motion = {"camera_span_to_median_scene_range": span_ratio}
+    else:
+        error = path_error(centers)
+        require(error < 0.05, f"Aligned camera path error exceeds 5% ({error:.2%})")
+        motion = {"relative_camera_path_error": error}
     sparse = validate_ply(args.sparse, "sparse")
     check_tracks(args.authoritative, set(authoritative), args.sparse)
     gaussian = validate_ply(args.gaussian, "gaussian")
@@ -187,9 +213,9 @@ def main() -> None:
         json.dumps(
             {
                 "registered_frames": len(sphere),
-                "timestamp_linked_faces": 216,
+                "timestamp_linked_faces": face_count,
                 "track_components": 1,
-                "relative_camera_path_error": error,
+                **motion,
                 "sparse": {"vertices": sparse.vertices, "sha256": sparse.sha256},
                 "gaussian": {"vertices": gaussian.vertices, "sha256": gaussian.sha256},
             },

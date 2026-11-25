@@ -4,9 +4,9 @@ Phase 0 Windows groundwork for offline video-to-splat reconstruction. See [progr
 
 The [phone proof of concept](docs/PHONE-POC.md) documents real capture reconstruction, paired export and a self-contained desktop preview.
 
-The [synthetic 360° proof of concept](docs/ERP-POC.md) gives a reproducible test of spherical camera poses, Brush inputs and both exports.
+The [360° proof of concept](docs/ERP-POC.md) verifies spherical camera poses, Brush inputs and both exports with physical and synthetic footage.
 
-Use the [local reconstruction workflow](docs/LOCAL-WORKFLOW.md) to turn an imported phone project into paired PLYs and a coverage report.
+Use the [local reconstruction workflow](docs/LOCAL-WORKFLOW.md) to turn an imported phone or stitched 360° video into paired PLYs and a coverage report.
 
 ## Windows setup
 

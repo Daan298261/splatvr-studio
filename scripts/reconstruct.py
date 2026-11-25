@@ -1,4 +1,4 @@
-"""Run the local phone-video chain on an existing imported SplatVR project."""
+"""Run local perspective or stitched 360° reconstruction on an imported project."""
 
 import argparse
 import json
@@ -19,6 +19,7 @@ from splatvr_studio.reconstruction import (
     file_sha256,
     project_source,
     read_native_result,
+    validate_erp_video,
 )
 
 
@@ -27,8 +28,47 @@ def check_source_snapshot(source: Path, expected: str) -> None:
         raise ValueError("Imported source changed while creating the reconstruction snapshot.")
 
 
+def run_native(command: list[str], root: Path, env: dict[str, str], log: Path) -> None:
+    try:
+        with log.open("wb") as output:
+            subprocess.run(
+                command,
+                cwd=root,
+                env=env,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                check=True,
+                timeout=1800,
+            )
+    except subprocess.CalledProcessError as error:
+        with log.open("rb") as diagnostic:
+            size = diagnostic.seek(0, 2)
+            diagnostic.seek(max(0, size - 64 * 1024))
+            tail = diagnostic.read()
+        if b"TASK_BUSY: Generation execution is locked" in tail:
+            raise ValueError(
+                "Another local OOOSplat reconstruction is running. Retry when it ends."
+            ) from error
+        if (
+            b"No good initial image pair found" in tail
+            and b"Failed to create any sparse model" in tail
+        ):
+            raise ValueError(
+                "COLMAP could not establish an initial camera pair. "
+                "Try moving the camera through the scene while recording overlapping views. "
+                "Rotating in place may provide too little parallax."
+            ) from error
+        raise
+
+
 def reconstruct(
-    project: Path, upstream: Path, fps: float, quality: str, *, preview: bool = False
+    project: Path,
+    upstream: Path,
+    fps: float,
+    quality: str,
+    *,
+    preview: bool = False,
+    projection: str = "perspective",
 ) -> Path:
     if not math.isfinite(fps) or not 0.1 <= fps <= 30:
         raise ValueError("Choose a frame sampling rate from 0.1 to 30 FPS.")
@@ -79,7 +119,9 @@ def reconstruct(
                 staged_source = root / source.name
                 shutil.copyfile(source, staged_source)
                 check_source_snapshot(staged_source, digest)
-                probe_video(staged_source, executable=str(ffprobe))
+                metadata = probe_video(staged_source, executable=str(ffprobe))
+                if projection == "equirectangular":
+                    validate_erp_video(staged_source, metadata)
                 native_env = {**os.environ, "TMP": str(root), "TEMP": str(root)}
                 command = [
                     str(cli),
@@ -91,21 +133,12 @@ def reconstruct(
                     "--quality",
                     quality,
                     "--video-projection",
-                    "perspective",
+                    projection,
                     "--frame-sampling-fps",
                     str(fps),
                     str(staged_source),
                 ]
-                with log.open("wb") as output:
-                    subprocess.run(
-                        command,
-                        cwd=native,
-                        env=native_env,
-                        stdout=output,
-                        stderr=subprocess.STDOUT,
-                        check=True,
-                        timeout=1800,
-                    )
+                run_native(command, native, native_env, log)
                 result = read_native_result(log, native)
                 collector = Path(__file__).with_name("collect-poc-exports.py")
                 collect_args = [
@@ -114,6 +147,8 @@ def reconstruct(
                     str(result.run),
                     str(colmap),
                     str(staged),
+                    "--projection",
+                    projection,
                 ]
                 if preview:
                     collect_args.extend(["--preview-upstream", str(upstream)])
@@ -140,7 +175,7 @@ def reconstruct(
                 "sourceSha256": digest,
                 "engineBinarySha256": binaries,
                 "quality": quality,
-                "projection": "perspective",
+                "projection": projection,
                 "samplingFps": fps,
                 "nativeDurationMs": result.duration_ms,
                 "candidateViews": result.input_images,
@@ -176,12 +211,23 @@ def main() -> int:
     parser.add_argument("--fps", default=3.0, type=float)
     parser.add_argument("--quality", choices=("fast", "balanced", "high"), default="fast")
     parser.add_argument(
+        "--projection",
+        choices=("perspective", "equirectangular"),
+        default="perspective",
+        help="Select equirectangular for a stitched, monoscopic 360° MP4",
+    )
+    parser.add_argument(
         "--preview", action="store_true", help="Include a self-contained offline preview"
     )
     args = parser.parse_args()
     try:
         result = reconstruct(
-            args.project, args.upstream, args.fps, args.quality, preview=args.preview
+            args.project,
+            args.upstream,
+            args.fps,
+            args.quality,
+            preview=args.preview,
+            projection=args.projection,
         )
         sys.stdout.write(f"{result}\n")
     except (OSError, TypeError, ValueError) as error:

@@ -4,7 +4,7 @@
 
 Workspace attachment SplatVR Studio Requirements & Implementation Guide v1.2, 24 pages. SHA-256 c093a4c4c2325fe02d506b25ea6edc3b8e1c6c634bbce4b6010d246c4e1c2366. The attachment remains under the parent workspace's .codex-attachments directory. The cover identifies v1.2 and running headers show v1.1. Use the supplied document and its stable FR/NFR/AT references.
 
-Topic branch phase-0. Follow [AGENTS.md](AGENTS.md), [README.md](README.md) and [BACKLOG.md](BACKLOG.md). The origin is the private GitHub repository Daan298261/splatvr-studio. Run quality gates locally per the owner's instruction to skip hosted CI and GitHub spending.
+Topic branch local-360-exports continues phase-0. Follow [AGENTS.md](AGENTS.md), [README.md](README.md) and [BACKLOG.md](BACKLOG.md). The origin is the private GitHub repository Daan298261/splatvr-studio. Run quality gates locally per the owner's instruction to skip hosted CI and GitHub spending.
 
 ## Verified locally
 
@@ -25,7 +25,7 @@ The supplied original phone recording ran through the pinned native Windows chai
 
 ## Local reconstruction command
 
-The development command runs the verified OOOSplat pipeline using an imported perspective project and publishes validated scene and sparse PLYs with a versioned per-run report. Reports distinguish registration coverage from completed artifact generation. The import manifest stays immutable. The previous results survive interrupted, failed and retried runs. [Usage and output contract](docs/LOCAL-WORKFLOW.md)
+The development command runs the verified OOOSplat pipeline using an imported perspective or stitched ERP project and publishes validated scene and sparse PLYs with a versioned per-run report. Reports distinguish registration coverage from completed artifact generation. The import manifest stays immutable. The previous results survive interrupted, failed and retried runs. [Usage and output contract](docs/LOCAL-WORKFLOW.md)
 
 ## Automatic offline preview
 
@@ -35,14 +35,22 @@ A standalone offline preview now derives its opening camera from the trained COL
 
 The pinned native pipeline reconstructed a synthetic moving equirectangular clip. All 36 frames registered in one connected track graph. The validator matched 216 derived pinhole faces to their source timestamps and verified shared optical centers. The recovered trajectory fit the known path to 0.0194% normalized RMS error, and the separate outputs contained 400,601 Gaussian splats and 14,665 genuine sparse RGB points. Local verification passed all applicable gates. The supplied phone recording is still the only capture in the sample folder. [Reproduction and local artifacts](docs/ERP-POC.md)
 
-The rotation-only control failed at SfM initialization and published no PLY. Product-level recovery guidance is still open. Independent artifact QA repeated the moving checks, matched every sparse XYZ/RGB record against the authoritative model and confirmed rejection of a deliberately shifted timestamp.
+The rotation-only control failed at SfM initialization and published no PLY. Independent artifact QA repeated the moving checks, matched every sparse XYZ/RGB record against the authoritative model and confirmed rejection of a deliberately shifted timestamp.
 
 - ES-REVIEW: APPROVE — independent session /root/workflow_review verified full rotations, fixture intrinsics, timestamps and exact sparse XYZ/RGB records on the native artifacts.
 - ES-QA: PASS — independent session /root/workflow_qa verified the native artifacts and the timestamp rejection case.
 
+## Physical 360° proof and aligned paired exports
+
+POC-02 and EXP-01 passed locally. The physical Temple2 capture registered 52/52 views in one connected track graph, with 312 synchronized cube-face poses and 0.745 px mean reprojection error. The diagnostic run produced 564,745 splats and 12,538 authoritative sparse RGB points. The updated collector reproduced the original full phone run's 129,577 splats and 3,388 sparse points. The export manifest describes the raw PLY coordinate frame and checks the training seed. [Evidence and reproduction](docs/ERP-POC.md)
+
+ES-REVIEW APPROVE by /root/workflow_review and ES-QA PASS by /root/workflow_qa. The latter checked physical source PTS against actual video packets, verified the camera rotations and translation, and matched every sparse XYZ/RGB record to the tracked COLMAP model. Chrome offline rendered the 360° preview, orbit changed the rendered frame, and reset was exercised without external requests or page errors.
+
+The normal import-to-preview command completed on the physical ERP clip in run 0022ea5c78dc. It published 562,393 Gaussian splats, 12,525 XYZ/RGB points and one offline preview with the original project unchanged. A modified copy of the real Brush seed was rejected without publishing exports. A wrongly selected ERP projection on the phone clip was rejected before native startup. All 38 local automated tests passed, with 92.90% branch-aware Python coverage and 14 applicable local gates passing.
+
 ## Resume here
 
-1. Collect a moving stitched ERP capture for POC-02 and record timestamp-linked pose evidence using the synthetic run as a reference. Raise coverage on representative perspective recordings before adopting a default sampling policy. Use the [local reconstruction command](docs/LOCAL-WORKFLOW.md) for perspective projects.
-2. Integrate the native ERP path with the product paired-export command and verify alignment across capture models. The perspective CLI already publishes both PLYs and an optional preview. The native ERP fixture has validated outputs. Product ERP export and preview remain open.
+1. Raise coverage on representative perspective recordings and measure other 360° cameras before adopting a default sampling policy. Use the [local reconstruction command](docs/LOCAL-WORKFLOW.md) for both supported projections.
+2. Prioritize the no-terminal desktop flow and stage recovery. Native dual-fisheye input remains future work. Existing stitched ERP results can exercise the viewer packaging path.
 3. Pin a compatible Godot/GDGS pair and exercise an attached HTC Vive. SteamVR OpenXR runtime is installed. No attached Vive was detected. Use a real viewer-only station for air-gap and portability tests. See [risks](docs/RISKS.md).
 4. Use the local verifier and pinned engines. The build wheel exists. The offline installer, installer license inventory and network-isolation checks are open. Deferred AI and Unity work remain outside this phase.

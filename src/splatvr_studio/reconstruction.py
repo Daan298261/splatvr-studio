@@ -6,8 +6,12 @@ import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
 from .local_files import local_path
+
+if TYPE_CHECKING:
+    from .media import VideoMetadata
 
 _NATIVE_SUMMARY_LIMIT = 256 * 1024
 COVERAGE_REVIEW_RATIO = 0.8
@@ -43,7 +47,7 @@ def project_source(project: Path) -> tuple[Path, str]:
         raise ValueError("Choose an imported SplatVR project with manifest version 1.")
     entry = manifest.get("source")
     if not isinstance(entry, dict) or entry.get("type") != "video":
-        raise ValueError("Reconstruction currently requires an imported phone video.")
+        raise ValueError("Reconstruction requires an imported local video.")
     name = entry.get("relativePath")
     if not isinstance(name, str):
         raise TypeError("Expected a relative source path in project.json.")
@@ -64,6 +68,15 @@ def project_source(project: Path) -> tuple[Path, str]:
     if entry.get("sha256") != digest:
         raise ValueError("Source checksum differs from the project. Import the current file again.")
     return source, digest
+
+
+def validate_erp_video(source: Path, metadata: VideoMetadata) -> None:
+    if (
+        source.suffix.lower() != ".mp4"
+        or metadata.width != 2 * metadata.height
+        or metadata.rotation % 180
+    ):
+        raise ValueError("360° mode requires a stitched, monoscopic 2:1 equirectangular MP4.")
 
 
 def read_native_result(log: Path, native_root: Path) -> NativeResult:

@@ -1,4 +1,4 @@
-"""Collect distinct, validated PLY exports from a completed OOOSplat perspective run."""
+"""Collect distinct, validated PLY exports from a completed native run."""
 
 import argparse
 import hashlib
@@ -19,26 +19,30 @@ def sha256(path: Path) -> str:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def build_preview(
-    upstream: Path, colmap: Path, training_model: Path, workspace: Path, scene: Path
-) -> dict[str, str]:
-    text_model = workspace / "camera-model"
-    text_model.mkdir()
+def convert_model(colmap: Path, model: Path, output: Path, format_name: str) -> None:
     subprocess.run(
         [
             str(colmap),
             "model_converter",
             "--input_path",
-            str(training_model),
+            str(model),
             "--output_path",
-            str(text_model),
+            str(output),
             "--output_type",
-            "TXT",
+            format_name,
         ],
-        cwd=text_model,
+        cwd=output.parent,
         check=True,
-        timeout=60,
+        timeout=120,
     )
+
+
+def build_preview(
+    upstream: Path, colmap: Path, model: Path, workspace: Path, scene: Path, *, panorama: bool
+) -> dict[str, str]:
+    text_model = workspace / "camera-model"
+    text_model.mkdir()
+    convert_model(colmap, model, text_model, "TXT")
     preview = scene.with_name("preview.html")
     builder = Path(__file__).with_name("build-poc-preview.py")
     subprocess.run(
@@ -50,6 +54,7 @@ def build_preview(
             str(text_model),
             str(preview),
             "--colmap-text",
+            *(["--panorama-front"] if panorama else []),
         ],
         check=True,
         timeout=90,
@@ -65,6 +70,9 @@ def main() -> None:
     )
     parser.add_argument("output", type=Path)
     parser.add_argument(
+        "--projection", choices=("perspective", "equirectangular"), default="perspective"
+    )
+    parser.add_argument(
         "--preview-upstream", type=Path, help="Verified checkout with offline viewer assets"
     )
     args = parser.parse_args()
@@ -77,9 +85,8 @@ def main() -> None:
     model = local_path(run / "work/colmap/authoritative")
     training_model = local_path(run / "work/brush/dataset/sparse/0")
     hashes = {name: sha256(model / name) for name in ("cameras.bin", "images.bin", "points3D.bin")}
-    training_matches = all(
-        sha256(training_model / name) == digest for name, digest in hashes.items()
-    )
+    training_hashes = {name: sha256(training_model / name) for name in hashes}
+    training_matches = hashes == training_hashes
 
     with TemporaryDirectory(prefix=".splat-exports-", dir=output.parent) as work:
         staged = Path(work) / "outputs"
@@ -88,22 +95,13 @@ def main() -> None:
         sparse = staged / "points_sparse.ply"
         shutil.copyfile(source, scene)
         gaussian_info = validate_ply(scene, "gaussian")
-        subprocess.run(
-            [
-                str(colmap),
-                "model_converter",
-                "--input_path",
-                str(model),
-                "--output_path",
-                str(sparse),
-                "--output_type",
-                "PLY",
-            ],
-            cwd=staged,
-            check=True,
-            timeout=120,
-        )
+        convert_model(colmap, model, sparse, "PLY")
         sparse_info = validate_ply(sparse, "sparse")
+        if not training_matches:
+            seed = Path(work) / "training-seed.ply"
+            convert_model(colmap, training_model, seed, "PLY")
+            if sha256(seed) != sparse_info.sha256:
+                raise ValueError("Gaussian training seed and authoritative XYZ/RGB cloud differ.")
         manifest: dict[str, object] = {
             "schemaVersion": 1,
             "scene": {"path": scene.name, "format": "gaussian-ply", **asdict(gaussian_info)},
@@ -114,10 +112,27 @@ def main() -> None:
             },
             "sourceModelSha256": hashes,
             "trainingModelByteMatch": training_matches,
+            "trainingModelSha256": training_hashes,
+            "trainingSeedPlySha256": sparse_info.sha256,
+            "coordinateFrame": {
+                "world": "colmap-reconstruction",
+                "scale": "arbitrary",
+                "pointsToScene": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+            },
         }
         if args.preview_upstream is not None:
+            panorama = args.projection == "equirectangular"
+            # The staged Brush dataset aliases image names. The derived cache keeps cube faces.
+            preview_model = (
+                local_path(run / "work/panorama-training/sparse/0") if panorama else training_model
+            )
             manifest["preview"] = build_preview(
-                local_path(args.preview_upstream), colmap, training_model, Path(work), scene
+                local_path(args.preview_upstream),
+                colmap,
+                preview_model,
+                Path(work),
+                scene,
+                panorama=panorama,
             )
         (staged / "exports.json").write_text(
             json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8"

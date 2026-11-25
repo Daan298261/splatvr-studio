@@ -4,7 +4,29 @@ from pathlib import Path
 
 import pytest
 
-from splatvr_studio.reconstruction import project_source, read_native_result
+from splatvr_studio.media import VideoMetadata
+from splatvr_studio.reconstruction import project_source, read_native_result, validate_erp_video
+
+
+@pytest.mark.parametrize(
+    ("name", "width", "rotation", "valid"),
+    [
+        ("stitched.mp4", 3840, 0, True),
+        ("inverted.MP4", 3840, 180, True),
+        ("portrait.mp4", 3840, -90, False),
+        ("phone.mp4", 1920, 0, False),
+        ("container.mov", 3840, 0, False),
+    ],
+)
+def test_erp_requires_explicit_usable_layout(
+    name: str, width: int, rotation: int, valid: bool
+) -> None:
+    metadata = VideoMetadata(width, 1920, "h264", 8.0, "50/1", rotation, "test")
+    if valid:
+        validate_erp_video(Path(name), metadata)
+    else:
+        with pytest.raises(ValueError, match="stitched"):
+            validate_erp_video(Path(name), metadata)
 
 
 def test_source_is_local_and_matches_manifest(tmp_path: Path) -> None:
@@ -67,7 +89,7 @@ def test_reads_native_summary_and_checks_scope(tmp_path: Path) -> None:
     [
         ([], "version 1"),
         ({"schemaVersion": 2}, "version 1"),
-        ({"schemaVersion": 1, "source": {"type": "images"}}, "phone video"),
+        ({"schemaVersion": 1, "source": {"type": "images"}}, "local video"),
         ({"schemaVersion": 1, "source": {"type": "video"}}, "relative source path"),
         (
             {"schemaVersion": 1, "source": {"type": "video", "relativePath": "source/a.mp4"}},

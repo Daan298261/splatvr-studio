@@ -1,4 +1,4 @@
-# Local perspective workflow
+# Local video reconstruction workflow
 
 The development command runs reconstruction and paired export from a project created by the normal import command. It uses the previously verified OOOSplat checkout and engine bundle in place. No additional runtime dependency is installed.
 
@@ -8,15 +8,23 @@ The development command runs reconstruction and paired export from a project cre
 
 Use the pinned checkout prepared by scripts/audit-ooosplat.ps1. Supply a trusted checkout on a local volume. For perspective phone footage the command starts at 3 FPS and the Fast upstream preset, as used in the [phone proof of concept](PHONE-POC.md). The sampling rate and native preset can be selected explicitly. Add --preview to include a self-contained preview.html in the result. Build the viewer first with npm run build:html-viewer in the verified OOOSplat checkout. The starting view is derived from a registered Brush training camera with strong sparse-track support. The command stores the preview path and checksum with the exports.
 
+For stitched 360° video, explicitly select `--projection equirectangular`. Use a full monoscopic 2:1 equirectangular MP4. Export any dual-fisheye recording from the camera vendor's local stitching tool first. A 2:1 frame size alone does not identify projection. For the 360° preview, the starting view uses the first derived frame's front face when geometry is in front of that camera. Other derived faces provide a fallback. [Physical 360° verification](ERP-POC.md#physical-360-capture)
+
+~~~powershell
+.\.venv\Scripts\python.exe scripts\reconstruct.py 'D:\Projects\Panorama' --upstream 'D:\Engines\ooosplat' --projection equirectangular --fps 6 --quality fast --preview
+~~~
+
 ## Output and recovery
 
 Each run gets a new directory under runs/ in the project. The command gives you the path to native.log as soon as it starts. To follow native progress in a second PowerShell window, run Get-Content -Wait against that path.
 
 Once native processing and export validation finish, the command prints the path to result/result.json. That file records the source checksum, native executable hashes, settings, elapsed reconstruction time, attempted views and registered views. exports.json links the Gaussian and sparse RGB PLYs and records their checksums and source model checks. The CLI reports a coverage warning below 80% registered. This review threshold highlights incomplete captures and does not measure scene accuracy.
 
+The paired PLYs use the same arbitrary-scale COLMAP world coordinates. The export manifest records the identity transform from XYZ/RGB points to Gaussian scene coordinates, the training seed hash and both model hashes. The authoritative model retains the sparse tracks. Panorama training intentionally clears them and uses derived cameras. The collector verifies the same exported seed coordinates and colors with the pinned COLMAP converter before publishing. The offline HTML viewer applies its own display orientation.
+
 The source must match the imported manifest. The command passes a checksum-verified snapshot through restricted local FFprobe admission before starting the native process. Native work and process temporary files use a per-run directory under the validated Windows user Temp directory. A complete paired result becomes visible through a single rename after native scratch cleanup. A failed or interrupted attempt leaves earlier results and the imported project intact. Retry by running the command again. Automatic stage resume is separate work. The original source and project.json remain unchanged.
 
-The workflow supports perspective MP4/MOV projects. Rig support, end-user desktop integration, headset playback and system-wide air-gap certification remain open.
+For a failed initial camera pair, walk the camera through a static scene and preserve overlap across views. A sweep from a fixed tripod may supply too little parallax. Native execution is serialized. A busy engine returns a retry message with a log path. The workflow supports perspective MP4/MOV and stitched ERP MP4. Native dual-fisheye rig support, the no-terminal desktop workflow, headset playback and system-wide air-gap certification remain open.
 
 ## Windows verification
 

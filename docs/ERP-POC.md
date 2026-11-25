@@ -1,6 +1,27 @@
-# Synthetic 360° reconstruction on Windows
+# 360° reconstruction on Windows
 
-The pinned OOOSplat headless pipeline reconstructed a 6-second, monoscopic equirectangular clip rendered from a textured room with known camera motion. The run used the RTX 5070 Ti at the fast preset, with all 36 frames sampled and no change to the native engines. The Python product command still accepts perspective video only. [Pinned panoramic pipeline](https://github.com/ooolabdev/ooosplat/blob/d6ae37b46d507f67889a8da66070ae7f69556769/docs/PANORAMA_VIDEO_V1.md)
+## Physical 360° capture
+
+The Temple2 recording is a stitched export from an Insta360 One X. It is 3840×1920 at 50 FPS for 8.68 seconds. The verified clip is `Unprocessed/Temple2/VID_20190329_160528_00_005-flowstate.mp4` in the University of Bath OmniPhotos v2 archive. SHA-256 is `493ad2ec3c58cb9f81c86c1786dfcf0d0a8209a50d7f73ccd64700a5c6d168ad`. The fixture is kept in local scratch storage. Credit Tobias Bertel, Mingze Yuan, Reuben Lindroos and Christian Richardt. [Dataset and CC BY 4.0 terms](https://researchdata.bath.ac.uk/948/)
+
+| Check | Local result |
+| --- | --- |
+| Spherical SfM | 52 of 52 views registered at a 6 FPS target. All cameras belong to one connected graph with 166,952 track observations and a mean reprojection error of 0.745 px. |
+| Time and pose | 312 co-centered pinhole faces across all registered ERP views. Independent QA matched each source index, timestamp and PTS to the original FFprobe video packets and compared each face's full rotation to the spherical pose. |
+| Translation | Maximum camera separation was 22.7% of the median distance from the camera path's mean position to the sparse geometry. This ratio uses the reconstruction's arbitrary scale. No survey or ground-truth geometry was supplied. |
+| Gaussian scene | 564,745 splats with finite payload and verified schema in the native diagnostic run. |
+| Sparse cloud | 12,538 XYZ/RGB points. Every record matched the authoritative COLMAP model. The derived Brush seed preserved coordinates and colors while clearing spherical tracks. |
+| Native runtime | 241 seconds on the RTX 5070 Ti in the diagnostic run with the Fast preset. |
+
+The native diagnostic command and model-conversion procedure below also apply to Temple2. Use the original clip directly and append `--physical` to the checker command. The local diagnostic report is `%TEMP%\svr-real-erp\temple2-evidence.json`. The product workflow uses the same pinned backend and stores the paired exports, coordinate transform and optional standalone HTML. [Product command](LOCAL-WORKFLOW.md)
+
+With the normal project import and reconstruction command, run `0022ea5c78dc` registered 52 of 52 views in 238 seconds. It published 562,393 splats and 12,525 sparse XYZ/RGB points. Independent QA checked all payload rows, the identity frame transform, the imported source hash and the embedded preview. Chrome in an offline context rendered the WebGPU scene, responded to orbit, and supported reset with zero external HTTP requests and no page errors. Artifacts are under `%TEMP%\svr-real-erp\temple2-project\runs\0022ea5c78dc\result`. The separately replayed phone collector published 129,577 splats and 3,388 XYZ/RGB points in `%TEMP%\svr-real-erp\phone-reexport`.
+
+The pinned pipeline accepts stitched mono ERP. For dual-fisheye or proprietary .insv source, local camera-vendor stitching to full ERP is the compatible preprocessing route. Native calibrated dual-fisheye ingest and its per-camera lens models remain open. The dataset provided the stitched file, so this run did not execute the vendor stitching step. [OOOSplat input constraints](https://github.com/ooolabdev/ooosplat/blob/d6ae37b46d507f67889a8da66070ae7f69556769/docs/PANORAMA_VIDEO_V1.md) · [Insta360 MP4 export](https://onlinemanual.insta360.com/oner/en-us/studio/export)
+
+## Synthetic 360° reconstruction
+
+The pinned OOOSplat headless pipeline reconstructed a 6-second, monoscopic equirectangular clip rendered from a textured room with known camera motion. The run used the RTX 5070 Ti at the Fast preset, with all 36 frames sampled and no change to the native engines. [Pinned panoramic pipeline](https://github.com/ooolabdev/ooosplat/blob/d6ae37b46d507f67889a8da66070ae7f69556769/docs/PANORAMA_VIDEO_V1.md)
 
 | Check | Local result |
 | --- | --- |
@@ -15,9 +36,11 @@ The native binary, source footage, cached cube faces, logs and PLYs are local. T
 
 ## Stationary negative control
 
-The same generator's `--stationary` mode held the optical center fixed while rotating. The native CLI exited 1 after spherical COLMAP failed to find an initial pair. It published no final PLY. The native diagnostic says the sparse model could not be created. Product guidance to move the camera and capture parallax remains open. Local log at `%TEMP%\svr-erp\stationary.log`.
+The same generator's `--stationary` mode held the optical center fixed while rotating. The native CLI exited 1 after spherical COLMAP failed to find an initial pair. It published no final PLY. Local log at `%TEMP%\svr-erp\stationary.log`.
 
 To reproduce, add `--stationary` to the generator command below and run the encode and native generation commands in a fresh directory. Expect a nonzero exit from native generation and no final PLY.
+
+The project command also exited 1 on this clip. It retained the native log, published no result directory, and advised moving the camera through the scene to capture overlapping views with parallax. The follow-up log is `%TEMP%\svr-real-erp\stationary-verified.log`.
 
 ## Reproduce the moving fixture
 
@@ -41,4 +64,4 @@ $env:PYTHONPATH = (Resolve-Path src).Path
 python scripts/check-erp-fixture.py "$work/panorama-training/manifest.json" "$work/inputs/0000/panorama-frame-times.json" "$out/authoritative" "$out/sphere" "$out/training" "$run/final.ply" "$out/points_sparse.ply"
 ```
 
-The fixture has no lens-stitching seams, moving subjects, motion blur or stabilization artifacts. A moving recording from a physical 360° camera is still required for POC-02 and AT-02. Dual-fisheye ingest remains untested. Device portability and HTC Vive acceptance remain separately tracked.
+The synthetic fixture provides known camera motion without lens-stitching seams, moving subjects, motion blur or stabilization artifacts. The physical fixture provides a separate capture check. Device portability and HTC Vive acceptance remain separately tracked.

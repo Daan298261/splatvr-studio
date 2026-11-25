@@ -54,7 +54,7 @@ def _axes(pose: list[str]) -> tuple[Vector, Vector, Vector]:
     return (-cx, -cy, cz), (-third[0], -third[1], third[2]), (second[0], second[1], -second[2])
 
 
-def _depth(model: Path, center: Vector, forward: Vector) -> float:
+def _depth(model: Path, center: Vector, forward: Vector) -> float | None:
     depths = []
     for row in _records(model / "points3D.txt"):
         if row:
@@ -63,26 +63,46 @@ def _depth(model: Path, center: Vector, forward: Vector) -> float:
             depth = _dot(delta, forward)
             if math.isfinite(depth) and depth > 0:
                 depths.append(depth)
-    if not depths:
-        raise ValueError("No visible sparse geometry for the registered preview camera.")
-    return median(depths)
+    return median(depths) if depths else None
 
 
-def camera_view(model: Path) -> dict[str, object]:
+def camera_view(model: Path, *, panorama: bool = False) -> dict[str, object]:
     frames = _records(model / "images.txt")
-    view, tracks = max(
-        (
-            (pose, sum(int(point) >= 0 for point in observations[2::3]))
-            for pose, observations in zip(frames, frames, strict=True)
-            if len(pose) >= 10
-        ),
-        key=lambda item: item[1],
-        default=([], 0),
+    views = (
+        (pose, observations)
+        for pose, observations in zip(frames, frames, strict=True)
+        if len(pose) >= 10
     )
-    if not view or not tracks:
-        raise ValueError("No registered camera with sparse tracks for preview.")
-    center, forward, up = _axes(view[1:8])
-    distance = _depth(model, center, forward)
+    if panorama:
+        candidates = sorted(
+            (pose for pose, _ in views),
+            key=lambda pose: (
+                pose[9].partition("/")[0],
+                not pose[9].endswith("/front.png"),
+                pose[9],
+            ),
+        )
+        if not any(pose[9].endswith("/front.png") for pose in candidates):
+            raise ValueError("No registered front cube face for preview.")
+    else:
+        view, tracks = max(
+            (
+                (pose, sum(int(point) >= 0 for point in observations[2::3]))
+                for pose, observations in views
+            ),
+            key=lambda item: item[1],
+            default=([], 0),
+        )
+        if not tracks:
+            raise ValueError("No registered camera with sparse tracks for preview.")
+        candidates = [view]
+    for view in candidates:
+        center, forward, up = _axes(view[1:8])
+        distance = _depth(model, center, forward)
+        if distance is not None:
+            break
+    else:
+        raise ValueError("No visible sparse geometry for the registered preview camera.")
     yaw = math.atan2(-forward[0], -forward[2])
     pitch = math.asin(max(-1, min(1, -forward[1])))
     cos_yaw, sin_yaw = math.cos(yaw), math.sin(yaw)

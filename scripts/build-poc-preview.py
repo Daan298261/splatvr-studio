@@ -21,14 +21,23 @@ def main() -> None:
     )
     parser.add_argument("output", type=Path)
     parser.add_argument("--colmap-text", action="store_true")
+    parser.add_argument(
+        "--panorama-front", action="store_true", help="Use the first ERP front face"
+    )
     args = parser.parse_args()
+    if args.panorama_front and not args.colmap_text:
+        parser.error("--panorama-front requires --colmap-text")
     upstream, scene, view, output = map(
         local_path, (args.upstream, args.scene, args.view, args.output)
     )
     if output.exists():
         raise FileExistsError(output)
     info = validate_ply(scene, "gaussian")
-    camera = camera_view(view) if args.colmap_text else json.loads(view.read_text("utf-8"))
+    camera = (
+        camera_view(view, panorama=args.panorama_front)
+        if args.colmap_text
+        else json.loads(view.read_text("utf-8"))
+    )
     settings = json.dumps(
         {"locale": "en", "splatCount": info.vertices, "view": camera},
         allow_nan=False,
