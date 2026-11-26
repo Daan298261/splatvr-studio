@@ -50,10 +50,12 @@ def project_source(project: Path) -> tuple[Path, str]:
 def project_sources(project: Path) -> list[tuple[Path, str]]:
     project = local_path(project)
     manifest = json.loads(local_path(project / "project.json").read_text("utf-8"))
-    if not isinstance(manifest, dict) or manifest.get("schemaVersion") not in (1, 2):
-        raise ValueError("Choose an imported SplatVR project with manifest version 1 or 2.")
+    if not isinstance(manifest, dict) or manifest.get("schemaVersion") not in (1, 2, 3):
+        raise ValueError("Choose an imported SplatVR project with manifest version 1, 2 or 3.")
     if manifest["schemaVersion"] == 1:
         return [_project_source(project, manifest.get("source"), ("source",))]
+    if manifest["schemaVersion"] == 3:
+        return _mixed_sources(project, manifest.get("sources"))
     entries = manifest.get("sources")
     if not isinstance(entries, list) or not 2 <= len(entries) <= 32:
         raise ValueError("A multi-clip project must contain 2 to 32 sources.")
@@ -64,6 +66,27 @@ def project_sources(project: Path) -> list[tuple[Path, str]]:
     if len({digest for _, digest in sources}) != len(sources):
         raise ValueError("A multi-clip project cannot contain duplicate sources.")
     return sources
+
+
+def _mixed_sources(project: Path, entries: object) -> list[tuple[Path, str]]:
+    """Schema 3: videos and image sets (folders); image sets are returned as directories."""
+    from .sources import MAX_SETS, verify_image_set
+
+    if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_SETS:
+        raise ValueError(f"A project must contain 1 to {MAX_SETS} sources.")
+    sources = [
+        verify_image_set(project, entry, index)
+        if isinstance(entry, dict) and entry.get("type") == "images"
+        else _project_source(project, entry, ("source", f"{index:04d}"))
+        for index, entry in enumerate(entries, 1)
+    ]
+    if len({digest for _, digest in sources}) != len(sources):
+        raise ValueError("A project cannot contain duplicate sources.")
+    return sources
+
+
+def project_has_images(project: Path) -> bool:
+    return any(path.is_dir() for path, _ in project_sources(project))
 
 
 def _project_source(project: Path, entry: object, prefix: tuple[str, ...]) -> tuple[Path, str]:

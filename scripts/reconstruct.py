@@ -7,6 +7,7 @@ continued with ``--resume`` when the engine provides the ``resume`` command.
 """
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -26,6 +27,7 @@ from splatvr_studio.checkpoints import (
     resume_candidate,
     save_attempt,
     utc_now,
+    write_json_atomic,
 )
 from splatvr_studio.local_files import local_path
 from splatvr_studio.media import probe_video
@@ -37,6 +39,7 @@ from splatvr_studio.native_process import (
     SupervisionReport,
     run_supervised,
 )
+from splatvr_studio.progress import history_key, record_history, timing_history_path
 from splatvr_studio.reconstruction import (
     COVERAGE_REVIEW_RATIO,
     file_sha256,
@@ -44,8 +47,12 @@ from splatvr_studio.reconstruction import (
     read_native_result,
     validate_erp_video,
 )
+from splatvr_studio.sources import image_size
+from splatvr_studio.sparse_only import sparse_model_ready, sparse_result
 
 EXPORT_IDLE_LIMIT_S = 30 * 60.0
+EXHAUSTIVE_PHOTO_LIMIT = 300  # all-pairs matching beyond this gets slow
+SMALL_PHOTO_SET = 30  # the engine asks for confirmation below this
 
 
 def check_source_snapshot(source: Path, expected: str) -> None:
@@ -90,10 +97,17 @@ def run_native(
     *,
     control: RunControl | None = None,
     idle_limit_s: float = DEFAULT_IDLE_LIMIT_S,
+    finish_when: Callable[[], bool] | None = None,
 ) -> SupervisionReport:
     """Run the native engine under activity supervision; no wall-clock limit."""
     report = run_supervised(
-        command, cwd=root, env=env, log=log, control=control, idle_limit_s=idle_limit_s
+        command,
+        cwd=root,
+        env=env,
+        log=log,
+        control=control,
+        idle_limit_s=idle_limit_s,
+        finish_when=finish_when,
     )
     if report.exit_code != 0:
         message = native_failure_message(log)
@@ -139,6 +153,17 @@ def stage_sources(
     folder.mkdir(parents=True, exist_ok=True)
     staged = []
     for index, (source, digest) in enumerate(sources, 1):
+        if source.is_dir():
+            staged.append(str(stage_image_set(source, folder / f"{index:04d}-{source.name}")))
+            if projection == "equirectangular":
+                for image in sorted(Path(staged[-1]).iterdir()):
+                    width, height = image_size(image)
+                    if width != 2 * height:
+                        raise ValueError(
+                            "360° mode requires stitched 2:1 equirectangular photos. "
+                            f"{image.name} is {width} x {height}."
+                        )
+            continue
         target = folder / (
             source.name if len(sources) == 1 else f"{index:04d}{source.suffix.lower()}"
         )
@@ -154,6 +179,43 @@ def stage_sources(
     return staged
 
 
+def stage_image_set(source: Path, target: Path) -> Path:
+    """Copy a verified project image set into the work root, reusing identical files."""
+    target.mkdir(parents=True, exist_ok=True)
+    wanted = {path.name for path in source.iterdir() if path.is_file()}
+    extra = sorted(path.name for path in target.iterdir() if path.name not in wanted)
+    if extra:
+        raise ValueError(f"Unexpected files in the staged image set: {', '.join(extra[:3])}")
+    for image in sorted(source.iterdir()):
+        if not image.is_file():
+            continue
+        digest = file_sha256(image)
+        copied = target / image.name
+        if not copied.is_file() or file_sha256(copied) != digest:
+            partial = target.with_name(f".{target.name}.{image.name}.partial")
+            shutil.copyfile(image, partial)
+            check_source_snapshot(partial, digest)
+            os.replace(partial, copied)
+    return target
+
+
+def image_options(sources: list[tuple[Path, str]], order: str) -> list[str]:
+    """Native confirmations for photo sets: matching order and the <30 photo warning."""
+    counts = [
+        sum(1 for path in folder.iterdir() if path.is_file())
+        for folder, _ in sources
+        if folder.is_dir()
+    ]
+    if not counts:
+        return []
+    if order == "auto":
+        order = "exhaustive" if sum(counts) <= EXHAUSTIVE_PHOTO_LIMIT else "sequential"
+    options = ["--image-order", order]
+    if min(counts) < SMALL_PHOTO_SET:
+        options.append("--accept-small-image-warning")
+    return options
+
+
 def reconstruct(
     project: Path,
     upstream: Path,
@@ -167,6 +229,7 @@ def reconstruct(
     control: RunControl | None = None,
     resume: bool = False,
     idle_limit_s: float = DEFAULT_IDLE_LIMIT_S,
+    image_order: str = "auto",
 ) -> Path:
     project, upstream = local_path(project), local_path(upstream)
     sources = project_sources(project)
@@ -195,6 +258,7 @@ def reconstruct(
             str(saved["requestedOutputs"]),
             bool(saved["preview"]),
         )
+        image_order = str(saved.get("imageOrder", "auto"))
         resumed_from = candidate.attempt
     if not math.isfinite(fps) or not 0.1 <= fps <= 30:
         raise ValueError("Choose a frame sampling rate from 0.1 to 30 FPS.")
@@ -210,7 +274,10 @@ def reconstruct(
         "projection": projection,
         "requestedOutputs": outputs,
         "preview": preview,
+        "imageOrder": image_order,
     }
+    if image_order not in {"auto", "sequential", "exhaustive"}:
+        raise ValueError("Choose photo order auto, sequential or exhaustive.")
     jobs = local_path(project / "runs")
     job = local_path(jobs / uuid4().hex[:12])
     job.mkdir(parents=True)
@@ -282,12 +349,26 @@ def reconstruct(
                 projection,
                 "--frame-sampling-fps",
                 str(fps),
+                *image_options(sources, image_order),
                 *staged_sources,
             ]
+        # Point cloud only: stop once validated COLMAP geometry exists; skip Gaussian training.
+        sparse_only = outputs == "cloud"
         supervision = run_native(
-            command, native, native_env, log, control=control, idle_limit_s=idle_limit_s
+            command,
+            native,
+            native_env,
+            log,
+            control=control,
+            idle_limit_s=idle_limit_s,
+            finish_when=sparse_model_ready(native, log, log.stat().st_size)
+            if sparse_only
+            else None,
         )
-        result = read_native_result(log, native)
+        if supervision.outcome == "finished-early":
+            result = sparse_result(native, round(supervision.elapsed_s * 1000))
+        else:
+            result = read_native_result(log, native)
         with TemporaryDirectory(prefix=".publish-", dir=job) as workspace:
             staged = Path(workspace) / "output"
             collector = Path(__file__).with_name("collect-poc-exports.py")
@@ -365,6 +446,10 @@ def reconstruct(
                 "projection": projection,
                 "samplingFps": fps,
                 "nativeDurationMs": result.duration_ms,
+                "executionPlan": {
+                    "gaussianTraining": "skipped" if result.splats == 0 else "completed",
+                    "stoppedAfter": "camera-reconstruction" if result.splats == 0 else None,
+                },
                 "candidateViews": result.input_images,
                 "registeredViews": result.registered_images,
                 "registrationRatio": result.registered_ratio,
@@ -377,6 +462,7 @@ def reconstruct(
                     "elapsedSeconds": round(supervision.elapsed_s, 1),
                     "longestQuietSeconds": round(supervision.max_idle_s, 1),
                     "idleLimitSeconds": idle_limit_s,
+                    "stageStartedAtSeconds": supervision.stages,
                 },
                 **({"resumedFrom": resumed_from["runId"]} if resumed_from else {}),
             }
@@ -405,6 +491,15 @@ def reconstruct(
         finish("interrupted")
         raise
     finish("completed", result=f"runs/{job.name}/result/result.json")
+    if supervision is not None and not resume:
+        with contextlib.suppress(OSError):
+            record_history(
+                timing_history_path(),
+                history_key(projection, quality),
+                supervision.stages,
+                supervision.elapsed_s,
+                write=write_json_atomic,
+            )
     if on_log is None:
         if result.limited_coverage:
             sys.stderr.write(

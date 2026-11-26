@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 import tkinter as tk
 from collections.abc import Callable
 from pathlib import Path
@@ -17,9 +18,18 @@ from reconstruct import RunInterrupted, engine_tools, reconstruct
 from splatvr_studio.checkpoints import RESUMABLE, attempts, set_aside_work
 from splatvr_studio.local_files import local_path
 from splatvr_studio.native_process import RunControl
-from splatvr_studio.projects import import_videos
+from splatvr_studio.progress import (
+    EtaTracker,
+    duration,
+    history_key,
+    latest,
+    load_history,
+    tail,
+    timing_history_path,
+)
 from splatvr_studio.reconstruction import project_sources, supports_erp
 from splatvr_studio.scene_package import export_package
+from splatvr_studio.sources import import_collection
 
 NAVY = "#062745"
 BLUE = "#004682"
@@ -117,6 +127,7 @@ class CaseWorkspace:
             pass  # Keep project tools available and show the engine recovery message.
         self.projection = tk.StringVar(value=next(iter(PROJECTIONS)))
         self.erp_available = False
+        self.recursive = tk.BooleanVar(value=False)
         self.projection_hint = tk.StringVar()
         self.preset = tk.StringVar(value="Quick")
         self.fps = tk.StringVar(value="3")
@@ -128,6 +139,9 @@ class CaseWorkspace:
         self.active = tk.StringVar(value="No project loaded")
         self.detail = tk.StringVar(value="Choose clips or open an existing SplatVR project.")
         self.result_text = tk.StringVar(value="Artifacts appear after a successful run.")
+        self.timing = tk.StringVar(value="")
+        self.tracker: EtaTracker | None = None
+        self.history_key = ""
         self.percent = tk.DoubleVar(value=0)
         self.project: Path | None = None
         self.imported_source: str | None = None
@@ -183,16 +197,23 @@ class CaseWorkspace:
         right = tk.Frame(body, bg=SURFACE)
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
         right.grid(row=0, column=1, sticky="nsew")
-        source = section(left, "Source clips")
+        source = section(left, "Source material")
         source.pack(fill="x", pady=(0, 12))
         form = tk.Frame(source, bg=PAPER)
         form.pack(fill="x", padx=20, pady=(0, 14))
-        self.field(form, "MP4 or MOV clips", self.source, self.choose_source)
+        self.field(form, "Videos (MP4/MOV) or photos (JPEG/PNG)", self.source, self.choose_source)
+        folder_row = tk.Frame(form, bg=PAPER)
+        folder_row.pack(fill="x", pady=(0, 8))
+        folder_button = ttk.Button(folder_row, text="Add image folder…", command=self.choose_folder)
+        folder_button.pack(side="left")
+        recursive = ttk.Checkbutton(folder_row, text="Include sub-folders", variable=self.recursive)
+        recursive.pack(side="left", padx=(10, 0))
+        self.inputs.extend((folder_button, recursive))
         self.field(form, "Project folder", self.destination, self.choose_destination)
         open_button = ttk.Button(form, text="Open existing project…", command=self.choose_project)
         open_button.pack(side="left")
         self.inputs.append(open_button)
-        self.import_button = ttk.Button(form, text="Import clips", command=self.import_source)
+        self.import_button = ttk.Button(form, text="Import sources", command=self.import_source)
         self.import_button.pack(side="right")
         tk.Label(
             source,
@@ -297,6 +318,7 @@ class CaseWorkspace:
             fill="x", padx=20, pady=(10, 9)
         )
         self.wrapped(activity, self.detail)
+        self.wrapped(activity, self.timing)
         controls = tk.Frame(activity, bg=PAPER)
         controls.pack(anchor="w", padx=20, pady=(0, 8))
         self.pause_button = ttk.Button(controls, text="Pause", command=self.pause)
@@ -350,13 +372,34 @@ class CaseWorkspace:
     def choose_source(self) -> None:
         paths = filedialog.askopenfilenames(
             parent=self.root,
-            title="Select clips of the same scene",
-            filetypes=[("Video", "*.mp4 *.mov")],
+            title="Select videos or photos of the same scene",
+            filetypes=[
+                ("Videos and photos", "*.mp4 *.mov *.jpg *.jpeg *.png"),
+                ("Video", "*.mp4 *.mov"),
+                ("Photos", "*.jpg *.jpeg *.png"),
+            ],
         )
         if paths:
-            self.pending_clips = paths
-            self.selection_text = paths[0] if len(paths) == 1 else f"{len(paths)} clips selected"
-            self.source.set(self.selection_text)
+            self.set_pending(tuple(paths))
+
+    def choose_folder(self) -> None:
+        path = filedialog.askdirectory(parent=self.root, title="Add a folder of photos")
+        if path:
+            keep = self.pending_clips if self.source.get() == self.selection_text else ()
+            self.set_pending((*keep, path))
+
+    def set_pending(self, paths: tuple[str, ...]) -> None:
+        self.pending_clips = paths
+        folders = sum(1 for name in paths if Path(name).is_dir())
+        photos = sum(1 for name in paths if Path(name).suffix.lower() in {".jpg", ".jpeg", ".png"})
+        videos = len(paths) - folders - photos
+        parts = [
+            f"{count} {label}{'s' if count != 1 else ''}"
+            for count, label in ((videos, "video"), (photos, "photo"), (folders, "folder"))
+            if count
+        ]
+        self.selection_text = paths[0] if len(paths) == 1 else " + ".join(parts) + " selected"
+        self.source.set(self.selection_text)
 
     def choose_destination(self) -> None:
         path = filedialog.asksaveasfilename(
@@ -381,6 +424,29 @@ class CaseWorkspace:
     def read_project(project: Path) -> tuple[Path, str, str, bool, int]:
         project = local_path(project)
         sources = project_sources(project)
+        manifest = json.loads(local_path(project / "project.json").read_text("utf-8"))
+        if manifest.get("schemaVersion") == 3:
+            sets = manifest["sources"]
+            photos = sum(len(row.get("images", [])) for row in sets if row["type"] == "images")
+            videos = sum(1 for row in sets if row["type"] == "video")
+            sizes = {
+                size
+                for row in manifest["captures"]
+                for size in row.get("resolutions", [f"{row.get('width')}x{row.get('height')}"])
+            }
+            erp = (
+                len(sets) == 1
+                and videos == 0
+                and all(int(w) == 2 * int(h) for w, h in (s.split("x") for s in sizes))
+            )
+            skipped = len(manifest.get("skippedDuplicates", []))
+            detail = f"{photos} photos in {len(sets) - videos} set(s)" + (
+                f" · {videos} video(s)" if videos else ""
+            )
+            if skipped:
+                detail += f" · {skipped} duplicate photo(s) skipped"
+            detail += f" · {', '.join(sorted(sizes))}"
+            return project, f"{len(sets)} verified source set(s)", detail, erp, len(sets)
         if len(sources) > 1:
             return (
                 project,
@@ -415,10 +481,10 @@ class CaseWorkspace:
 
         def job() -> tuple[str, object]:
             probe = str(local_path(Path(self.engine_probe))) if self.engine_probe else None
-            import_videos(sources, project, executable=probe)
+            import_collection(sources, project, recursive=self.recursive.get(), executable=probe)
             return "project", self.read_project(project)
 
-        self.start("Importing clips", "Copying sources and recording checksums.", job)
+        self.start("Importing sources", "Copying sources and recording checksums.", job)
 
     def run(self) -> None:
         project = self.project
@@ -439,6 +505,7 @@ class CaseWorkspace:
             return
         outputs = "both" if cloud and splats else "cloud" if cloud else "splat"
         preview = splats and self.preview.get()
+        self.history_key = history_key(projection, quality)
 
         self.launch(
             "Preparing reconstruction",
@@ -506,6 +573,8 @@ class CaseWorkspace:
         self.detail.set(detail)
         self.stage.configure(fg=BLUE)
         self.percent.set(0)
+        self.tracker = None
+        self.timing.set("")
         self.refresh_controls()
 
         def worker() -> None:
@@ -552,18 +621,44 @@ class CaseWorkspace:
             else:
                 self.finish(kind, value)
         if self.busy and self.log is not None:
-            try:
-                progress = progress_tail(self.log)
-            except OSError:
-                progress = None
-            paused = self.control is not None and self.control.pause.is_set()
-            if progress and not paused and not (self.control and self.control.stop.is_set()):
-                self.percent.set(progress[0])
-                self.activity.set(progress[1])
-            if progress:
-                self.detail.set(f"{progress[0]:.1f}% · Native log available while the engine runs.")
+            self.show_progress(self.log)
         self.refresh_controls()
         self.root.after(250, self.poll)
+
+    def show_progress(self, log: Path) -> None:
+        try:
+            progress = latest(tail(log))
+        except OSError:
+            progress = None
+        if progress is None:
+            return
+        if self.tracker is None:
+            self.tracker = EtaTracker(history=load_history(timing_history_path(), self.history_key))
+        estimate = self.tracker.update(progress, time.monotonic())
+        paused = self.control is not None and self.control.pause.is_set()
+        if not paused and not (self.control and self.control.stop.is_set()):
+            self.percent.set(progress.percent)
+            self.activity.set(progress.label)
+        stage_line, total_line = estimate.lines()
+        finish_at = (
+            time.strftime("%H:%M", time.localtime(time.time() + estimate.total_remaining_s))
+            if estimate.total_remaining_s is not None
+            else "—"
+        )
+        quiet = estimate.last_activity_s
+        self.detail.set(
+            f"{stage_line}\n{total_line} · estimated finish {finish_at}\n{progress.message}"
+            + (
+                f"\nNo new engine message for {duration(quiet)} (still running)"
+                if quiet >= 60
+                else ""
+            )
+        )
+        done = " · ".join(
+            f"{STAGES.get(name, name)} {duration(seconds)}"
+            for name, seconds in estimate.completed.items()
+        )
+        self.timing.set(f"Completed stages: {done}" if done else "")
 
     def finish(self, kind: str, value: object) -> None:
         self.busy = False
@@ -580,7 +675,11 @@ class CaseWorkspace:
             self.destination.set(str(self.project))
             self.active.set(f"Active project  ·  {self.project.name}")
             self.metadata.set(metadata)
-            self.projection.set(next(iter(PROJECTIONS)))
+            # A 2:1 stitched source defaults to 360°: the engine rejects Perspective for
+            # confirmed ERP metadata (Preview18 run e3b4c1627657, INPUT_CHANGED).
+            self.projection.set(
+                "360° (stitched ERP)" if self.erp_available else next(iter(PROJECTIONS))
+            )
             if self.erp_available:
                 hint = "Choose 360° only for a confirmed stitched panorama."
             elif clip_count > 1:

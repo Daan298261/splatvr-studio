@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import subprocess
 import threading
 import time
@@ -65,11 +66,40 @@ class RunControl:
 @dataclass
 class SupervisionReport:
     exit_code: int
-    outcome: str  # completed | failed | stopped | paused | hung
+    outcome: str  # completed | finished-early | failed | stopped | paused | hung
     elapsed_s: float
     max_idle_s: float
     samples: int
     detail: str = ""
+    stages: dict[str, float] = field(default_factory=dict)  # stage -> first seen (s)
+
+
+STAGE_LINE = re.compile(rb"^\s*\d+(?:\.\d+)?% (\w+):", re.MULTILINE)
+
+
+class StageTimeline:
+    """Record when each native stage first appears in the log, from complete lines only."""
+
+    def __init__(self, log: Path, started: float) -> None:
+        self.log = log
+        self.started = started
+        self.offset = _log_size(log)
+        self.stages: dict[str, float] = {}
+
+    def feed(self, now: float) -> None:
+        try:
+            with self.log.open("rb") as stream:
+                stream.seek(self.offset)
+                chunk = stream.read(4 * 1024 * 1024)
+        except OSError:
+            return
+        end = chunk.rfind(b"\n")
+        if end < 0:
+            return
+        for match in STAGE_LINE.finditer(chunk[: end + 1]):
+            stage = match.group(1).decode("ascii", errors="replace")
+            self.stages.setdefault(stage, round(now - self.started, 1))
+        self.offset += end + 1
 
 
 class PowerRequest:
@@ -284,6 +314,7 @@ def run_supervised(
     activity_probe: Callable[[OwnedTree], Activity | None] | None = None,
     popen: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
     power: PowerRequest | None = None,
+    finish_when: Callable[[], bool] | None = None,
 ) -> SupervisionReport:
     """Run a trusted local executable until it ends, is stopped, or truly hangs."""
     control = control or RunControl()
@@ -305,11 +336,28 @@ def run_supervised(
             last_activity = probe(tree)
             last_size = _log_size(log)
             last_change = clock()
+            timeline = StageTimeline(log, started)
             while True:
                 code = process.poll()
                 if code is not None:
+                    timeline.feed(clock())
                     outcome = "completed" if code == 0 else "failed"
-                    return SupervisionReport(code, outcome, clock() - started, max_idle, samples)
+                    return SupervisionReport(
+                        code, outcome, clock() - started, max_idle, samples, "", timeline.stages
+                    )
+                if finish_when is not None and finish_when():
+                    tree.terminate()
+                    process.wait()
+                    timeline.feed(clock())
+                    return SupervisionReport(
+                        0,
+                        "finished-early",
+                        clock() - started,
+                        max_idle,
+                        samples,
+                        "Stopped after the requested outputs were ready.",
+                        timeline.stages,
+                    )
                 if control.stop.is_set():
                     tree.terminate()
                     process.wait()
@@ -336,6 +384,8 @@ def run_supervised(
                 )
                 if active:
                     last_change = now
+                if size != last_size:
+                    timeline.feed(now)
                 last_activity, last_size = activity, size
                 idle = now - last_change
                 max_idle = max(max_idle, idle)

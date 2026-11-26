@@ -88,7 +88,7 @@ def test_reads_native_summary_and_checks_scope(tmp_path: Path) -> None:
     ("manifest", "message"),
     [
         ([], "version 1"),
-        ({"schemaVersion": 3}, "version 1"),
+        ({"schemaVersion": 4}, "version 1"),
         ({"schemaVersion": 2}, "2 to 32 sources"),
         ({"schemaVersion": 1, "source": {"type": "images"}}, "local video"),
         ({"schemaVersion": 1, "source": {"type": "video"}}, "relative source path"),
