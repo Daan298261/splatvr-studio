@@ -30,6 +30,7 @@ from splatvr_studio.progress import (
     timing_history_path,
 )
 from splatvr_studio.reconstruction import project_sources, supports_erp
+from splatvr_studio.resources import ResourceMonitor, Snapshot
 from splatvr_studio.scene_package import export_package
 from splatvr_studio.sources import import_collection
 from splatvr_studio.workspace import RunSummary, last_run, recent, remember
@@ -85,9 +86,18 @@ def progress_tail(log: Path) -> tuple[float, str] | None:
 
 class CaseWorkspace:
     def __init__(
-        self, root: tk.Tk, upstream: str, *, installed: bool = False, build: str = "development"
+        self,
+        root: tk.Tk,
+        upstream: str,
+        *,
+        installed: bool = False,
+        build: str = "development",
+        monitor: ResourceMonitor | None = None,
     ) -> None:
         self.root = root
+        self.monitor = monitor if monitor is not None else ResourceMonitor()
+        self.monitor_done = threading.Event()
+        self.resources = tk.StringVar(value="Measuring resource usage\u2026")
         self.installed = installed
         self.build = build
         root.title(f"SplatVR Studio {build}")
@@ -186,6 +196,15 @@ class CaseWorkspace:
         self.refresh_controls()
         self.show_start()
         self.root.after(250, self.poll)
+        root.bind(
+            "<Destroy>", lambda event: self.monitor_done.set() if event.widget is root else None
+        )
+        self.monitor_state: dict[str, object] = {"folder": Path.home(), "busy": False}
+        threading.Thread(
+            target=watch_resources,
+            args=(self.monitor, self.events, self.monitor_done, self.monitor_state),
+            daemon=True,
+        ).start()
 
     def field(
         self, parent: tk.Widget, label: str, value: tk.StringVar, browse: Callable[[], None]
@@ -205,13 +224,19 @@ class CaseWorkspace:
         tk.Label(header, text="SplatVR Studio", bg=NAVY, fg=PAPER, font=(FONT, 23, "bold")).pack(
             side="left", padx=26, pady=9
         )
+        badges = tk.Frame(header, bg=NAVY)
+        badges.pack(side="right", padx=26)
         tk.Label(
-            header,
+            badges,
             text=f"LOCAL PROCESSING  \u00b7  {self.build.upper()}",
             bg=NAVY,
             fg="#a9cce9",
             font=(FONT, 10, "bold"),
-        ).pack(side="right", padx=26)
+        ).pack(anchor="e")
+        self.resource_label = tk.Label(
+            badges, textvariable=self.resources, bg=NAVY, fg="#a9cce9", font=(FONT, 9)
+        )
+        self.resource_label.pack(anchor="e")
         tk.Frame(self.root, bg="#2b76aa", height=3).pack(fill="x")
         page = tk.Frame(self.root, bg=SURFACE)
         page.pack(fill="both", expand=True, padx=24, pady=14)
@@ -601,6 +626,8 @@ class CaseWorkspace:
             self.show_continue()
             return
 
+        events = self.events  # Not self: see start().
+
         def work() -> None:
             result: ContinueCheck | None = None
             problems: tuple[str, ...] = ()
@@ -608,7 +635,7 @@ class CaseWorkspace:
                 result = continue_check(project, upstream)
             except (OSError, ValueError, KeyError) as error:
                 problems = (str(error),)
-            self.events.put(("continue", (token, result, problems)))
+            events.put(("continue", (token, result, problems)))
 
         threading.Thread(target=work, daemon=True).start()
         self.show_continue()
@@ -883,9 +910,15 @@ class CaseWorkspace:
         self.timing.set("")
         self.refresh_controls()
 
+        # The thread must not outlive its references to this window: if a Tk variable is
+        # finalised on a worker thread after the window closed, Tcl state breaks for the next
+        # window. So the job is dropped before its result is posted.
+        events, jobs = self.events, [work]
+
         def worker() -> None:
+            job = jobs.pop()
             try:
-                self.events.put(work())
+                result = job()
             except (
                 OSError,
                 ValueError,
@@ -894,7 +927,9 @@ class CaseWorkspace:
                 AttributeError,
                 subprocess.SubprocessError,
             ) as error:
-                self.events.put(("error", str(error)))
+                result = ("error", str(error))
+            del job
+            events.put(result)
 
         threading.Thread(target=worker).start()
 
@@ -926,10 +961,13 @@ class CaseWorkspace:
                 self.log = value
             elif kind == "continue":
                 self.on_continue(value)
+            elif kind == "resources":
+                self.show_resources(cast(Snapshot, value))
             else:
                 self.finish(kind, value)
         if self.busy and self.log is not None:
             self.show_progress(self.log)
+        self.monitor_state.update(folder=self.project or Path.home(), busy=self.busy)
         self.refresh_controls()
         self.root.after(250, self.poll)
 
@@ -1231,6 +1269,10 @@ class CaseWorkspace:
             anchor="e", padx=10, pady=8
         )
 
+    def show_resources(self, snapshot: Snapshot) -> None:
+        self.resources.set(snapshot.text())
+        self.resource_label.configure(fg="#ffb3b8" if snapshot.low_disk else "#a9cce9")
+
     def close(self) -> None:
         if not self.busy:
             self.root.destroy()
@@ -1245,6 +1287,25 @@ class CaseWorkspace:
             messagebox.showinfo(
                 "Local run active", "Wait for the current operation to finish.", parent=self.root
             )
+
+
+def watch_resources(
+    monitor: ResourceMonitor,
+    events: SimpleQueue[tuple[str, object]],
+    done: threading.Event,
+    state: dict[str, object],
+) -> None:
+    """Sample CPU, RAM, GPU and disk off the UI thread (nvidia-smi can take a moment).
+
+    Takes plain values instead of the window so no Tk object is ever released here.
+    """
+    while not done.is_set():
+        try:
+            snapshot = monitor.sample(cast(Path, state["folder"]))
+        except Exception:  # noqa: BLE001 - the monitor must never take the app down.
+            snapshot = Snapshot()
+        events.put(("resources", snapshot))
+        done.wait(2.0 if state["busy"] else 5.0)
 
 
 def build_label(script: Path, *, installed: bool) -> str:

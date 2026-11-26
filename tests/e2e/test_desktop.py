@@ -1,11 +1,33 @@
 import importlib
 import subprocess
 import sys
+import tkinter
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows Tk desktop workspace")
+
+# One Tcl interpreter per test process, as in the app. Creating a fresh Tk() for every test
+# made Tcl start-up fail intermittently ("couldn't read file .../init.tcl") once earlier
+# windows had run background threads; each test gets its own Toplevel window instead.
+_INTERPRETER: list[tkinter.Tk] = []
+
+
+def new_root() -> tkinter.Toplevel:
+    if not _INTERPRETER:
+        interpreter = tkinter.Tk()
+        interpreter.withdraw()
+        _INTERPRETER.append(interpreter)
+    return tkinter.Toplevel(_INTERPRETER[0])
+
+
+@pytest.fixture(autouse=True, scope="module")
+def shared_interpreter() -> Iterator[None]:
+    yield
+    while _INTERPRETER:
+        _INTERPRETER.pop().destroy()
 
 
 def test_desktop_import_and_prevent_using_the_wrong_source(
@@ -14,7 +36,7 @@ def test_desktop_import_and_prevent_using_the_wrong_source(
     scripts = Path(__file__).resolve().parents[2] / "scripts"
     monkeypatch.syspath_prepend(str(scripts))
     desktop = importlib.import_module("desktop")
-    root = desktop.tk.Tk()
+    root = new_root()
     root.withdraw()
     try:
         app = desktop.CaseWorkspace(root, upstream=str(tmp_path))
@@ -156,7 +178,7 @@ def test_start_view_lists_recent_projects_and_continues_the_unfinished_run(
         return desktop.ContinueCheck({"runId": "paused1"}, ())
 
     monkeypatch.setattr(desktop, "continue_check", compatible)
-    root = desktop.tk.Tk()
+    root = new_root()
     root.withdraw()
     try:
         app = desktop.CaseWorkspace(root, upstream=str(tmp_path))
@@ -200,7 +222,7 @@ def test_open_existing_project_explains_when_the_run_cannot_continue(
     monkeypatch.setattr(
         desktop, "continue_check", lambda *_: desktop.ContinueCheck({"runId": "x"}, (reason,))
     )
-    root = desktop.tk.Tk()
+    root = new_root()
     root.withdraw()
     try:
         app = desktop.CaseWorkspace(root, upstream=str(tmp_path))
@@ -234,3 +256,34 @@ def test_build_label_names_the_installed_preview(
     assert desktop.build_label(launcher, installed=False) == "development"
     other = tmp_path / "SplatVR Studio" / "app" / "scripts" / "desktop.py"
     assert desktop.build_label(other, installed=True) == "SplatVR Studio"
+
+
+def test_header_shows_live_resource_usage_and_warns_about_low_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scripts = Path(__file__).resolve().parents[2] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    desktop = importlib.import_module("desktop")
+    from splatvr_studio.resources import Snapshot
+
+    class Monitor:
+        def __init__(self) -> None:
+            self.folders: list[Path] = []
+
+        def sample(self, folder: Path) -> Snapshot:
+            self.folders.append(folder)
+            return Snapshot(cpu_percent=41.0, gpu_percent=99.0, disk_free_gb=9.0)
+
+    monitor = Monitor()
+    root = new_root()
+    root.withdraw()
+    try:
+        app = desktop.CaseWorkspace(root, upstream=str(tmp_path), monitor=monitor)
+        pump(root, lambda: app.resources.get().startswith("CPU"))
+        assert app.resources.get().startswith("CPU 41% \u00b7 GPU 99% \u00b7 Disk free 9 GB")
+        assert "Low disk space" in app.resources.get()
+        assert app.resource_label.cget("fg") == "#ffb3b8"
+        assert monitor.folders[0] == Path.home()
+    finally:
+        root.destroy()
+    assert app.monitor_done.is_set()
