@@ -161,6 +161,7 @@ def test_start_view_lists_recent_projects_and_continues_the_unfinished_run(
     try:
         app = desktop.CaseWorkspace(root, upstream=str(tmp_path))
         assert app.view == "start"
+        assert "photos" in app.metadata.get() and "photos" in app.detail.get()
         rows = [app.recent_table.item(i, "values") for i in app.recent_table.get_children()]
         assert [row[0] for row in rows] == ["Garden"]
         assert rows[0][1].startswith("Paused at 41%")

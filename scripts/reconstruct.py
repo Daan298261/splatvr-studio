@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -563,12 +564,48 @@ def reconstruct(
     return job / "result" / "result.json"
 
 
+REQUESTS = ("pause", "stop")
+
+
+def request_path(project: Path, kind: str) -> Path:
+    return project / "control" / f"{kind}.request"
+
+
+def request_run_change(project: Path, kind: str) -> Path:
+    """Ask a reconstruction running from another terminal to pause or stop (UX-02)."""
+    if kind not in REQUESTS:
+        raise ValueError(f"Unknown request: {kind}")
+    if not (project / "project.json").is_file():
+        raise ValueError(f"Not a SplatVR project: {project}")
+    path = request_path(project, kind)
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(datetime.now(UTC).isoformat(), encoding="utf-8")
+    return path
+
+
+def clear_requests(project: Path) -> None:
+    for kind in REQUESTS:
+        with contextlib.suppress(FileNotFoundError):
+            request_path(project, kind).unlink()
+
+
+def watch_requests(
+    project: Path, control: RunControl, done: threading.Event, interval_s: float = 1.0
+) -> None:
+    """Turn request files into RunControl requests until the run ends."""
+    while not done.wait(interval_s):
+        for kind, act in (("stop", control.request_stop), ("pause", control.request_pause)):
+            path = request_path(project, kind)
+            if path.is_file():
+                with contextlib.suppress(FileNotFoundError):
+                    path.unlink()
+                act()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=Path, help="Directory created by splatvr-studio import")
-    parser.add_argument(
-        "--upstream", required=True, type=Path, help="Verified local OOOSplat checkout"
-    )
+    parser.add_argument("--upstream", type=Path, help="Verified local OOOSplat checkout")
     parser.add_argument("--fps", default=3.0, type=float)
     parser.add_argument("--quality", choices=("fast", "balanced", "high"), default="fast")
     parser.add_argument("--outputs", choices=("both", "cloud", "splat"), default="both")
@@ -592,7 +629,36 @@ def main() -> int:
         default=DEFAULT_IDLE_LIMIT_S,
         help="Seconds without any CPU, disk or log activity before a run counts as hung",
     )
+    requests = parser.add_mutually_exclusive_group()
+    requests.add_argument(
+        "--pause",
+        action="store_true",
+        help="Ask the run already going for PROJECT to pause after its next safe checkpoint",
+    )
+    requests.add_argument(
+        "--stop", action="store_true", help="Ask the run already going for PROJECT to stop"
+    )
     args = parser.parse_args()
+    if args.pause or args.stop:
+        kind = "pause" if args.pause else "stop"
+        try:
+            request_run_change(args.project, kind)
+        except (OSError, ValueError) as error:
+            sys.stderr.write(f"{error}\n")
+            return 1
+        sys.stdout.write(
+            "Pause requested: the run pauses after its next safe checkpoint; continue it with"
+            " --resume.\n"
+            if kind == "pause"
+            else "Stop requested: the run stops and keeps its checkpoints.\n"
+        )
+        return 0
+    if args.upstream is None:
+        parser.error("--upstream is required to run a reconstruction")
+    control, done = RunControl(), threading.Event()
+    with contextlib.suppress(OSError):
+        clear_requests(args.project)
+    threading.Thread(target=watch_requests, args=(args.project, control, done), daemon=True).start()
     try:
         result = reconstruct(
             args.project,
@@ -604,6 +670,7 @@ def main() -> int:
             outputs=args.outputs,
             resume=args.resume,
             idle_limit_s=args.idle_limit,
+            control=control,
         )
         sys.stdout.write(f"{result}\n")
     except RunInterrupted as error:
@@ -615,6 +682,8 @@ def main() -> int:
     except KeyboardInterrupt:
         sys.stderr.write("Reconstruction interrupted. Checkpoints are kept; use --resume.\n")
         return 130
+    finally:
+        done.set()
     return 0
 
 

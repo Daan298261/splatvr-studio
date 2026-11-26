@@ -3,13 +3,16 @@ import hashlib
 import importlib
 import json
 import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 from types import ModuleType
 
 import pytest
 
 from splatvr_studio.checkpoints import attempts
-from splatvr_studio.native_process import NativeHung, NativeStopped
+from splatvr_studio.native_process import NativeHung, NativeStopped, RunControl
 from splatvr_studio.projects import import_video
 
 
@@ -203,3 +206,52 @@ def test_continue_check_matches_resume_rules(
     assert any("engine changed" in problem for problem in changed.problems)
     with pytest.raises(ValueError, match=r"cannot be resumed: .*engine changed"):
         recon.reconstruct(project, upstream, 3.0, "fast", resume=True)
+
+
+def test_cli_pause_request_from_another_terminal(
+    recon: ModuleType, case: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, _ = case
+    with pytest.raises(ValueError, match="Unknown request"):
+        recon.request_run_change(project, "explode")
+    with pytest.raises(ValueError, match="Not a SplatVR project"):
+        recon.request_run_change(project / "source", "pause")
+    monkeypatch.setattr(sys, "argv", ["reconstruct.py", str(project), "--pause"])
+    assert recon.main() == 0  # No --upstream needed just to ask.
+    request = recon.request_path(project, "pause")
+    assert request.is_file()
+
+    control, done = RunControl(), threading.Event()
+    watcher = threading.Thread(target=recon.watch_requests, args=(project, control, done, 0.01))
+    watcher.start()
+    deadline = time.monotonic() + 5
+    while not control.pause.is_set() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    recon.request_run_change(project, "stop")
+    while not control.stop.is_set() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    done.set()
+    watcher.join(5)
+    assert control.pause.is_set() and control.stop.is_set()
+    assert not request.exists() and not recon.request_path(project, "stop").exists()
+
+
+def test_cli_run_ignores_stale_requests_and_listens_for_new_ones(
+    recon: ModuleType, case: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, upstream = case
+    recon.request_run_change(project, "pause")  # Left over from an earlier session.
+    seen: dict[str, RunControl] = {}
+
+    def fake_reconstruct(*_: object, control: RunControl, **__: object) -> Path:
+        seen["control"] = control
+        return project / "report.json"
+
+    monkeypatch.setattr(recon, "reconstruct", fake_reconstruct)
+    monkeypatch.setattr(sys, "argv", ["reconstruct.py", str(project), "--upstream", str(upstream)])
+    assert recon.main() == 0
+    assert not recon.request_path(project, "pause").exists()
+    assert not seen["control"].pause.is_set()
+    monkeypatch.setattr(sys, "argv", ["reconstruct.py", str(project)])
+    with pytest.raises(SystemExit):
+        recon.main()  # A run still needs the engine.

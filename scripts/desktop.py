@@ -140,10 +140,14 @@ class CaseWorkspace:
         self.preview = tk.BooleanVar(value=True)
         self.want_cloud = tk.BooleanVar(value=True)
         self.want_splats = tk.BooleanVar(value=True)
-        self.metadata = tk.StringVar(value="Select video clips from the same static scene.")
+        self.metadata = tk.StringVar(
+            value="Select video clips or photos from the same static scene."
+        )
         self.activity = tk.StringVar(value="Ready")
         self.active = tk.StringVar(value="No project loaded")
-        self.detail = tk.StringVar(value="Choose clips or open an existing SplatVR project.")
+        self.detail = tk.StringVar(
+            value="Choose videos or photos, or open an existing SplatVR project."
+        )
         self.result_text = tk.StringVar(value="Artifacts appear after a successful run.")
         self.timing = tk.StringVar(value="")
         self.tracker: EtaTracker | None = None
@@ -757,7 +761,8 @@ class CaseWorkspace:
             return
         if not self.source.get().strip() or not self.destination.get().strip():
             messagebox.showerror(
-                "Import clips", "Choose one or more original clips and a new project folder."
+                "Import sources",
+                "Choose one or more original videos or photos and a new project folder.",
             )
             return
         source_text, project = self.source.get(), Path(self.destination.get())
@@ -1090,7 +1095,7 @@ class CaseWorkspace:
             self.active.set(
                 f"Active project  ·  {self.project.name}"
                 if active
-                else "Import the selected clips or reopen the active project."
+                else "Import the selected sources or reopen the active project."
             )
         self.log_button.state(["disabled"] if self.log is None else ["!disabled"])
         self.files_button.state(["disabled"] if self.output is None else ["!disabled"])
