@@ -91,8 +91,10 @@ def main() -> None:
     model = local_path(run / "work/colmap/authoritative")
     training_model = local_path(run / "work/brush/dataset/sparse/0")
     hashes = {name: sha256(model / name) for name in ("cameras.bin", "images.bin", "points3D.bin")}
-    training_hashes = {name: sha256(training_model / name) for name in hashes}
-    training_matches = hashes == training_hashes
+    # Point-cloud-only runs stop before the engine stages a Gaussian training dataset.
+    trained = args.outputs != "cloud" or (training_model / "images.bin").is_file()
+    training_hashes = {name: sha256(training_model / name) for name in hashes} if trained else None
+    training_matches = hashes == training_hashes if trained else None
 
     with TemporaryDirectory(prefix=".splat-exports-", dir=output.parent) as work:
         staged = Path(work) / "outputs"
@@ -101,7 +103,7 @@ def main() -> None:
         sparse = staged / "points_sparse.ply"
         convert_model(colmap, model, sparse, "PLY")
         sparse_info = validate_ply(sparse, "sparse")
-        if not training_matches:
+        if trained and not training_matches:
             seed = Path(work) / "training-seed.ply"
             convert_model(colmap, training_model, seed, "PLY")
             if sha256(seed) != sparse_info.sha256:
@@ -111,7 +113,7 @@ def main() -> None:
             "sourceModelSha256": hashes,
             "trainingModelByteMatch": training_matches,
             "trainingModelSha256": training_hashes,
-            "trainingSeedPlySha256": sparse_info.sha256,
+            "trainingSeedPlySha256": sparse_info.sha256 if trained else None,
             "coordinateFrame": {
                 "world": "colmap-reconstruction",
                 "scale": "arbitrary",

@@ -8,6 +8,7 @@ from pathlib import Path
 from .media import ffprobe_executable
 from .projects import import_video
 from .scene_package import export_package, unpack_package
+from .sources import import_collection
 
 
 def main() -> int:
@@ -16,6 +17,14 @@ def main() -> int:
     importer = commands.add_parser("import", help="Copy a local MP4/MOV into a new project")
     importer.add_argument("source", type=Path)
     importer.add_argument("project", type=Path)
+    collection = commands.add_parser(
+        "import-sources", help="Copy videos, photos and image folders into a new project"
+    )
+    collection.add_argument("project", type=Path)
+    collection.add_argument("sources", type=Path, nargs="+")
+    collection.add_argument(
+        "--recursive", action="store_true", help="Include photos in sub-folders"
+    )
     commands.add_parser("doctor", help="Check the local FFprobe prerequisite")
     exporter = commands.add_parser("pack-scene", help="Package a completed reconstruction result")
     exporter.add_argument("result", type=Path)
@@ -31,6 +40,9 @@ def main() -> int:
             )
         elif args.command == "import":
             sys.stdout.write(f"{import_video(args.source, args.project)}\n")
+        elif args.command == "import-sources":
+            created = import_collection(args.sources, args.project, recursive=args.recursive)
+            sys.stdout.write(f"{created}\n")
         elif args.command == "pack-scene":
             sys.stdout.write(f"{export_package(args.result, args.output)}\n")
         else:
