@@ -1,5 +1,5 @@
 diff --git a/src-tauri/src/engines/brush.rs b/src-tauri/src/engines/brush.rs
-index 14ee73b..49c1545 100644
+index 14ee73b..d7a0508 100644
 --- a/src-tauri/src/engines/brush.rs
 +++ b/src-tauri/src/engines/brush.rs
 @@ -360,7 +360,12 @@ fn train_args(
@@ -30,7 +30,7 @@ index 14ee73b..49c1545 100644
 +            match super::brush_checkpoint::resume_dataset(output_directory, dataset, &checkpoint) {
 +                Ok(shadow) => {
 +                    tracing::info!("Resuming Brush training from checkpoint at iteration {start}");
-+                    super::brush_checkpoint::resume_args(&mut args, start, &shadow);
++                    super::brush_checkpoint::resume_args(&mut args, start, total_steps, &shadow);
 +                }
 +                Err(error) => {
 +                    tracing::warn!(
@@ -110,10 +110,10 @@ index 14ee73b..49c1545 100644
  fn resolve_train_output(
 diff --git a/src-tauri/src/engines/brush_checkpoint.rs b/src-tauri/src/engines/brush_checkpoint.rs
 new file mode 100644
-index 0000000..e01537a
+index 0000000..d55dffa
 --- /dev/null
 +++ b/src-tauri/src/engines/brush_checkpoint.rs
-@@ -0,0 +1,496 @@
+@@ -0,0 +1,564 @@
 +//! STAB-02: durable Brush training checkpoints and warm resume.
 +//!
 +//! Brush keeps exporting to the single `final.ply.tmp` candidate that the rest
@@ -379,8 +379,49 @@ index 0000000..e01537a
 +    }
 +}
 +
-+/// Inserts the resume arguments: `--start-iter` and the shadow dataset.
-+pub(crate) fn resume_args(args: &mut Vec<OsString>, start: usize, shadow: &Path) {
++/// Brush's CLI defaults for the mean learning-rate schedule.
++const LR_MEAN: f64 = 2e-5;
++const LR_MEAN_END: f64 = 2e-7;
++
++fn arg_value(args: &[OsString], key: &str) -> Option<f64> {
++    let index = args.iter().rposition(|arg| arg == key)?;
++    args.get(index + 1)?.to_str()?.parse().ok()
++}
++
++fn set_arg(args: &mut Vec<OsString>, key: &str, value: String) {
++    if let Some(index) = args.iter().rposition(|arg| arg == key) {
++        if index + 1 < args.len() {
++            args[index + 1] = value.into();
++            return;
++        }
++    }
++    args.splice(0..0, [OsString::from(key), value.into()]);
++}
++
++/// Inserts the resume arguments: `--start-iter`, the shadow dataset and a mean
++/// learning-rate schedule that continues where the checkpoint left off.
++///
++/// Brush restarts its internal step counter at zero on every launch and decays
++/// the mean learning rate as `lr * d^(k-1)` with `d = (end / lr)^(1 / total)`.
++/// Starting at `lr * d^start` and ending at `lr * d^(start + total)` keeps the
++/// same `d`, so step `k` after resuming gets exactly the original rate of
++/// iteration `start + k - 1` instead of jumping back to the initial rate.
++pub(crate) fn resume_args(args: &mut Vec<OsString>, start: usize, total: usize, shadow: &Path) {
++    let lr = arg_value(args, "--lr-mean").unwrap_or(LR_MEAN);
++    let end = arg_value(args, "--lr-mean-end").unwrap_or(LR_MEAN_END);
++    if lr > 0.0 && end > 0.0 && total > 0 {
++        let decay = (end / lr).powf(1.0 / total as f64);
++        set_arg(
++            args,
++            "--lr-mean",
++            (lr * decay.powf(start as f64)).to_string(),
++        );
++        set_arg(
++            args,
++            "--lr-mean-end",
++            (lr * decay.powf((start + total) as f64)).to_string(),
++        );
++    }
 +    if let Some(last) = args.last_mut() {
 +        *last = shadow.as_os_str().to_owned();
 +    }
@@ -596,18 +637,45 @@ index 0000000..e01537a
 +            "8000".into(),
 +            "dataset".into(),
 +        ];
-+        resume_args(&mut args, 3_200, Path::new("shadow"));
-+        assert_eq!(
-+            args,
-+            [
-+                "--start-iter",
-+                "3200",
-+                "--total-train-iters",
-+                "8000",
-+                "shadow"
-+            ]
-+            .map(OsString::from)
-+        );
++        resume_args(&mut args, 3_200, 8_000, Path::new("shadow"));
++        assert_eq!(&args[..2], &["--start-iter", "3200"].map(OsString::from));
++        assert_eq!(args.last(), Some(&OsString::from("shadow")));
++        assert_eq!(args.iter().filter(|a| *a == "--lr-mean").count(), 1);
++    }
++
++    #[test]
++    fn resumed_mean_learning_rate_continues_the_original_schedule() {
++        // Brush: lr(k) = start * d^(k-1), d = (end / start)^(1 / total), k from 1 per launch.
++        let brush = |start: f64, end: f64, total: usize, k: usize| {
++            start * (end / start).powf(1.0 / total as f64).powi(k as i32 - 1)
++        };
++        let total = 8_000;
++        for warm in [false, true] {
++            let mut args = vec![OsString::from("--total-train-iters"), "8000".into()];
++            let (lr, end) = if warm { (5e-6, 5e-8) } else { (2e-5, 2e-7) };
++            if warm {
++                args.splice(
++                    0..0,
++                    ["--lr-mean", "5e-6", "--lr-mean-end", "5e-8"].map(OsString::from),
++                );
++            }
++            args.push("dataset".into());
++            resume_args(&mut args, 3_200, total, Path::new("shadow"));
++            assert_eq!(args.iter().filter(|a| *a == "--lr-mean").count(), 1);
++            assert_eq!(args.iter().filter(|a| *a == "--lr-mean-end").count(), 1);
++            let (resumed, resumed_end) = (
++                arg_value(&args, "--lr-mean").unwrap(),
++                arg_value(&args, "--lr-mean-end").unwrap(),
++            );
++            for k in [1, 100, 4_800] {
++                let continued = brush(resumed, resumed_end, total, k);
++                let original = brush(lr, end, total, 3_200 + k);
++                assert!(
++                    (continued / original - 1.0).abs() < 1e-9,
++                    "k={k} warm={warm}"
++                );
++            }
++        }
 +    }
 +}
 diff --git a/src-tauri/src/engines/mod.rs b/src-tauri/src/engines/mod.rs
