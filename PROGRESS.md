@@ -58,6 +58,10 @@ The Windows x64 per-user preview installs the independently verified Python/Tk r
 
 The installed desktop app loads the bundled engine automatically. Project controls cannot change the engine path. Verified preview15 installed and opened from Start. The real Mijkenbroek project enabled reconstruction using the bundled engine even when the development environment variable pointed to the case. Source checkouts still accept `SPLATVR_UPSTREAM`. [Desktop workflow](docs/DESKTOP.md)
 
+## Phone projection and portable preview controls
+
+The installed desktop UI defaults newly opened videos to Perspective and gates the 360° picker with the native dimensional requirements. A copied Mijkenbroek preview rendered in an offline Chrome profile using only the HTML file and its embedded resources. Zoom buttons and keyboard zoom, rotation, Shift-drag pan and reset passed with no other resource requests or page errors. The original result was preserved. ES-REVIEW APPROVE by /root/workflow_review. [Desktop guide](docs/DESKTOP.md)
+
 ## Resume here
 
 1. Raise coverage on representative perspective recordings and measure other 360° cameras before adopting a default sampling policy. Use the [local reconstruction command](docs/LOCAL-WORKFLOW.md) for both supported projections.

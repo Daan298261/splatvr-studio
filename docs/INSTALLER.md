@@ -6,7 +6,7 @@ Open SplatVR Studio from Start. Store case projects outside the application dire
 
 ## Build
 
-Prepare the Windows environment in the README and the pinned upstream engines and viewer in LOCAL-WORKFLOW.md. The packager uses the official x64 CPython 3.11.9 installation underlying the repository virtual environment and a local Inno Setup 6 compiler. It verifies the exact validated upstream executable, viewer bundle and engine hashes. A native rebuild with different bytes requires a reviewed update to the pins before it can enter the payload.
+Prepare the Windows environment in the README, the pinned upstream engines and its locked local npm dependencies. The packager uses the official x64 CPython 3.11.9 installation underlying the repository virtual environment, Node v24.14.0 and a local Inno Setup 6 compiler. It builds the SplatVR viewer from the local OOOSplat checkout and verifies the exact validated executable, viewer and engine hashes. A native rebuild with different bytes requires a reviewed update to the pins before it can enter the payload.
 
 ```powershell
 .\scripts\build-installer.ps1 -Upstream 'D:\Engines\ooosplat'

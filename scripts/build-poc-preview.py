@@ -20,6 +20,7 @@ def main() -> None:
         "view", type=Path, help="View JSON, or a COLMAP text model with --colmap-text"
     )
     parser.add_argument("output", type=Path)
+    parser.add_argument("--runtime", type=Path, help="Locally built offline viewer runtime")
     parser.add_argument("--colmap-text", action="store_true")
     parser.add_argument(
         "--panorama-front", action="store_true", help="Use the first ERP front face"
@@ -44,7 +45,7 @@ def main() -> None:
     ).replace("<", "\\u003c")
     style = local_path(upstream / "html-viewer/style.css").read_text("utf-8")
     body = local_path(upstream / "html-viewer/body.html").read_text("utf-8")
-    runtime_path = local_path(upstream / ".cache/html-viewer/runtime.js")
+    runtime_path = local_path(args.runtime or upstream / ".cache/html-viewer/runtime.js")
     with runtime_path.open("rb") as file:
         runtime = file.read(16 * 1024 * 1024 + 1)
     if not runtime or len(runtime) > 16 * 1024 * 1024:

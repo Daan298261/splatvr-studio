@@ -24,7 +24,12 @@ foreach ($artifact in @($exe, "$exe.sha256", (Join-Path $out 'payload.json'))) {
 }
 $scratch = (New-Item -ItemType Directory -Path (Join-Path $env:LOCALAPPDATA "Temp/svr-inst-$([Guid]::NewGuid().ToString('N'))")).FullName
 $stage = Join-Path $scratch 'payload'
-& $python (Join-Path $PSScriptRoot stage-installer.py) $Upstream $stage
+$viewer = Join-Path $scratch 'viewer'
+& $python -c 'import sys; from pathlib import Path; from splatvr_studio.local_files import local_path; sys.exit(not local_path(Path(sys.argv[1]) / "node_modules/vite/dist/node/index.js").is_file())' $Upstream
+if ($LASTEXITCODE -ne 0) { throw 'Use a verified local OOOSplat checkout and local build dependencies.' }
+& node (Join-Path $PSScriptRoot build-offline-viewer.mjs) $Upstream $viewer
+if ($LASTEXITCODE -ne 0) { throw "Offline viewer build failed in $scratch" }
+& $python (Join-Path $PSScriptRoot stage-installer.py) $Upstream $stage (Join-Path $viewer runtime.js)
 if ($LASTEXITCODE -ne 0) { throw "Installer staging failed in $scratch" }
 $runtime = Join-Path $stage 'runtime/python.exe'
 & $runtime -B -c 'import tkinter, splatvr_studio; print(tkinter.Tcl().eval("info patchlevel"))'

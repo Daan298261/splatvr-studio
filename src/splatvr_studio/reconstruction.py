@@ -70,12 +70,17 @@ def project_source(project: Path) -> tuple[Path, str]:
     return source, digest
 
 
+def supports_erp(source: Path, width: int, height: int, rotation: int) -> bool:
+    return (
+        source.suffix.lower() == ".mp4"
+        and width >= 64
+        and width == 2 * height
+        and rotation % 180 == 0
+    )
+
+
 def validate_erp_video(source: Path, metadata: VideoMetadata) -> None:
-    if (
-        source.suffix.lower() != ".mp4"
-        or metadata.width != 2 * metadata.height
-        or metadata.rotation % 180
-    ):
+    if not supports_erp(source, metadata.width, metadata.height, metadata.rotation):
         raise ValueError("360° mode requires a stitched, monoscopic 2:1 equirectangular MP4.")
 
 

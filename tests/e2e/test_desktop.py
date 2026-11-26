@@ -37,6 +37,9 @@ def test_desktop_import_and_prevent_using_the_wrong_source(
         assert app.activity.get() == "Source verified", app.detail.get()
         assert app.source.get() == str(project / "source" / video.name)
         assert app.is_active_source()
+        assert not app.erp_available
+        assert app.projection_box.instate(["disabled"])
+        assert app.projection.get() == "Perspective (standard video)"
         assert app.run_button.instate(["disabled"])
         assert app.engine_root is None
         assert not hasattr(app, "choose_upstream")

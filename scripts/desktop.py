@@ -16,7 +16,7 @@ from reconstruct import engine_tools, reconstruct
 
 from splatvr_studio.local_files import local_path
 from splatvr_studio.projects import import_video
-from splatvr_studio.reconstruction import project_source
+from splatvr_studio.reconstruction import project_source, supports_erp
 from splatvr_studio.scene_package import export_package
 
 NAVY = "#062745"
@@ -112,6 +112,8 @@ class CaseWorkspace:
         except (OSError, ValueError):
             pass  # Keep project tools available and show the engine recovery message.
         self.projection = tk.StringVar(value=next(iter(PROJECTIONS)))
+        self.erp_available = False
+        self.projection_hint = tk.StringVar()
         self.preset = tk.StringVar(value="Quick")
         self.fps = tk.StringVar(value="3")
         self.preview = tk.BooleanVar(value=True)
@@ -235,7 +237,18 @@ class CaseWorkspace:
                 else ttk.Entry(cell, textvariable=value, width=width)
             )
             entry.pack(pady=(3, 0))
+            if label == "Projection":
+                self.projection_box = entry
             self.inputs.append(entry)
+        tk.Label(
+            fields,
+            textvariable=self.projection_hint,
+            bg=PAPER,
+            fg=MUTED,
+            font=(FONT, 9),
+            justify="left",
+            wraplength=450,
+        ).pack(anchor="w", pady=(0, 8))
         check = ttk.Checkbutton(fields, text="Include offline preview", variable=self.preview)
         check.pack(side="left")
         self.inputs.append(check)
@@ -322,7 +335,7 @@ class CaseWorkspace:
             )
 
     @staticmethod
-    def read_project(project: Path) -> tuple[Path, str, str]:
+    def read_project(project: Path) -> tuple[Path, str, str, bool]:
         project = local_path(project)
         source, _ = project_source(project)
         capture = json.loads(local_path(project / "project.json").read_text("utf-8"))["capture"]
@@ -330,7 +343,8 @@ class CaseWorkspace:
         duration = capture["durationSeconds"]
         runtime = "Unknown duration" if duration is None else f"{duration:.1f} s"
         codec = capture["codec"].upper()
-        return project, str(source), f"{resolution}   •   {codec}   •   {runtime}"
+        erp = supports_erp(source, capture["width"], capture["height"], capture["rotationDegrees"])
+        return project, str(source), f"{resolution}   •   {codec}   •   {runtime}", erp
 
     def import_source(self) -> None:
         if self.busy or (self.installed and self.engine_probe is None):
@@ -359,6 +373,9 @@ class CaseWorkspace:
             projection, quality = PROJECTIONS[self.projection.get()], PRESETS[self.preset.get()]
         except (KeyError, ValueError) as error:
             messagebox.showerror("Reconstruction settings", str(error), parent=self.root)
+            return
+        if projection == "equirectangular" and not self.erp_available:
+            self.projection.set(next(iter(PROJECTIONS)))
             return
         preview = self.preview.get()
 
@@ -445,17 +462,23 @@ class CaseWorkspace:
     def finish(self, kind: str, value: object) -> None:
         self.busy = False
         if kind == "project":
-            self.project, source, metadata = value
+            self.project, source, metadata, self.erp_available = value
             self.imported_source = source
             self.source.set(source)
             self.destination.set(str(self.project))
             self.active.set(f"Active project  ·  {self.project.name}")
             self.metadata.set(metadata)
+            self.projection.set(next(iter(PROJECTIONS)))
+            self.projection_hint.set(
+                "Choose 360° only for a confirmed stitched panorama."
+                if self.erp_available
+                else "Perspective is selected for this video."
+            )
             self.output = self.log = None
             self.has_preview = False
             self.result_text.set("Artifacts appear after a successful run.")
             self.activity.set("Source verified")
-            self.detail.set("Confirm the projection and choose Run reconstruction.")
+            self.detail.set("Choose Run reconstruction when ready.")
         elif kind == "result":
             self.output, report, exports = value
             self.has_preview = report.get("preview") == "preview.html"
@@ -488,6 +511,8 @@ class CaseWorkspace:
         can_import = not self.busy and (not self.installed or self.engine_probe is not None)
         self.import_button.state(["!disabled"] if can_import else ["disabled"])
         active = self.is_active_source()
+        if self.busy or not active or not self.erp_available:
+            self.projection_box.state(["disabled"])
         available = self.engine_root is not None and active and not self.busy
         self.run_button.state(["!disabled"] if available else ["disabled"])
         if self.project:

@@ -18,7 +18,7 @@ PINNED = {
         "b9ab7ff39a0e999674b0b0d50a989eeeca8e4507630ebe1d466f5d680d8d3357"
     ),
     ".cache/html-viewer/runtime.js": (
-        "ce8b683fd3d0e03d14672636f2e3f7643b1d1ac16faf20fee4f4aa3774d3d280"
+        "6c81394cafd491e3196912ec3a1aae90595dfb0eff003e5275716c71ad0c2230"
     ),
     "html-viewer/body.html": "e96ef8e249bb904364355a71583be9acd86788f7f91ffd498cb1287f0fb658a6",
     "html-viewer/style.css": "cc6640e96d981e502d3e8047e96d5fa9c2519087637fa9fcf7395bbfab089d74",
@@ -71,7 +71,7 @@ def copy_colmap(upstream: Path, backend: Path) -> None:
         copy_file(upstream.joinpath(relative, *parts), backend.joinpath(relative, *parts), digest)
 
 
-def stage(upstream: Path, destination: Path) -> None:
+def stage(upstream: Path, destination: Path, viewer_runtime: Path) -> None:
     if sys.version_info[:3] != (3, 11, 9) or sysconfig.get_platform() != "win-amd64":
         raise ValueError(
             "Installer staging requires official Windows x64 CPython 3.11.9 with Tcl/Tk."
@@ -97,7 +97,12 @@ def stage(upstream: Path, destination: Path) -> None:
         for script in APP_SCRIPTS:
             copy_file(repo / "scripts" / script, app / "scripts" / script)
         for filename, digest in PINNED.items():
-            copy_file(upstream / filename, backend / filename, digest)
+            source = (
+                viewer_runtime
+                if filename == ".cache/html-viewer/runtime.js"
+                else upstream / filename
+            )
+            copy_file(source, backend / filename, digest)
         manifest = json.loads((backend / "engines/manifest.json").read_text("utf-8"))
         for entry in manifest["requiredFiles"]:
             filename = entry["path"]
@@ -136,5 +141,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("upstream", type=Path)
     parser.add_argument("destination", type=Path)
+    parser.add_argument("viewer_runtime", type=Path)
     options = parser.parse_args()
-    stage(options.upstream, options.destination)
+    stage(options.upstream, options.destination, options.viewer_runtime)

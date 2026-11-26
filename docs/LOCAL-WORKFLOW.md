@@ -40,6 +40,13 @@ The preview builder also accepts an existing COLMAP text model. This reproduces 
 & $python scripts/build-poc-preview.py $upstream $scene $colmapText $preview --colmap-text
 ~~~
 
+To regenerate an existing scene with the installed app's navigation controls, build the modified viewer from the pinned OOOSplat checkout and pass its runtime explicitly.
+
+~~~powershell
+node scripts/build-offline-viewer.mjs $upstream .verify/navigation-runtime
+& $python scripts/build-poc-preview.py $upstream $scene $colmapText $preview --colmap-text --runtime .verify/navigation-runtime/runtime.js
+~~~
+
 The real phone sample produced .verify/phone-poc/full-artifacts/preview-auto.html. A Chrome run with the browser context offline loaded the WebGPU scene, moved the camera and exercised reset with zero external requests or page errors. Independent QA confirmed the embedded PLY and renderer bytes match their sources and the camera matches the previous manually derived camera within floating-point tolerance. SHA-256 2184b1b918ca8f3b9478c40efbc24053680359dc9b88ba31764710149ae4bab6. ES-REVIEW APPROVE by /root/workflow_review. ES-QA PASS for the standalone preview by /root/workflow_qa.
 
 ## End-to-end preview run
