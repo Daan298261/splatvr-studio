@@ -41,11 +41,32 @@ def file_sha256(path: Path) -> str:
 
 
 def project_source(project: Path) -> tuple[Path, str]:
+    sources = project_sources(project)
+    if len(sources) != 1:
+        raise ValueError("This command expects a single-clip project.")
+    return sources[0]
+
+
+def project_sources(project: Path) -> list[tuple[Path, str]]:
     project = local_path(project)
     manifest = json.loads(local_path(project / "project.json").read_text("utf-8"))
-    if not isinstance(manifest, dict) or manifest.get("schemaVersion") != 1:
-        raise ValueError("Choose an imported SplatVR project with manifest version 1.")
-    entry = manifest.get("source")
+    if not isinstance(manifest, dict) or manifest.get("schemaVersion") not in (1, 2):
+        raise ValueError("Choose an imported SplatVR project with manifest version 1 or 2.")
+    if manifest["schemaVersion"] == 1:
+        return [_project_source(project, manifest.get("source"), ("source",))]
+    entries = manifest.get("sources")
+    if not isinstance(entries, list) or not 2 <= len(entries) <= 32:
+        raise ValueError("A multi-clip project must contain 2 to 32 sources.")
+    sources = [
+        _project_source(project, entry, ("source", f"{index:04d}"))
+        for index, entry in enumerate(entries, 1)
+    ]
+    if len({digest for _, digest in sources}) != len(sources):
+        raise ValueError("A multi-clip project cannot contain duplicate sources.")
+    return sources
+
+
+def _project_source(project: Path, entry: object, prefix: tuple[str, ...]) -> tuple[Path, str]:
     if not isinstance(entry, dict) or entry.get("type") != "video":
         raise ValueError("Reconstruction requires an imported local video.")
     name = entry.get("relativePath")
@@ -53,10 +74,10 @@ def project_source(project: Path) -> tuple[Path, str]:
         raise TypeError("Expected a relative source path in project.json.")
     parts = PurePosixPath(name).parts
     if (
-        len(parts) != 2
-        or parts[0] != "source"
+        len(parts) != len(prefix) + 1
+        or parts[:-1] != prefix
         or name != "/".join(parts)
-        or parts[1] == ".."
+        or parts[-1] in {".", ".."}
         or ":" in name
         or "\\" in name
     ):

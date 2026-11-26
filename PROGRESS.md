@@ -62,6 +62,14 @@ The installed desktop app loads the bundled engine automatically. Project contro
 
 The installed desktop UI defaults newly opened videos to Perspective and gates the 360° picker with the native dimensional requirements. A copied Mijkenbroek preview rendered in an offline Chrome profile using only the HTML file and its embedded resources. Zoom buttons and keyboard zoom, rotation, Shift-drag pan and reset passed with no other resource requests or page errors. The original result was preserved. ES-REVIEW APPROVE by /root/workflow_review. [Desktop guide](docs/DESKTOP.md)
 
+## Static multi-clip projects and selective export
+
+FUSION-01 adds local perspective projects with 2–32 clips. The project snapshots each source with its SHA-256 and preserves selection order, including clips with matching basenames. OOOSplat prepares the combined collection and COLMAP registers the shared scene. The exporter reconciles clip counts with the native summary and verifies that registered clips share one connected track graph. The desktop shows named exclusions and distinct RGB point cloud and Gaussian splat checkboxes. The existing native CLI trains internally even for a cloud-only export. Moving subjects and multi-clip ERP are deferred. [Desktop workflow](docs/DESKTOP.md)
+
+ES-REVIEW APPROVE by /root/workflow_review. ES-QA PASS by /root/workflow_qa for Tk multi-file import and each export choice on real COLMAP and Brush data. Preview18 was installed locally and all 2,273 payload entries matched the installed inventory. All 49 Windows tests and 14 applicable local gates passed.
+
+Installed run `60c49e6b9b96` used two overlapping cuts of the Mijkenbroek recording and an unrelated clip. Both cuts registered all 79 prepared views and shared 12,575 tracks. The unrelated clip registered zero of 30 views and the UI named it as unaligned. The two selected PLYs passed validation and contained 24,581 sparse XYZ/RGB points and 350,582 Gaussian splats. Evidence is in `.verify/static-multiclip-final/ui-cfr-acceptance.log` and the local test harness is `.verify/static-ui-acceptance.py`. The first attempt used a stream-copied unrelated clip with 153 container-reported frames and 123 decoded frames. OOOSplat rejected it during frame preparation. The passing retry used a constant-frame-rate fixture copy, with the two Mijkenbroek cuts unchanged.
+
 ## Resume here
 
 1. Raise coverage on representative perspective recordings and measure other 360° cameras before adopting a default sampling policy. Use the [local reconstruction command](docs/LOCAL-WORKFLOW.md) for both supported projections.

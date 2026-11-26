@@ -16,6 +16,8 @@ For stitched 360° video, explicitly select `--projection equirectangular`. Use 
 
 ## Output and recovery
 
+The default is `--outputs both`. Use `--outputs cloud` for `points_sparse.ply` only, or `--outputs splat` for `scene.ply` only. Only Gaussian exports support `--preview`, and packaging requires both PLYs. The pinned OOOSplat CLI still trains the scene for each export choice. Multi-clip projects created in the desktop app use a v2 import manifest and share one perspective reconstruction. Each result records the source hashes and a per-clip alignment report. A clip omitted from the authoritative COLMAP model is reported as unaligned. When several clips register, the collector verifies that they are connected by shared tracks before publishing.
+
 Each run gets a new directory under runs/ in the project. The command gives you the path to native.log as soon as it starts. To follow native progress in a second PowerShell window, run Get-Content -Wait against that path.
 
 Once native processing and export validation finish, the command prints the path to result/result.json. That file records the source checksum, native executable hashes, settings, elapsed reconstruction time, attempted views and registered views. exports.json links the Gaussian and sparse RGB PLYs and records their checksums and source model checks. The CLI reports a coverage warning below 80% registered. This review threshold highlights incomplete captures and does not measure scene accuracy.

@@ -12,9 +12,17 @@ from .media import probe_video
 
 
 def import_video(source: Path, project: Path, *, executable: str | None = None) -> Path:
-    source = local_path(source)
+    return import_videos([source], project, executable=executable)
+
+
+def import_videos(sources: list[Path], project: Path, *, executable: str | None = None) -> Path:
+    if not sources or len(sources) > 32:
+        raise ValueError("Select 1 to 32 clips of the same scene.")
+    files = [local_path(source) for source in sources]
+    if len(set(files)) != len(files):
+        raise ValueError("Select each clip only once.")
     project = local_path(project)
-    if source.suffix.lower() not in {".mp4", ".mov"} or not source.is_file():
+    if any(file.suffix.lower() not in {".mp4", ".mov"} or not file.is_file() for file in files):
         raise ValueError("Choose an existing local file with an MP4 or MOV extension.")
     if project.exists():
         raise FileExistsError(f"Choose a new project directory. Already exists: {project}")
@@ -23,32 +31,55 @@ def import_video(source: Path, project: Path, *, executable: str | None = None) 
 
     with TemporaryDirectory(prefix=".splatvr-", dir=project.parent) as workspace:
         staged = Path(workspace) / "project"
-        copied = staged / "source" / source.name
-        copied.parent.mkdir(parents=True)
-        shutil.copyfile(source, copied)
-        metadata = probe_video(copied, executable=executable)
-        with copied.open("rb") as file:
-            checksum = hashlib.file_digest(file, "sha256").hexdigest()
+        records = []
+        captures = []
+        versions = set()
+        for index, source in enumerate(files, 1):
+            folder = staged / "source"
+            if len(files) > 1:
+                folder /= f"{index:04d}"
+            copied = folder / source.name
+            copied.parent.mkdir(parents=True)
+            shutil.copyfile(source, copied)
+            metadata = probe_video(copied, executable=executable)
+            with copied.open("rb") as file:
+                checksum = hashlib.file_digest(file, "sha256").hexdigest()
+            records.append(
+                {
+                    "relativePath": copied.relative_to(staged).as_posix(),
+                    "sha256": checksum,
+                    "type": "video",
+                }
+            )
+            captures.append(
+                {
+                    "projection": "unclassified",
+                    "rig": None,
+                    "scaleReference": None,
+                    "codec": metadata.codec,
+                    "width": metadata.width,
+                    "height": metadata.height,
+                    "durationSeconds": metadata.duration,
+                    "frameRate": metadata.frame_rate,
+                    "rotationDegrees": metadata.rotation,
+                }
+            )
+            versions.add(metadata.probe_version)
+        if len({record["sha256"] for record in records}) != len(records):
+            raise ValueError("Two selected clips contain identical source bytes.")
         manifest = {
-            "schemaVersion": 1,
-            "source": {
-                "relativePath": copied.relative_to(staged).as_posix(),
-                "sha256": checksum,
-                "type": "video",
-            },
-            "capture": {
-                "projection": "unclassified",
-                "rig": None,
-                "scaleReference": None,
-                "codec": metadata.codec,
-                "width": metadata.width,
-                "height": metadata.height,
-                "durationSeconds": metadata.duration,
-                "frameRate": metadata.frame_rate,
-                "rotationDegrees": metadata.rotation,
-            },
+            "schemaVersion": 1 if len(files) == 1 else 2,
+            **(
+                {"source": records[0], "capture": captures[0]}
+                if len(files) == 1
+                else {"sources": records, "captures": captures}
+            ),
             "preset": "balanced",
-            "pipeline": {"adapter": "ffprobe", "version": metadata.probe_version, "parameters": {}},
+            "pipeline": {
+                "adapter": "ffprobe",
+                "version": ", ".join(sorted(versions)),
+                "parameters": {},
+            },
             "stages": [],
             "outputs": [],
             "history": [{"event": "source-imported", "timestamp": datetime.now(UTC).isoformat()}],

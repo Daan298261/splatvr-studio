@@ -10,6 +10,7 @@ from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from splatvr_studio.clip_alignment import alignment_report
 from splatvr_studio.local_files import local_path
 from splatvr_studio.ply import validate_ply
 
@@ -70,6 +71,8 @@ def main() -> None:
         "colmap", type=Path, help="Trusted executable from the verified engine bundle"
     )
     parser.add_argument("output", type=Path)
+    parser.add_argument("--outputs", choices=("both", "cloud", "splat"), default="both")
+    parser.add_argument("--clip-name", action="append", default=[])
     parser.add_argument(
         "--projection", choices=("perspective", "equirectangular"), default="perspective"
     )
@@ -77,6 +80,8 @@ def main() -> None:
         "--preview-upstream", type=Path, help="Verified checkout with offline viewer assets"
     )
     args = parser.parse_args()
+    if args.outputs == "cloud" and args.preview_upstream is not None:
+        parser.error("The HTML preview requires Gaussian splats.")
     run, colmap, output = map(local_path, (args.run, args.colmap, args.output))
     if colmap.name.lower() != "colmap.exe" or not colmap.is_file():
         raise ValueError("Select colmap.exe from your verified local engine bundle.")
@@ -94,8 +99,6 @@ def main() -> None:
         staged.mkdir()
         scene = staged / "scene.ply"
         sparse = staged / "points_sparse.ply"
-        shutil.copyfile(source, scene)
-        gaussian_info = validate_ply(scene, "gaussian")
         convert_model(colmap, model, sparse, "PLY")
         sparse_info = validate_ply(sparse, "sparse")
         if not training_matches:
@@ -105,12 +108,6 @@ def main() -> None:
                 raise ValueError("Gaussian training seed and authoritative XYZ/RGB cloud differ.")
         manifest: dict[str, object] = {
             "schemaVersion": 1,
-            "scene": {"path": scene.name, "format": "gaussian-ply", **asdict(gaussian_info)},
-            "points": {
-                "path": sparse.name,
-                "format": "colmap-sparse-rgb-ply",
-                **asdict(sparse_info),
-            },
             "sourceModelSha256": hashes,
             "trainingModelByteMatch": training_matches,
             "trainingModelSha256": training_hashes,
@@ -121,6 +118,29 @@ def main() -> None:
                 "pointsToScene": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
             },
         }
+        if args.outputs != "cloud":
+            shutil.copyfile(source, scene)
+            gaussian_info = validate_ply(scene, "gaussian")
+            manifest["scene"] = {
+                "path": scene.name,
+                "format": "gaussian-ply",
+                **asdict(gaussian_info),
+            }
+        if args.outputs != "splat":
+            manifest["points"] = {
+                "path": sparse.name,
+                "format": "colmap-sparse-rgb-ply",
+                **asdict(sparse_info),
+            }
+        else:
+            sparse.unlink()
+        if len(args.clip_name) > 1:
+            authority_text = Path(work) / "authoritative"
+            authority_text.mkdir()
+            convert_model(colmap, model, authority_text, "TXT")
+            manifest["clipAlignment"] = alignment_report(
+                authority_text, local_path(run / "work/frames"), args.clip_name
+            )
         if args.preview_upstream is not None:
             panorama = args.projection == "equirectangular"
             # The staged Brush dataset aliases image names. The derived cache keeps cube faces.

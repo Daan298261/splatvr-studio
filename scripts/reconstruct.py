@@ -18,7 +18,7 @@ from splatvr_studio.media import probe_video
 from splatvr_studio.reconstruction import (
     COVERAGE_REVIEW_RATIO,
     file_sha256,
-    project_source,
+    project_sources,
     read_native_result,
     validate_erp_video,
 )
@@ -85,12 +85,17 @@ def reconstruct(
     *,
     preview: bool = False,
     projection: str = "perspective",
+    outputs: str = "both",
     on_log: Callable[[Path], None] | None = None,
 ) -> Path:
     if not math.isfinite(fps) or not 0.1 <= fps <= 30:
         raise ValueError("Choose a frame sampling rate from 0.1 to 30 FPS.")
+    if outputs not in {"cloud", "splat", "both"} or (preview and outputs == "cloud"):
+        raise ValueError("Choose an output. The HTML preview requires Gaussian splats.")
     project, upstream = local_path(project), local_path(upstream)
-    source, digest = project_source(project)
+    sources = project_sources(project)
+    if len(sources) > 1 and projection != "perspective":
+        raise ValueError("Multi-clip projects currently use Perspective for static scenes.")
     engines = local_path(upstream / "engines")
     tools = engine_tools(upstream)
     cli, colmap, ffprobe = tools["ooosplatCli"], tools["colmap"], tools["ffprobe"]
@@ -122,12 +127,17 @@ def reconstruct(
                 root = local_path(Path(scratch))
                 native = root / "native"
                 native.mkdir()
-                staged_source = root / source.name
-                shutil.copyfile(source, staged_source)
-                check_source_snapshot(staged_source, digest)
-                metadata = probe_video(staged_source, executable=str(ffprobe))
-                if projection == "equirectangular":
-                    validate_erp_video(staged_source, metadata)
+                staged_sources = []
+                for index, (source, digest) in enumerate(sources, 1):
+                    staged_source = root / (
+                        source.name if len(sources) == 1 else f"{index:04d}{source.suffix.lower()}"
+                    )
+                    shutil.copyfile(source, staged_source)
+                    check_source_snapshot(staged_source, digest)
+                    metadata = probe_video(staged_source, executable=str(ffprobe))
+                    if projection == "equirectangular":
+                        validate_erp_video(staged_source, metadata)
+                    staged_sources.append(str(staged_source))
                 native_env = {**os.environ, "TMP": str(root), "TEMP": str(root)}
                 command = [
                     str(cli),
@@ -142,7 +152,7 @@ def reconstruct(
                     projection,
                     "--frame-sampling-fps",
                     str(fps),
-                    str(staged_source),
+                    *staged_sources,
                 ]
                 run_native(command, native, native_env, log)
                 result = read_native_result(log, native)
@@ -159,7 +169,11 @@ def reconstruct(
                     str(staged),
                     "--projection",
                     projection,
+                    "--outputs",
+                    outputs,
                 ]
+                if len(sources) > 1:
+                    collect_args.extend(f"--clip-name={source.name}" for source, _ in sources)
                 if preview:
                     collect_args.extend(["--preview-upstream", str(upstream)])
                 with log.open("ab") as output:
@@ -174,16 +188,42 @@ def reconstruct(
                     )
             exports = json.loads((staged / "exports.json").read_text("utf-8"))
             if (
-                exports["scene"]["vertices"] != result.splats
-                or exports["points"]["vertices"] != result.sparse_points
+                ("scene" in exports) != (outputs in {"both", "splat"})
+                or ("points" in exports) != (outputs in {"both", "cloud"})
+                or ("preview" in exports) != preview
+            ):
+                raise ValueError(  # noqa: TRY301 - attach this job log to every failure
+                    "Validated exports do not match the requested formats."
+                )
+            if ("scene" in exports and exports["scene"]["vertices"] != result.splats) or (
+                "points" in exports and exports["points"]["vertices"] != result.sparse_points
             ):
                 raise ValueError(  # noqa: TRY301 - attach this job log to every failure
                     "Validated exports disagree with the native result counts."
                 )
+            alignment = exports.get("clipAlignment", [])
+            if len(sources) > 1 and (
+                [row["clip"] for row in alignment] != [source.name for source, _ in sources]
+                or sum(row["candidateViews"] for row in alignment) != result.input_images
+                or sum(row["registeredViews"] for row in alignment) != result.registered_images
+            ):
+                raise ValueError(  # noqa: TRY301 - attach this job log to every failure
+                    "Clip alignment disagrees with the native reconstruction counts."
+                )
             report = {
                 "schemaVersion": 1,
                 "completedAt": datetime.now(UTC).isoformat(),
-                "sourceSha256": digest,
+                **(
+                    {"sourceSha256": sources[0][1]}
+                    if len(sources) == 1
+                    else {
+                        "sources": [
+                            {"clip": source.name, "sha256": digest} for source, digest in sources
+                        ],
+                        "clipAlignment": alignment,
+                    }
+                ),
+                "requestedOutputs": outputs,
                 "engineBinarySha256": binaries,
                 "quality": quality,
                 "projection": projection,
@@ -192,7 +232,8 @@ def reconstruct(
                 "candidateViews": result.input_images,
                 "registeredViews": result.registered_images,
                 "registrationRatio": result.registered_ratio,
-                "coverageNeedsReview": result.limited_coverage,
+                "coverageNeedsReview": result.limited_coverage
+                or any(row["status"] == "unaligned" for row in alignment),
                 "coverageReviewBelowRatio": COVERAGE_REVIEW_RATIO,
                 "exports": "exports.json",
                 "nativeLog": "../native.log",
@@ -205,11 +246,15 @@ def reconstruct(
             staged.rename(job / "result")
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         raise ValueError(f"Reconstruction stopped: {error}\nLog: {log}") from error
-    if result.limited_coverage and on_log is None:
-        sys.stderr.write(
-            f"Limited coverage: {result.registered_images}/{result.input_images} views registered. "
-            "Inspect the scene before relying on whole-recording coverage.\n"
-        )
+    if on_log is None:
+        if result.limited_coverage:
+            sys.stderr.write(
+                f"Limited coverage: {result.registered_images}/{result.input_images} views "
+                "registered. Inspect the scene before relying on whole-recording coverage.\n"
+            )
+        for index, row in enumerate(alignment, 1):
+            if row["status"] == "unaligned":
+                sys.stderr.write(f"Clip {index} did not align: {row['clip']}\n")
     return job / "result" / "result.json"
 
 
@@ -221,6 +266,7 @@ def main() -> int:
     )
     parser.add_argument("--fps", default=3.0, type=float)
     parser.add_argument("--quality", choices=("fast", "balanced", "high"), default="fast")
+    parser.add_argument("--outputs", choices=("both", "cloud", "splat"), default="both")
     parser.add_argument(
         "--projection",
         choices=("perspective", "equirectangular"),
@@ -239,6 +285,7 @@ def main() -> int:
             args.quality,
             preview=args.preview,
             projection=args.projection,
+            outputs=args.outputs,
         )
         sys.stdout.write(f"{result}\n")
     except (OSError, TypeError, ValueError) as error:

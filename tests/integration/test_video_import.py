@@ -1,10 +1,12 @@
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
 
-from splatvr_studio.projects import import_video
+from splatvr_studio.projects import import_video, import_videos
+from splatvr_studio.reconstruction import project_source, project_sources
 
 
 def test_copies_source_and_writes_relative_manifest(video: Path, tmp_path: Path) -> None:
@@ -36,3 +38,29 @@ def test_rejects_invalid_media_without_publishing_project(tmp_path: Path) -> Non
         import_video(invalid, target)
     assert not target.exists()
     assert sorted(tmp_path.iterdir()) == [invalid]
+
+
+def test_imports_ordered_clips_and_rejects_duplicate_sources(video: Path, tmp_path: Path) -> None:
+    second = tmp_path / "second clip.mov"
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(video), "-c", "copy", str(second)],
+        check=True,
+        timeout=30,
+    )
+    project = tmp_path / "Static case"
+    manifest = import_videos([second, video], project)
+    reopened = project_sources(project)
+    assert [path for path, _ in reopened] == [
+        project / "source/0001" / second.name,
+        project / "source/0002" / video.name,
+    ]
+    assert [path.read_bytes() for path, _ in reopened] == [second.read_bytes(), video.read_bytes()]
+    assert json.loads(manifest.read_text("utf-8"))["schemaVersion"] == 2
+    with pytest.raises(ValueError, match="single-clip"):
+        project_source(project)
+    duplicate = tmp_path / "copied.mp4"
+    duplicate.write_bytes(video.read_bytes())
+    rejected = tmp_path / "Rejected"
+    with pytest.raises(ValueError, match="identical source bytes"):
+        import_videos([video, duplicate], rejected)
+    assert not rejected.exists()

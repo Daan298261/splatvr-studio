@@ -15,8 +15,8 @@ from tkinter import filedialog, messagebox, ttk
 from reconstruct import engine_tools, reconstruct
 
 from splatvr_studio.local_files import local_path
-from splatvr_studio.projects import import_video
-from splatvr_studio.reconstruction import project_source, supports_erp
+from splatvr_studio.projects import import_videos
+from splatvr_studio.reconstruction import project_sources, supports_erp
 from splatvr_studio.scene_package import export_package
 
 NAVY = "#062745"
@@ -101,6 +101,8 @@ class CaseWorkspace:
         )
 
         self.source = tk.StringVar()
+        self.pending_clips: tuple[str, ...] = ()
+        self.selection_text = ""
         self.destination = tk.StringVar()
         self.engine_root: Path | None = None
         self.engine_probe: str | None = None
@@ -117,10 +119,12 @@ class CaseWorkspace:
         self.preset = tk.StringVar(value="Quick")
         self.fps = tk.StringVar(value="3")
         self.preview = tk.BooleanVar(value=True)
-        self.metadata = tk.StringVar(value="Import a local video to read its metadata.")
+        self.want_cloud = tk.BooleanVar(value=True)
+        self.want_splats = tk.BooleanVar(value=True)
+        self.metadata = tk.StringVar(value="Select video clips from the same static scene.")
         self.activity = tk.StringVar(value="Ready")
         self.active = tk.StringVar(value="No project loaded")
-        self.detail = tk.StringVar(value="Choose a video or open an existing SplatVR project.")
+        self.detail = tk.StringVar(value="Choose clips or open an existing SplatVR project.")
         self.result_text = tk.StringVar(value="Artifacts appear after a successful run.")
         self.percent = tk.DoubleVar(value=0)
         self.project: Path | None = None
@@ -128,6 +132,8 @@ class CaseWorkspace:
         self.log: Path | None = None
         self.output: Path | None = None
         self.has_preview = False
+        self.has_pair = False
+        self.clip_alignment: list[dict[str, object]] = []
         self.busy = False
         self.events: SimpleQueue[tuple[str, object]] = SimpleQueue()
         self.inputs: list[ttk.Widget] = []
@@ -172,16 +178,16 @@ class CaseWorkspace:
         right = tk.Frame(body, bg=SURFACE)
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
         right.grid(row=0, column=1, sticky="nsew")
-        source = section(left, "Source video")
+        source = section(left, "Source clips")
         source.pack(fill="x", pady=(0, 12))
         form = tk.Frame(source, bg=PAPER)
         form.pack(fill="x", padx=20, pady=(0, 14))
-        self.field(form, "MP4 or MOV file", self.source, self.choose_source)
+        self.field(form, "MP4 or MOV clips", self.source, self.choose_source)
         self.field(form, "Project folder", self.destination, self.choose_destination)
         open_button = ttk.Button(form, text="Open existing project…", command=self.choose_project)
         open_button.pack(side="left")
         self.inputs.append(open_button)
-        self.import_button = ttk.Button(form, text="Import video", command=self.import_source)
+        self.import_button = ttk.Button(form, text="Import clips", command=self.import_source)
         self.import_button.pack(side="right")
         tk.Label(
             source,
@@ -249,9 +255,21 @@ class CaseWorkspace:
             justify="left",
             wraplength=450,
         ).pack(anchor="w", pady=(0, 8))
-        check = ttk.Checkbutton(fields, text="Include offline preview", variable=self.preview)
-        check.pack(side="left")
-        self.inputs.append(check)
+        export_choices = tk.Frame(fields, bg=PAPER)
+        export_choices.pack(fill="x", pady=(0, 8))
+        for label, value in (
+            ("RGB point cloud", self.want_cloud),
+            ("Gaussian splats", self.want_splats),
+        ):
+            option = ttk.Checkbutton(
+                export_choices, text=label, variable=value, command=self.refresh_controls
+            )
+            option.pack(side="left", padx=(0, 12))
+            self.inputs.append(option)
+        self.preview_check = ttk.Checkbutton(
+            fields, text="Include offline preview", variable=self.preview
+        )
+        self.preview_check.pack(side="left")
         self.run_button = ttk.Button(
             fields, text="Run reconstruction", style="Primary.TButton", command=self.run
         )
@@ -294,6 +312,10 @@ class CaseWorkspace:
         self.project_button.pack(side="left", padx=(0, 7))
         self.package_button = ttk.Button(more, text="Package scene…", command=self.package_scene)
         self.package_button.pack(side="left")
+        self.alignment_button = ttk.Button(
+            results, text="Clip alignment…", command=self.show_alignment
+        )
+        self.alignment_button.pack(anchor="w", padx=20, pady=(0, 12))
 
     @staticmethod
     def wrapped(parent: tk.Frame, value: tk.StringVar) -> None:
@@ -311,9 +333,15 @@ class CaseWorkspace:
         label.bind("<Configure>", lambda event: label.configure(wraplength=max(1, event.width - 4)))
 
     def choose_source(self) -> None:
-        path = filedialog.askopenfilename(parent=self.root, filetypes=[("Video", "*.mp4 *.mov")])
-        if path:
-            self.source.set(path)
+        paths = filedialog.askopenfilenames(
+            parent=self.root,
+            title="Select clips of the same scene",
+            filetypes=[("Video", "*.mp4 *.mov")],
+        )
+        if paths:
+            self.pending_clips = paths
+            self.selection_text = paths[0] if len(paths) == 1 else f"{len(paths)} clips selected"
+            self.source.set(self.selection_text)
 
     def choose_destination(self) -> None:
         path = filedialog.asksaveasfilename(
@@ -335,33 +363,47 @@ class CaseWorkspace:
             )
 
     @staticmethod
-    def read_project(project: Path) -> tuple[Path, str, str, bool]:
+    def read_project(project: Path) -> tuple[Path, str, str, bool, int]:
         project = local_path(project)
-        source, _ = project_source(project)
+        sources = project_sources(project)
+        if len(sources) > 1:
+            return (
+                project,
+                f"{len(sources)} verified clips",
+                "Static scene · Multiple clips",
+                False,
+                len(sources),
+            )
+        source, _ = sources[0]
         capture = json.loads(local_path(project / "project.json").read_text("utf-8"))["capture"]
         resolution = f"{capture['width']} x {capture['height']}"
         duration = capture["durationSeconds"]
         runtime = "Unknown duration" if duration is None else f"{duration:.1f} s"
         codec = capture["codec"].upper()
         erp = supports_erp(source, capture["width"], capture["height"], capture["rotationDegrees"])
-        return project, str(source), f"{resolution}   •   {codec}   •   {runtime}", erp
+        return project, str(source), f"{resolution}   •   {codec}   •   {runtime}", erp, 1
 
     def import_source(self) -> None:
         if self.busy or (self.installed and self.engine_probe is None):
             return
         if not self.source.get().strip() or not self.destination.get().strip():
             messagebox.showerror(
-                "Import video", "Choose an original video and a new project folder."
+                "Import clips", "Choose one or more original clips and a new project folder."
             )
             return
-        source, project = Path(self.source.get()), Path(self.destination.get())
+        source_text, project = self.source.get(), Path(self.destination.get())
+        sources = (
+            [Path(name) for name in self.pending_clips]
+            if self.pending_clips and source_text == self.selection_text
+            else [Path(source_text)]
+        )
 
         def job() -> tuple[str, object]:
             probe = str(local_path(Path(self.engine_probe))) if self.engine_probe else None
-            import_video(source, project, executable=probe)
+            import_videos(sources, project, executable=probe)
             return "project", self.read_project(project)
 
-        self.start("Importing video", "Copying the source and recording its checksum.", job)
+        self.start("Importing clips", "Copying sources and recording checksums.", job)
 
     def run(self) -> None:
         project = self.project
@@ -377,7 +419,11 @@ class CaseWorkspace:
         if projection == "equirectangular" and not self.erp_available:
             self.projection.set(next(iter(PROJECTIONS)))
             return
-        preview = self.preview.get()
+        cloud, splats = self.want_cloud.get(), self.want_splats.get()
+        if not (cloud or splats):
+            return
+        outputs = "both" if cloud and splats else "cloud" if cloud else "splat"
+        preview = splats and self.preview.get()
 
         def job() -> tuple[str, object]:
             report = reconstruct(
@@ -386,6 +432,7 @@ class CaseWorkspace:
                 fps,
                 quality,
                 projection=projection,
+                outputs=outputs,
                 preview=preview,
                 on_log=lambda path: self.events.put(("log", path)),
             )
@@ -462,26 +509,33 @@ class CaseWorkspace:
     def finish(self, kind: str, value: object) -> None:
         self.busy = False
         if kind == "project":
-            self.project, source, metadata, self.erp_available = value
+            self.project, source, metadata, self.erp_available, clip_count = value
             self.imported_source = source
+            self.pending_clips = ()
             self.source.set(source)
             self.destination.set(str(self.project))
             self.active.set(f"Active project  ·  {self.project.name}")
             self.metadata.set(metadata)
             self.projection.set(next(iter(PROJECTIONS)))
-            self.projection_hint.set(
-                "Choose 360° only for a confirmed stitched panorama."
-                if self.erp_available
-                else "Perspective is selected for this video."
-            )
+            if self.erp_available:
+                hint = "Choose 360° only for a confirmed stitched panorama."
+            elif clip_count > 1:
+                hint = "Use overlapping views of the same static scene."
+            else:
+                hint = "Perspective is selected for this video."
+            self.projection_hint.set(hint)
             self.output = self.log = None
             self.has_preview = False
+            self.has_pair = False
+            self.clip_alignment = []
             self.result_text.set("Artifacts appear after a successful run.")
             self.activity.set("Source verified")
             self.detail.set("Choose Run reconstruction when ready.")
         elif kind == "result":
             self.output, report, exports = value
             self.has_preview = report.get("preview") == "preview.html"
+            self.has_pair = "scene" in exports and "points" in exports
+            self.clip_alignment = report.get("clipAlignment", [])
             self.percent.set(100)
             self.stage.configure(fg=GREEN)
             self.activity.set("Export complete")
@@ -491,10 +545,19 @@ class CaseWorkspace:
             warning = (
                 " Limited coverage. Inspect the scene." if report["coverageNeedsReview"] else ""
             )
-            self.detail.set(registered + warning)
-            splats = exports["scene"]["vertices"]
-            points = exports["points"]["vertices"]
-            self.result_text.set(f"{splats:,} Gaussian splats\n{points:,} sparse XYZ/RGB points")
+            unaligned = sum(row["status"] == "unaligned" for row in self.clip_alignment)
+            omitted = (
+                f" {unaligned} of {len(self.clip_alignment)} clips did not align."
+                if unaligned
+                else ""
+            )
+            self.detail.set(registered + warning + omitted)
+            lines = []
+            if "scene" in exports:
+                lines.append(f"{exports['scene']['vertices']:,} Gaussian splats")
+            if "points" in exports:
+                lines.append(f"{exports['points']['vertices']:,} sparse XYZ/RGB points")
+            self.result_text.set("\n".join(lines))
         elif kind == "package":
             self.percent.set(100)
             self.stage.configure(fg=GREEN)
@@ -513,21 +576,58 @@ class CaseWorkspace:
         active = self.is_active_source()
         if self.busy or not active or not self.erp_available:
             self.projection_box.state(["disabled"])
-        available = self.engine_root is not None and active and not self.busy
+        available = (
+            self.engine_root is not None
+            and active
+            and not self.busy
+            and (self.want_cloud.get() or self.want_splats.get())
+        )
+        self.preview_check.state(
+            ["!disabled"] if not self.busy and self.want_splats.get() else ["disabled"]
+        )
         self.run_button.state(["!disabled"] if available else ["disabled"])
         if self.project:
             self.active.set(
                 f"Active project  ·  {self.project.name}"
                 if active
-                else "Import the selected video or reopen the active project."
+                else "Import the selected clips or reopen the active project."
             )
         self.log_button.state(["disabled"] if self.log is None else ["!disabled"])
         self.files_button.state(["disabled"] if self.output is None else ["!disabled"])
         self.project_button.state(["disabled"] if self.project is None else ["!disabled"])
-        self.package_button.state(
-            ["disabled"] if self.output is None or self.busy else ["!disabled"]
-        )
+        self.package_button.state(["disabled"] if not self.has_pair or self.busy else ["!disabled"])
         self.preview_button.state(["!disabled"] if self.has_preview else ["disabled"])
+        self.alignment_button.state(["!disabled"] if self.clip_alignment else ["disabled"])
+
+    def show_alignment(self) -> None:
+        window = tk.Toplevel(self.root)
+        window.title("Clip alignment")
+        window.geometry("650x360")
+        columns = ("file", "status", "views", "shared")
+        table = ttk.Treeview(window, columns=columns, show="headings")
+        for column, title, width in zip(
+            columns,
+            ("Source clip", "Alignment", "Views", "Shared tracks"),
+            (240, 115, 90, 100),
+            strict=True,
+        ):
+            table.heading(column, text=title)
+            table.column(column, width=width)
+        scroll = ttk.Scrollbar(window, command=table.yview)
+        table.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        table.pack(fill="both", expand=True)
+        for index, row in enumerate(self.clip_alignment, 1):
+            table.insert(
+                "",
+                "end",
+                values=(
+                    f"{index}. {row['clip']}",
+                    str(row["status"]).capitalize(),
+                    f"{row['registeredViews']} / {row['candidateViews']}",
+                    row["crossClipTracks"],
+                ),
+            )
 
     def is_active_source(self) -> bool:
         return (
