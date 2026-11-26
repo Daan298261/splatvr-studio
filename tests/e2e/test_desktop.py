@@ -175,7 +175,7 @@ def test_start_view_lists_recent_projects_and_continues_the_unfinished_run(
 
     def compatible(folder: Path, upstream: str) -> object:
         checks.append(folder)
-        return desktop.ContinueCheck({"runId": "paused1"}, ())
+        return desktop.ContinueCheck({"runId": "paused1"}, (), (9000, 45000))
 
     monkeypatch.setattr(desktop, "continue_check", compatible)
     root = new_root()
@@ -203,6 +203,7 @@ def test_start_view_lists_recent_projects_and_continues_the_unfinished_run(
         assert app.activity.get() == "Unfinished run \u00b7 Paused"
         assert "Last stage: Camera reconstruction (41%)" in app.detail.get()
         assert "Original settings: High" in app.detail.get()
+        assert "Splat training continues from step 9,000 of 45,000" in app.detail.get()
         assert app.run_button.cget("text") == "Start new run"
         assert app.resume_button.instate(["!disabled"])
         assert app.resume_button.cget("style") == "Primary.TButton"

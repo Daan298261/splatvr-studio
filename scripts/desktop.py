@@ -728,6 +728,12 @@ class CaseWorkspace:
                 "Continue run picks up from the last valid checkpoint with the original "
                 "settings. Start new run uses the settings shown here instead."
             )
+            if self.continue_result.training_step is not None:
+                step, total = self.continue_result.training_step
+                lines.append(
+                    f"Splat training continues from step {step:,} of {total:,} "
+                    "instead of starting over."
+                )
         self.detail.set("\n".join(lines))
 
     def choose_source(self) -> None:

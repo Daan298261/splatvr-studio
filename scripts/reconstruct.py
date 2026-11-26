@@ -30,6 +30,7 @@ from splatvr_studio.checkpoints import (
     native_task,
     resume_candidate,
     save_attempt,
+    training_checkpoint,
     utc_now,
     write_json_atomic,
 )
@@ -157,6 +158,7 @@ class ContinueCheck:
 
     attempt: dict[str, Any]
     problems: tuple[str, ...]
+    training_step: tuple[int, int] | None = None
 
     @property
     def can_continue(self) -> bool:
@@ -174,7 +176,7 @@ def _continue_check(
     problems = candidate.problems
     if not problems and not engine_supports_resume(cli):
         problems = (ENGINE_CANNOT_RESUME,)
-    return ContinueCheck(candidate.attempt, problems)
+    return ContinueCheck(candidate.attempt, problems, training_checkpoint(candidate.attempt))
 
 
 def continue_check(project: Path, upstream: Path) -> ContinueCheck | None:
