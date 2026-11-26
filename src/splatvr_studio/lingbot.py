@@ -241,6 +241,8 @@ def offline_env() -> dict[str, str]:
             "PYTHONNOUSERSITE": "1",
             "PYTHONUTF8": "1",
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            # Brush is silent without this; its export lines show training is alive.
+            "RUST_LOG": "info",
         }
     )
     return env

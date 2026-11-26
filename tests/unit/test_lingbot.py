@@ -131,6 +131,7 @@ def test_commands_are_offline_and_use_the_native_brush_presets(tmp_path: Path) -
     assert brush[-1] == "d"
     env = lingbot.offline_env()
     assert env["HF_HUB_OFFLINE"] == "1" and env["PYTHONNOUSERSITE"] == "1"
+    assert env["RUST_LOG"] == "info"  # Preview22 GPU run: Brush logged nothing otherwise
 
 
 class FakeEngines:
