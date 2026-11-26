@@ -12,6 +12,8 @@ Prepare the Windows environment in the README, the pinned upstream engines and i
 .\scripts\build-installer.ps1 -Upstream 'D:\Engines\ooosplat'
 ```
 
+Drag-and-drop needs the hash-pinned tkinterdnd2 wheel in `.verify/vendor` (one download at build time, never at runtime): `python -m pip download tkinterdnd2==0.7.0 --no-deps --only-binary=:all: -d .verify/vendor`. Staging extracts only its Windows x64 tkdnd build and adds the tkdnd and tkinterdnd2 licence texts under `app/vendor/licenses` (ADR 0006).
+
 The output contains an installer, its SHA-256 file, and the installed-file inventory. Choose a new `-OutDir` when retaining an earlier build. A fresh staging directory is used for every build. Running the command uses local inputs only. The unsigned installer uses its fixed local application directory and rejects an occupied directory or an existing installation identity. Use a distinct `-BuildId` for side-by-side testing.
 
 ## Included notices and distribution scope

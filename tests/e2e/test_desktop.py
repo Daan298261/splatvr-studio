@@ -357,3 +357,75 @@ def test_backend_selector_explains_unavailable_backends(
         assert app.backend_note.get() == ""
     finally:
         root.destroy()
+
+
+def test_dropped_files_start_a_new_project_and_unsupported_files_are_named(
+    tmp_path: Path, video: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """UX-03: a real tkdnd <<Drop>> on the window, including a folder with spaces."""
+    scripts = Path(__file__).resolve().parents[2] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    desktop = importlib.import_module("desktop")
+    photos = tmp_path / "my photos"
+    photos.mkdir()
+    notes = tmp_path / "notes.txt"
+    notes.write_text("not a source", encoding="utf-8")
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        desktop.messagebox, "showwarning", lambda title, text, **_: warnings.append(text)
+    )
+    root = new_root()
+    root.withdraw()
+    try:
+        app = desktop.CaseWorkspace(root, upstream=str(tmp_path))
+        assert app.drop_enabled, "tkdnd did not load"
+        assert "drop videos, photos or photo folders" in app.drop_hint.get()
+        assert app.view == "start"
+        # Exactly what tkdnd runs on a drop: the bound script with %D as a Tcl list.
+        command = root.bind("<<Drop>>").split()[0]
+        result = root.tk.call(command, root.tk.call("list", str(video), str(photos), str(notes)))
+        assert result == "copy"
+        assert app.view == "work"
+        assert app.pending_clips == (str(video), str(photos))
+        assert app.source.get() == "1 video + 1 folder selected"
+        assert warnings and "notes.txt" in warnings[0]
+    finally:
+        root.destroy()
+
+
+def test_drop_on_the_sources_window_adds_to_the_open_project(
+    tmp_path: Path, video: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scripts = Path(__file__).resolve().parents[2] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    desktop = importlib.import_module("desktop")
+    project = tmp_path / "Garden"
+    desktop.import_collection([video], project, recursive=False, executable=None)
+    photos = tmp_path / "shed"
+    photos.mkdir()
+    asked: list[str] = []
+
+    def decline(title: str, text: str, **_: object) -> bool:
+        asked.append(text)
+        return False
+
+    monkeypatch.setattr(desktop.messagebox, "askyesno", decline)
+    root = new_root()
+    root.withdraw()
+    try:
+        app = desktop.CaseWorkspace(root, upstream=str(tmp_path))
+        app.open_project(project)
+        pump(root, lambda: not app.busy)
+        added: list[tuple[Path, ...]] = []
+        monkeypatch.setattr(app, "change_sources", lambda add=(), **_: added.append(add))
+        # On the main window an open project is only changed after confirmation.
+        app.on_drop([photos])
+        assert asked and "Garden" in asked[0] and added == []
+        app.sources_button.invoke()
+        pump(root, lambda: not app.busy and app.sources_window is not None)
+        window = app.sources_window
+        command = window.bind("<<Drop>>").split()[0]
+        window.tk.call(command, window.tk.call("list", str(photos)))
+        assert added == [(photos,)]
+    finally:
+        root.destroy()

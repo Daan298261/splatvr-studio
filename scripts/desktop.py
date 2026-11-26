@@ -17,6 +17,7 @@ from typing import cast
 
 from reconstruct import ContinueCheck, RunInterrupted, continue_check, engine_tools, reconstruct
 
+from splatvr_studio import dnd
 from splatvr_studio.checkpoints import RESUMABLE, attempts, set_aside_work
 from splatvr_studio.local_files import local_path
 from splatvr_studio.native_process import RunControl
@@ -196,6 +197,8 @@ class CaseWorkspace:
             value="Open an existing project, or start a new one from videos and photos."
         )
         self.start_banner = tk.StringVar()
+        self.drop_hint = tk.StringVar()
+        self.drop_enabled = False
         self.recent_empty = tk.StringVar()
         self.recent_rows: list[tuple[Path, RunSummary | None]] = []
         self.last_unfinished: Path | None = None
@@ -220,6 +223,11 @@ class CaseWorkspace:
             args=(self.monitor, self.events, self.monitor_done, self.monitor_state),
             daemon=True,
         ).start()
+        # UX-03: drag-and-drop through the bundled tkdnd (ADR 0006); Browse stays available.
+        self.drop_enabled = dnd.enable(root)
+        if self.drop_enabled:
+            dnd.register(root, self.on_drop)
+            self.drop_hint.set("Tip: drop videos, photos or photo folders onto this window.")
 
     def field(
         self, parent: tk.Widget, label: str, value: tk.StringVar, browse: Callable[[], None]
@@ -524,6 +532,9 @@ class CaseWorkspace:
             choices, text="New project from sources\u2026", command=self.new_project
         )
         self.new_button.pack(side="left")
+        tk.Label(
+            self.projects_card, textvariable=self.drop_hint, bg=PAPER, fg=MUTED, font=(FONT, 9)
+        ).pack(anchor="w", padx=20)
         tk.Label(
             self.projects_card,
             text="Recent projects",
@@ -1224,6 +1235,8 @@ class CaseWorkspace:
         if self.sources_window is not None and self.sources_window.winfo_exists():
             self.sources_window.destroy()
         window = self.sources_window = tk.Toplevel(self.root)
+        if self.drop_enabled:
+            dnd.register(window, self.on_sources_drop)
         window.title(f"Sources \u00b7 {self.project.name if self.project else ''}")
         window.geometry("760x420")
         window.configure(bg=PAPER)
@@ -1267,6 +1280,38 @@ class CaseWorkspace:
             side="left"
         )
         ttk.Button(actions, text="Close", command=window.destroy).pack(side="right")
+
+    def on_drop(self, paths: list[Path]) -> None:
+        """Dropped on the main window: sources for a new project, or added to the open one."""
+        if self.busy:
+            return
+        usable, refused = dnd.split_sources(paths)
+        if refused:
+            messagebox.showwarning("Drop sources", dnd.refusal_text(refused), parent=self.root)
+        if not usable:
+            return
+        project = self.project
+        if project is not None and self.view == "work":
+            if messagebox.askyesno(
+                "Add sources",
+                f"Add {len(usable)} dropped source(s) to the project {project.name}?",
+                parent=self.root,
+            ):
+                self.change_sources(add=tuple(usable))
+            return
+        if self.view != "work":
+            self.new_project()
+        self.set_pending(tuple(str(path) for path in usable))
+
+    def on_sources_drop(self, paths: list[Path]) -> None:
+        """Dropped on the Sources window: add them to the open project."""
+        usable, refused = dnd.split_sources(paths)
+        if refused:
+            messagebox.showwarning(
+                "Add sources", dnd.refusal_text(refused), parent=self.sources_window or self.root
+            )
+        if usable:
+            self.change_sources(add=tuple(usable))
 
     def add_source_files(self) -> None:
         paths = filedialog.askopenfilenames(
