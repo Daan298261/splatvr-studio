@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -13,14 +14,14 @@ from collections.abc import Callable
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from tkinter import filedialog, messagebox, ttk
-from typing import cast
+from typing import Any, cast
 
 from reconstruct import ContinueCheck, RunInterrupted, continue_check, engine_tools, reconstruct
 
-from splatvr_studio import dnd
+from splatvr_studio import dnd, lingbot
 from splatvr_studio.checkpoints import RESUMABLE, attempts, set_aside_work
 from splatvr_studio.local_files import local_path
-from splatvr_studio.native_process import RunControl
+from splatvr_studio.native_process import NativeHung, NativeStopped, RunControl, run_supervised
 from splatvr_studio.progress import (
     EtaTracker,
     duration,
@@ -52,13 +53,21 @@ PROJECTIONS = {
 }
 PRESETS = {"Quick": "fast", "Balanced": "balanced", "Quality": "high"}
 # Reconstruction backends; a non-empty reason means the backend can't be chosen yet (ADR 0003).
+# LingBot-Map is optional: available once installed (ADR 0008), otherwise it offers the install.
+LINGBOT = "LingBot-Map (experimental) \u00b7 learned poses + Brush"
+LINGBOT_NOTE = (
+    "LingBot-Map (experimental, ADR 0008): learned camera poses and a predicted point cloud,"
+    " then Brush splats. Perspective video or photos, one source. Its poses have no SfM"
+    " evidence, so inspect the scene; OOOSplat stays the reference pipeline."
+)
+LINGBOT_INSTALL = (
+    "LingBot-Map is not installed yet. Download it now? This is a one-time download of about"
+    " 9 GB (PyTorch CUDA plus the 4.6 GB Apache-2.0 checkpoint, pinned by SHA-256) into your"
+    " local app data. Afterwards it runs fully offline. Nothing is sent anywhere."
+)
 BACKENDS = {
     "OOOSplat \u00b7 COLMAP + Brush": "",
-    "LingBot-Map (experimental) \u00b7 unavailable": (
-        "LingBot-Map is not included: its model checkpoint has no explicit redistribution"
-        " licence yet, and the offline-install, accuracy and 16 GB memory gates in ADR 0003"
-        " are still open."
-    ),
+    LINGBOT: "",
     "Hybrid LingBot poses + Brush \u00b7 unavailable": (
         "Hybrid needs LingBot-Map first, plus validated pose alignment against COLMAP"
         " (ADR 0003). Until then OOOSplat makes both the point cloud and the splats."
@@ -885,6 +894,9 @@ class CaseWorkspace:
         if not (cloud or splats):
             return
         outputs = "both" if cloud and splats else "cloud" if cloud else "splat"
+        if self.backend.get() == LINGBOT:
+            self.run_lingbot(project, upstream, fps, quality, projection)
+            return
         preview = splats and self.preview.get()
         if (
             self.resumable
@@ -917,6 +929,39 @@ class CaseWorkspace:
             ),
         )
 
+    def run_lingbot(
+        self, project: Path, upstream: Path, fps: float, quality: str, projection: str
+    ) -> None:
+        problem = lingbot.status()
+        if problem:
+            self.backend.set(next(iter(BACKENDS)))
+            self.backend_note.set(problem)
+            return
+        try:
+            sources = project_sources(project)
+            lingbot.check_request(sources, projection, fps)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("LingBot-Map", str(error), parent=self.root)
+            return
+        scripts = Path(__file__).resolve().parent
+        package = Path(lingbot.__file__).resolve().parents[1]
+        self.launch(
+            "Preparing LingBot-Map",
+            "Starting the local LingBot-Map backend (offline).",
+            lambda control: lingbot.run(
+                project,
+                sources,
+                engine_tools(upstream),
+                fps,
+                quality,
+                projection=projection,
+                scripts=scripts,
+                package=package,
+                on_log=lambda path: self.events.put(("log", path)),
+                control=control,
+            ),
+        )
+
     def resume(self) -> None:
         project, upstream = self.project, self.engine_root
         if self.busy or project is None or upstream is None or not self.resumable:
@@ -941,7 +986,7 @@ class CaseWorkspace:
         def job() -> tuple[str, object]:
             try:
                 report = run(control)
-            except RunInterrupted as interrupted:
+            except (RunInterrupted, lingbot.LingBotInterrupted) as interrupted:
                 return "interrupted", (interrupted.status, str(interrupted))
             result = json.loads(report.read_text("utf-8"))
             exports = json.loads(report.with_name("exports.json").read_text("utf-8"))
@@ -1074,6 +1119,13 @@ class CaseWorkspace:
         if self.closing:
             self.root.destroy()
             return
+        if kind == "lingbot":
+            self.backend.set(LINGBOT)
+            self.backend_note.set(LINGBOT_NOTE)
+            self.activity.set("LingBot-Map installed")
+            self.detail.set(f"Installed in {value}. It now runs offline.")
+            self.refresh_controls()
+            return
         if kind == "sources":
             self.open_sources_window(cast(list[dict[str, object]], value))
             self.activity.set("Sources verified")
@@ -1116,9 +1168,11 @@ class CaseWorkspace:
                 if opened is not None:
                     remember(opened)
         elif kind == "result":
-            self.output, report, exports = value
+            self.output, report, exports = cast(tuple[Path, dict[str, Any], dict[str, Any]], value)
             self.has_preview = report.get("preview") == "preview.html"
-            self.has_pair = "scene" in exports and "points" in exports
+            learned = report.get("backend") == "lingbot-map"
+            # Scene packages need the COLMAP-aligned pair; LingBot output has its own frame.
+            self.has_pair = "scene" in exports and "points" in exports and not learned
             self.clip_alignment = report.get("clipAlignment", [])
             self.percent.set(100)
             self.stage.configure(fg=GREEN)
@@ -1136,11 +1190,21 @@ class CaseWorkspace:
                 else ""
             )
             self.detail.set(registered + warning + omitted)
+            if learned:
+                self.detail.set(
+                    f"LingBot-Map estimated {report['registeredViews']:,} camera poses. Learned"
+                    " poses have no SfM evidence; inspect the scene."
+                )
             lines = []
             if "scene" in exports:
                 lines.append(f"{exports['scene']['vertices']:,} Gaussian splats")
             if "points" in exports:
-                lines.append(f"{exports['points']['vertices']:,} sparse XYZ/RGB points")
+                kind_text = (
+                    "predicted XYZ/RGB points (LingBot-Map)"
+                    if learned
+                    else ("sparse XYZ/RGB points")
+                )
+                lines.append(f"{exports['points']['vertices']:,} {kind_text}")
             self.result_text.set("\n".join(lines))
         elif kind == "interrupted":
             status, message = value  # type: ignore[misc]
@@ -1216,10 +1280,58 @@ class CaseWorkspace:
         self.alignment_button.state(["!disabled"] if self.clip_alignment else ["disabled"])
 
     def choose_backend(self) -> None:
+        if self.backend.get() == LINGBOT:
+            problem = lingbot.status()
+            if not problem:
+                self.backend_note.set(LINGBOT_NOTE)
+                return
+            self.backend.set(next(iter(BACKENDS)))
+            self.backend_note.set(problem)
+            if not self.busy and messagebox.askyesno(
+                "Install LingBot-Map", LINGBOT_INSTALL, parent=self.root
+            ):
+                self.install_lingbot()
+            return
         reason = BACKENDS.get(self.backend.get(), "")
         if reason:
             self.backend.set(next(iter(BACKENDS)))
         self.backend_note.set(reason)
+
+    def install_lingbot(self) -> None:
+        if self.busy:
+            return
+        root = lingbot.home()
+        script = Path(__file__).resolve().with_name("lingbot_install.py")
+        python = Path(sys.executable)
+        if python.name.lower() == "pythonw.exe" and python.with_name("python.exe").is_file():
+            python = python.with_name("python.exe")
+
+        events, control = self.events, RunControl()
+
+        def job() -> tuple[str, object]:
+            root.mkdir(parents=True, exist_ok=True)
+            log = root / "install.log"
+            log.write_text("", encoding="utf-8")
+            events.put(("log", log))
+            try:
+                report = run_supervised(
+                    [str(python), "-B", str(script), "--root", str(root)],
+                    cwd=root,
+                    env=lingbot.offline_env() | {"HF_HUB_OFFLINE": "0"},
+                    log=log,
+                    control=control,
+                    idle_limit_s=1800,
+                )
+            except (NativeStopped, NativeHung) as error:
+                return "interrupted", ("stopped", f"LingBot-Map install stopped: {error}")
+            problem = lingbot.status()
+            if report.outcome != "completed" or problem:
+                return "error", f"LingBot-Map install failed. See {log}"
+            return "lingbot", str(root)
+
+        self.log = None
+        self.control = control
+        self.start("Installing LingBot-Map", "Downloading once; this can take a while.", job)
 
     def show_sources(self) -> None:
         project = self.project

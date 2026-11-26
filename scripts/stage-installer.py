@@ -58,7 +58,15 @@ TKDND_LICENSE = (
     "licenses/tkdnd-license.terms",
     "86501f2f0b7dc0ade34deef0cfba930286ec28a12c63949c7417ef53f01aae88",
 )
-APP_SCRIPTS = ("desktop.py", "reconstruct.py", "collect-poc-exports.py", "build-poc-preview.py")
+APP_SCRIPTS = (
+    "desktop.py",
+    "reconstruct.py",
+    "collect-poc-exports.py",
+    "build-poc-preview.py",
+    # Optional LingBot-Map backend (ADR 0008); its environment and weights install on request.
+    "lingbot_install.py",
+    "lingbot_infer.py",
+)
 EXCLUDE_DIRS = {"site-packages", "__pycache__", "test", "tests", "ensurepip", "idlelib"}
 
 

@@ -344,14 +344,34 @@ def test_backend_selector_explains_unavailable_backends(
         names = list(desktop.BACKENDS)
         assert app.backend.get() == names[0] and app.backend_note.get() == ""
         assert tuple(app.backend_box.cget("values")) == tuple(names)
-        assert all(name.endswith("unavailable") for name in names[1:])
-        for name in names[1:]:
-            app.backend.set(name)
-            app.backend_box.event_generate("<<ComboboxSelected>>")
-            root.update()
-            assert app.backend.get() == names[0]  # Never left on an unusable backend.
-            assert "ADR 0003" in app.backend_note.get()
-        assert "redistribution" in desktop.BACKENDS[names[1]]
+        assert names[1] == desktop.LINGBOT
+        assert names[2].endswith("unavailable")
+        app.backend.set(names[2])
+        app.backend_box.event_generate("<<ComboboxSelected>>")
+        root.update()
+        assert app.backend.get() == names[0]  # Never left on an unusable backend.
+        assert "ADR 0003" in app.backend_note.get()
+        # LingBot-Map not installed: the install is offered, and declining keeps OOOSplat.
+        monkeypatch.setenv("SPLATVR_LINGBOT_HOME", str(tmp_path / "lingbot"))
+        offers: list[str] = []
+
+        def decline(title: str, text: str, **_: object) -> bool:
+            offers.append(text)
+            return False
+
+        monkeypatch.setattr(desktop.messagebox, "askyesno", decline)
+        app.backend.set(desktop.LINGBOT)
+        app.backend_box.event_generate("<<ComboboxSelected>>")
+        root.update()
+        assert app.backend.get() == names[0] and not app.busy
+        assert app.backend_note.get() == desktop.lingbot.NOT_INSTALLED
+        assert len(offers) == 1 and "offline" in offers[0] and "9 GB" in offers[0]
+        # Installed: it stays selected and explains its limits.
+        monkeypatch.setattr(desktop.lingbot, "status", lambda *_: "")
+        app.backend.set(desktop.LINGBOT)
+        app.choose_backend()
+        assert app.backend.get() == desktop.LINGBOT
+        assert "ADR 0008" in app.backend_note.get() and "SfM" in app.backend_note.get()
         app.backend.set(names[0])
         app.choose_backend()
         assert app.backend_note.get() == ""
