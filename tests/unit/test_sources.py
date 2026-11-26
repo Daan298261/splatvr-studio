@@ -155,3 +155,22 @@ def test_mixed_resolutions_are_split_into_engine_compatible_sets(tmp_path: Path)
         {"name": "odd.png", "reason": "only photo at 6x6 in Mixed"}
     ]
     assert len(project_sources(tmp_path / "project")) == 2
+
+
+def test_desktop_summary_mentions_photos_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A photo dropped by the resolution split must be visible to the operator."""
+    import importlib
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    desktop = importlib.import_module("desktop")
+    folder = tmp_path / "Set"
+    png(folder / "a.png", 16, 8, seed=1)
+    png(folder / "b.png", 16, 8, seed=2)
+    png(folder / "odd.png", 6, 6, seed=3)
+    import_sources([folder], tmp_path / "project")
+    _, _, detail, _, sets = desktop.CaseWorkspace.read_project(tmp_path / "project")
+    assert sets == 1
+    assert "2 photos in 1 set(s)" in detail
+    assert "1 photo(s) left out" in detail

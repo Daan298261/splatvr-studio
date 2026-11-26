@@ -445,6 +445,9 @@ class CaseWorkspace:
             )
             if skipped:
                 detail += f" · {skipped} duplicate photo(s) skipped"
+            left_out = len(manifest.get("skippedImages", []))
+            if left_out:
+                detail += f" · {left_out} photo(s) left out (no other photo at that size)"
             detail += f" · {', '.join(sorted(sizes))}"
             return project, f"{len(sets)} verified source set(s)", detail, erp, len(sets)
         if len(sources) > 1:
