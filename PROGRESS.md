@@ -70,9 +70,15 @@ ES-REVIEW APPROVE by /root/workflow_review. ES-QA PASS by /root/workflow_qa for 
 
 Installed run `60c49e6b9b96` used two overlapping cuts of the Mijkenbroek recording and an unrelated clip. Both cuts registered all 79 prepared views and shared 12,575 tracks. The unrelated clip registered zero of 30 views and the UI named it as unaligned. The two selected PLYs passed validation and contained 24,581 sparse XYZ/RGB points and 350,582 Gaussian splats. Evidence is in `.verify/static-multiclip-final/ui-cfr-acceptance.log` and the local test harness is `.verify/static-ui-acceptance.py`. The first attempt used a stream-copied unrelated clip with 153 container-reported frames and 123 decoded frames. OOOSplat rejected it during frame preparation. The passing retry used a constant-frame-rate fixture copy, with the two Mijkenbroek cuts unchanged.
 
+## Preview19 stability and recovery (P0)
+
+Root cause of the 62.32 % ERP failure: a fixed 1800 s timeout in the wrapper killed a healthy run and the temporary work folder was deleted with it ([RCA](docs/RCA-2026-11-26-erp-timeout.md)). Preview19 supervises the native engine by activity inside a Job Object, keeps the PC awake during runs, stores work durably and can resume after a crash, pause or stop without redoing finished stages (ADR 0004). It adds English progress with ETAs, photo, photo-folder and mixed input, and point-cloud-only runs that skip training.
+
+Verified on VRPC with copies under SplatVR-testdata: 114 tests and es_verify PASS; ERP High copy ran past 30 minutes and survived two forced crashes; pause, stop and resume; point-cloud-only in 198.8 s versus 397 s; a 39-photo folder; a mixed video and 29-photo project with 88/88 views registered. The Preview19 installer (SHA-256 `0636d5ca633ec5da…`) installs side by side and the Start menu opens Preview19. Full matrix, blockers and limitations: [VERIFICATION-PREVIEW19.md](docs/VERIFICATION-PREVIEW19.md).
+
 ## Resume here
 
 1. Raise coverage on representative perspective recordings and measure other 360° cameras before adopting a default sampling policy. Use the [local reconstruction command](docs/LOCAL-WORKFLOW.md) for both supported projections.
-2. Prioritize the no-terminal desktop flow and stage recovery. Native dual-fisheye input remains future work. Existing stitched ERP results can exercise the viewer packaging path.
+2. Stage recovery shipped in Preview19. Next: PERF-01, STAB-02, INST-02 and UX-02, then the open lock-screen, reboot, disk-full and OOM tests. Native dual-fisheye input remains future work. Existing stitched ERP results can exercise the viewer packaging path.
 3. Pin a compatible Godot/GDGS pair and exercise an attached HTC Vive. SteamVR OpenXR runtime is installed. No attached Vive was detected. Use a real viewer-only station for air-gap and portability tests. See [risks](docs/RISKS.md).
 4. Validate the installer on a separate clean offline Windows machine. Complete redistribution review, full network-isolation checks, stage recovery and image-folder intake. Deferred AI and Unity work remain outside this phase.

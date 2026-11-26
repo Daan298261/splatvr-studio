@@ -113,3 +113,13 @@ $backend = "$env:LOCALAPPDATA\Programs\SplatVR Studio preview18\backend"
 & "$backend\src-tauri\target\debug\splatstudio.exe" --engine-dir "$backend\engines" generate --inspect `
   --video-projection perspective "C:\Users\daanv\Downloads\SPLATVR videos\Projects\mijkenbroek 3e 360\360cam\source\R0010001.MP4"
 ```
+
+---
+
+## 6. Follow-up (Preview19)
+
+- The fixed timeouts are gone. Native runs are supervised by activity (CPU, I/O, log output) inside a Job Object, so an owner crash stops the whole native tree.
+- Native work lives in durable project-local storage (or a short work root for long paths) and is never deleted on failure. Interrupted runs can be resumed (ADR 0004).
+- The desktop selects 360° by default for 2:1 sources, which removes the `INPUT_CHANGED` mistake from run `e3b4c1627657`.
+- A copy of the same clip and settings ran past the 1800 s point, survived two forced crashes and resumed each time without redoing finished stages. See [VERIFICATION-PREVIEW19.md](VERIFICATION-PREVIEW19.md).
+
