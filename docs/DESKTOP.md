@@ -3,7 +3,7 @@
 The Windows development UI uses the same local video importer, pinned OOOSplat engine chain and atomic export code as the command line. The navy header, blue actions and white panels are inspired by Forensic Collector. SplatVR groups controls by source, reconstruction settings, run activity and outputs.
 
 1. Set up the local environment in [Windows setup](../README.md#windows-setup). Prepare the pinned OOOSplat checkout and build its offline viewer for HTML preview. [Engine and viewer setup](LOCAL-WORKFLOW.md)
-2. Double-click `Launch SplatVR Studio.cmd`. Use the engine checkout picker to select your verified local installation. An existing `SPLATVR_UPSTREAM` environment setting can prefill this field.
+2. Open the installed **SplatVR Studio** from Windows Start. The app loads its bundled engine automatically. For development from a checkout, set `SPLATVR_UPSTREAM` to the verified native checkout before running `Launch SplatVR Studio.cmd`.
 3. Select an MP4 or MOV with **Browse**, choose a fresh project folder, and select **Import video**. To continue with an existing source, use **Open existing project**. The app verifies the copied source and displays dimensions, codec and duration.
 4. Choose **Perspective** or **360° (stitched ERP)**, select a quality preset, and confirm the sampling rate. Select **Run reconstruction**. Use **Open log folder** to inspect the native trace while an engine run is active.
 5. Use **Open exports** for the completed result and **Open offline preview** for its self-contained local HTML. Use **Open project folder** to reach past runs after reopening a project.

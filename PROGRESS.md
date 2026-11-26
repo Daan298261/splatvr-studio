@@ -56,6 +56,8 @@ The repo launcher opens the offline, Forensic Collector-inspired desktop interfa
 
 The Windows x64 per-user preview installs the independently verified Python/Tk runtime, pinned FFmpeg/COLMAP/Brush backend and offline preview. From a fresh installed copy, the phone and physical ERP workflows ran on Windows 11 Pro build 26300 with an RTX 5070 Ti. Both previews rendered in an offline browser context. Uninstall preserved both test projects and their PLYs byte for byte. The scene ZIP round-tripped the real artifacts and rejects dangerous or malformed members before publication. [Installer](docs/INSTALLER.md) · [Package format](docs/SCENE-PACKAGE.md) · [MVP acceptance](docs/MVP-ACCEPTANCE.md)
 
+The installed desktop app loads the bundled engine automatically. Project controls cannot change the engine path. Verified preview15 installed and opened from Start. The real Mijkenbroek project enabled reconstruction using the bundled engine even when the development environment variable pointed to the case. Source checkouts still accept `SPLATVR_UPSTREAM`. [Desktop workflow](docs/DESKTOP.md)
+
 ## Resume here
 
 1. Raise coverage on representative perspective recordings and measure other 360° cameras before adopting a default sampling policy. Use the [local reconstruction command](docs/LOCAL-WORKFLOW.md) for both supported projections.

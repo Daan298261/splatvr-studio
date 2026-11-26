@@ -63,6 +63,20 @@ def run_native(command: list[str], root: Path, env: dict[str, str], log: Path) -
         raise
 
 
+def engine_tools(upstream: Path) -> dict[str, Path]:
+    engines = upstream / "engines"
+    tools = {
+        "ooosplatCli": local_path(upstream / "src-tauri/target/debug/splatstudio.exe"),
+        "colmap": local_path(engines / "colmap/bin/colmap.exe"),
+        "ffprobe": local_path(engines / "ffmpeg/ffprobe.exe"),
+        "ffmpeg": local_path(engines / "ffmpeg/ffmpeg.exe"),
+        "brush": local_path(engines / "brush/brush_app.exe"),
+    }
+    if any(not path.is_file() for path in tools.values()):
+        raise FileNotFoundError("The local reconstruction engine is missing or incomplete.")
+    return tools
+
+
 def reconstruct(
     project: Path,
     upstream: Path,
@@ -78,22 +92,8 @@ def reconstruct(
     project, upstream = local_path(project), local_path(upstream)
     source, digest = project_source(project)
     engines = local_path(upstream / "engines")
-    cli = local_path(upstream / "src-tauri/target/debug/splatstudio.exe")
-    colmap = local_path(engines / "colmap/bin/colmap.exe")
-    ffprobe = local_path(engines / "ffmpeg/ffprobe.exe")
-    ffmpeg = local_path(engines / "ffmpeg/ffmpeg.exe")
-    brush = local_path(engines / "brush/brush_app.exe")
-    tools = {
-        "ooosplatCli": cli,
-        "colmap": colmap,
-        "ffprobe": ffprobe,
-        "ffmpeg": ffmpeg,
-        "brush": brush,
-    }
-    if any(not path.is_file() for path in tools.values()):
-        raise FileNotFoundError(
-            "Prepare the trusted native OOOSplat checkout with audit-ooosplat.ps1."
-        )
+    tools = engine_tools(upstream)
+    cli, colmap, ffprobe = tools["ooosplatCli"], tools["colmap"], tools["ffprobe"]
     if preview and not local_path(upstream / ".cache/html-viewer/runtime.js").is_file():
         raise FileNotFoundError("Build the offline viewer with npm run build:html-viewer.")
     binaries = {name: file_sha256(path) for name, path in tools.items()}

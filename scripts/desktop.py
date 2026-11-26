@@ -12,7 +12,7 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 from tkinter import filedialog, messagebox, ttk
 
-from reconstruct import reconstruct
+from reconstruct import engine_tools, reconstruct
 
 from splatvr_studio.local_files import local_path
 from splatvr_studio.projects import import_video
@@ -69,8 +69,9 @@ def progress_tail(log: Path) -> tuple[float, str] | None:
 
 
 class CaseWorkspace:
-    def __init__(self, root: tk.Tk, upstream: str) -> None:
+    def __init__(self, root: tk.Tk, upstream: str, *, installed: bool = False) -> None:
         self.root = root
+        self.installed = installed
         root.title("SplatVR Studio")
         root.geometry("1180x754")
         root.minsize(958, 730)
@@ -101,7 +102,15 @@ class CaseWorkspace:
 
         self.source = tk.StringVar()
         self.destination = tk.StringVar()
-        self.upstream = tk.StringVar(value=upstream)
+        self.engine_root: Path | None = None
+        self.engine_probe: str | None = None
+        try:
+            if upstream:
+                candidate = local_path(Path(upstream))
+                self.engine_probe = str(engine_tools(candidate)["ffprobe"])
+                self.engine_root = candidate
+        except (OSError, ValueError):
+            pass  # Keep project tools available and show the engine recovery message.
         self.projection = tk.StringVar(value=next(iter(PROJECTIONS)))
         self.preset = tk.StringVar(value="Quick")
         self.fps = tk.StringVar(value="3")
@@ -192,7 +201,20 @@ class CaseWorkspace:
         tk.Label(fields, textvariable=self.active, bg=PAPER, fg=BLUE, font=(FONT, 10, "bold")).pack(
             anchor="w", pady=(0, 9)
         )
-        self.field(fields, "OOOSplat engine checkout", self.upstream, self.choose_upstream)
+        if self.engine_root is None:
+            tk.Label(
+                fields,
+                text=(
+                    "Engine unavailable. Reinstall SplatVR Studio."
+                    if self.installed
+                    else "Engine unavailable. Open the installed SplatVR Studio from Start."
+                ),
+                bg=PAPER,
+                fg=RED,
+                font=(FONT, 10),
+                wraplength=420,
+                justify="left",
+            ).pack(anchor="w", pady=(0, 8))
         choices = tk.Frame(fields, bg=PAPER)
         choices.pack(fill="x", pady=(0, 8))
         for index, (label, value, options, width) in enumerate(
@@ -287,13 +309,6 @@ class CaseWorkspace:
         if path:
             self.destination.set(path)
 
-    def choose_upstream(self) -> None:
-        path = filedialog.askdirectory(
-            parent=self.root, title="Select the verified OOOSplat checkout"
-        )
-        if path:
-            self.upstream.set(path)
-
     def choose_project(self) -> None:
         if self.busy:
             return
@@ -318,7 +333,7 @@ class CaseWorkspace:
         return project, str(source), f"{resolution}   •   {codec}   •   {runtime}"
 
     def import_source(self) -> None:
-        if self.busy:
+        if self.busy or (self.installed and self.engine_probe is None):
             return
         if not self.source.get().strip() or not self.destination.get().strip():
             messagebox.showerror(
@@ -326,20 +341,18 @@ class CaseWorkspace:
             )
             return
         source, project = Path(self.source.get()), Path(self.destination.get())
-        configured = self.upstream.get().strip()
 
         def job() -> tuple[str, object]:
-            ffprobe = (
-                local_path(Path(configured) / "engines/ffmpeg/ffprobe.exe") if configured else None
-            )
-            import_video(source, project, executable=str(ffprobe) if ffprobe else None)
+            probe = str(local_path(Path(self.engine_probe))) if self.engine_probe else None
+            import_video(source, project, executable=probe)
             return "project", self.read_project(project)
 
         self.start("Importing video", "Copying the source and recording its checksum.", job)
 
     def run(self) -> None:
         project = self.project
-        if self.busy or project is None or not self.is_active_source():
+        upstream = self.engine_root
+        if self.busy or project is None or upstream is None or not self.is_active_source():
             return
         try:
             fps = float(self.fps.get())
@@ -347,15 +360,7 @@ class CaseWorkspace:
         except (KeyError, ValueError) as error:
             messagebox.showerror("Reconstruction settings", str(error), parent=self.root)
             return
-        configured = self.upstream.get().strip()
-        if not configured:
-            messagebox.showerror(
-                "Reconstruction settings",
-                "Choose the verified OOOSplat checkout first.",
-                parent=self.root,
-            )
-            return
-        upstream, preview = Path(configured), self.preview.get()
+        preview = self.preview.get()
 
         def job() -> tuple[str, object]:
             report = reconstruct(
@@ -478,10 +483,13 @@ class CaseWorkspace:
             self.detail.set(str(value).splitlines()[0][:380] if value else "See the native log.")
 
     def refresh_controls(self) -> None:
-        for widget in [*self.inputs, self.import_button]:
+        for widget in self.inputs:
             widget.state(["disabled"] if self.busy else ["!disabled"])
+        can_import = not self.busy and (not self.installed or self.engine_probe is not None)
+        self.import_button.state(["!disabled"] if can_import else ["disabled"])
         active = self.is_active_source()
-        self.run_button.state(["disabled"] if self.busy or not active else ["!disabled"])
+        available = self.engine_root is not None and active and not self.busy
+        self.run_button.state(["!disabled"] if available else ["disabled"])
         if self.project:
             self.active.set(
                 f"Active project  ·  {self.project.name}"
@@ -534,12 +542,20 @@ class CaseWorkspace:
             self.root.destroy()
 
 
+def engine_root_for_launch(script: Path, development_root: str, *, installed: bool) -> str:
+    if installed:
+        return str(script.resolve().parents[2] / "backend")
+    return development_root
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream", default=os.getenv("SPLATVR_UPSTREAM", ""))
+    parser.add_argument("--installed", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     root = tk.Tk()
-    CaseWorkspace(root, args.upstream)
+    upstream = engine_root_for_launch(Path(__file__), args.upstream, installed=args.installed)
+    CaseWorkspace(root, upstream, installed=args.installed)
     root.mainloop()
 
 

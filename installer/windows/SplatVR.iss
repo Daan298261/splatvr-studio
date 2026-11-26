@@ -32,10 +32,10 @@ RestartApplications=no
 Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\SplatVR Studio"; Filename: "{app}\runtime\pythonw.exe"; Parameters: "-B ""{app}\app\scripts\desktop.py"" --upstream ""{app}\backend"""; WorkingDir: "{app}"
+Name: "{group}\SplatVR Studio"; Filename: "{app}\runtime\pythonw.exe"; Parameters: "-B ""{app}\app\scripts\desktop.py"" --installed"; WorkingDir: "{app}"
 
 [Run]
-Filename: "{app}\runtime\pythonw.exe"; Parameters: "-B ""{app}\app\scripts\desktop.py"" --upstream ""{app}\backend"""; WorkingDir: "{app}"; Description: "Open SplatVR Studio"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\runtime\pythonw.exe"; Parameters: "-B ""{app}\app\scripts\desktop.py"" --installed"; WorkingDir: "{app}"; Description: "Open SplatVR Studio"; Flags: nowait postinstall skipifsilent
 
 [Code]
 function LocalDriveType(const Root: String): Cardinal;
