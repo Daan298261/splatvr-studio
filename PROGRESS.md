@@ -79,9 +79,19 @@ Verified on VRPC with copies under SplatVR-testdata: 114 tests and es_verify PAS
 ## Preview20 (P1, part 1)
 Start view, recent projects and Continue run (Taco t360u), visible build id, Sources window with add/remove, resource monitor, INST-02 uninstaller fix, UX-02 hints and CLI pause/stop. PERF-01 is benchmarked and committed as patch 0002 (112× on 40 real ERP frames, byte-identical) but not shipped until the ERP long run frees the engine binary. Evidence: [VERIFICATION-PREVIEW20](docs/VERIFICATION-PREVIEW20.md).
 
+## Preview22 (P1, part 2)
+Ships PERF-01 (CLI `F83884B9`, patches 0001–0003), STAB-02 (Brush mid-training resume), UX-03 (drag-and-drop) and LING-03 (optional LingBot-Map backend). Measured on VRPC:
+- ERP High long run: 448/448 views, 3.33 M splats, about 4 h 20 min.
+- STAB-02 on `kort`: a stop plus resume took 367.8 s, against 355.7 s uninterrupted.
+- 30 s 360° clip (balanced): 7692 s end to end, of which Brush took 7573 s.
+- Multi-clip 360°: both clips aligned.
+- First LingBot GPU run: 59/59 cameras, no access violation.
+
+The installed build passed the payload check, the launch, the drop harness, a timed 360° run, stop plus resume (start_iter=3000) and LingBot from the installed app code. CI is off, so QA is local. Evidence: [VERIFICATION-PREVIEW22](docs/VERIFICATION-PREVIEW22.md).
+
 ## Resume here
 
 1. Raise coverage on representative perspective recordings and measure other 360° cameras before adopting a default sampling policy. Use the [local reconstruction command](docs/LOCAL-WORKFLOW.md) for both supported projections.
-2. Stage recovery shipped in Preview19; INST-02/UX-02 in Preview20. Next: install and pin the PERF-01 binary after the ERP long run (then real end-to-end ERP timing), STAB-02 (Brush mid-training resume), multi-clip 360°, LingBot-Map experimental, output/backend selector, then the open lock-screen, reboot, disk-full and OOM tests. Native dual-fisheye input remains future work. Existing stitched ERP results can exercise the viewer packaging path.
+2. Stage recovery shipped in Preview19; INST-02/UX-02 in Preview20. PERF-01, STAB-02, multi-clip 360°, LingBot-Map and drag-and-drop shipped in Preview22. Next: Brush training time on 360° (it dominates ERP runs), LingBot checkpoints for resume, a real OLE drag test, then the open lock-screen, reboot, disk-full and OOM tests. Native dual-fisheye input remains future work. Existing stitched ERP results can exercise the viewer packaging path.
 3. Pin a compatible Godot/GDGS pair and exercise an attached HTC Vive. SteamVR OpenXR runtime is installed. No attached Vive was detected. Use a real viewer-only station for air-gap and portability tests. See [risks](docs/RISKS.md).
 4. Validate the installer on a separate clean offline Windows machine. Complete redistribution review, full network-isolation checks, stage recovery and image-folder intake. Deferred AI and Unity work remain outside this phase.
