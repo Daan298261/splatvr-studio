@@ -12,10 +12,16 @@ from splatvr_studio.local_files import local_path
 from splatvr_studio.reconstruction import file_sha256
 
 UPSTREAM_COMMIT = "d6ae37b46d507f67889a8da66070ae7f69556769"
+# splatstudio.exe is the d6ae37b debug CLI rebuilt with these reviewed patches (ADR 0004).
+UPSTREAM_PATCHES = {
+    "upstream-patches/ooosplat/0001-cli-resume.patch": (
+        "6f53c0b5d7eee22a10ef6151019ae9f1926e70eef6342f39b844bce172198c0f"
+    ),
+}
 PINNED = {
     "engines/manifest.json": "6e12d2004af9c075a1f76789a32aea94e2c62c9a2dd54dc08c4eb2e5f81355cd",
     "src-tauri/target/debug/splatstudio.exe": (
-        "b9ab7ff39a0e999674b0b0d50a989eeeca8e4507630ebe1d466f5d680d8d3357"
+        "be9fd5b9e820ad5ed5f83273a8759d9c97e271de4f817af32acb4364d6fefda5"
     ),
     ".cache/html-viewer/runtime.js": (
         "6c81394cafd491e3196912ec3a1aae90595dfb0eff003e5275716c71ad0c2230"
@@ -120,10 +126,13 @@ def stage(upstream: Path, destination: Path, viewer_runtime: Path) -> None:
         ):
             relative = f"engines/brush/{filename}"
             copy_file(upstream / relative, backend / relative)
+        for relative, digest in UPSTREAM_PATCHES.items():
+            copy_file(repo / relative, backend / relative, digest)
         copy_file(repo / "docs/INSTALLER.md", payload / "INSTALLER.md")
         receipt = {
             "schemaVersion": 1,
             "upstreamCommit": UPSTREAM_COMMIT,
+            "upstreamPatches": sorted(UPSTREAM_PATCHES),
             "python": "3.11.9",
             "files": {
                 path.relative_to(payload).as_posix(): file_sha256(path)

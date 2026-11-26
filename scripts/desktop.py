@@ -12,9 +12,11 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 from tkinter import filedialog, messagebox, ttk
 
-from reconstruct import engine_tools, reconstruct
+from reconstruct import RunInterrupted, engine_tools, reconstruct
 
+from splatvr_studio.checkpoints import RESUMABLE, attempts, set_aside_work
 from splatvr_studio.local_files import local_path
+from splatvr_studio.native_process import RunControl
 from splatvr_studio.projects import import_videos
 from splatvr_studio.reconstruction import project_sources, supports_erp
 from splatvr_studio.scene_package import export_package
@@ -135,6 +137,9 @@ class CaseWorkspace:
         self.has_pair = False
         self.clip_alignment: list[dict[str, object]] = []
         self.busy = False
+        self.control: RunControl | None = None
+        self.resumable = False
+        self.closing = False
         self.events: SimpleQueue[tuple[str, object]] = SimpleQueue()
         self.inputs: list[ttk.Widget] = []
         self.layout()
@@ -274,6 +279,8 @@ class CaseWorkspace:
             fields, text="Run reconstruction", style="Primary.TButton", command=self.run
         )
         self.run_button.pack(side="right")
+        self.resume_button = ttk.Button(fields, text="Resume", command=self.resume)
+        self.resume_button.pack(side="right", padx=(0, 7))
 
         activity = section(right, "Run activity")
         activity.pack(fill="x", pady=(0, 12))
@@ -290,6 +297,14 @@ class CaseWorkspace:
             fill="x", padx=20, pady=(10, 9)
         )
         self.wrapped(activity, self.detail)
+        controls = tk.Frame(activity, bg=PAPER)
+        controls.pack(anchor="w", padx=20, pady=(0, 8))
+        self.pause_button = ttk.Button(controls, text="Pause", command=self.pause)
+        self.pause_button.pack(side="left", padx=(0, 7))
+        self.stop_button = ttk.Button(controls, text="Stop", command=self.stop)
+        self.stop_button.pack(side="left", padx=(0, 7))
+        self.history_button = ttk.Button(controls, text="Run history…", command=self.show_history)
+        self.history_button.pack(side="left")
         self.log_button = ttk.Button(activity, text="Open log folder", command=self.show_log)
         self.log_button.pack(anchor="w", padx=20, pady=(0, 15))
 
@@ -425,8 +440,10 @@ class CaseWorkspace:
         outputs = "both" if cloud and splats else "cloud" if cloud else "splat"
         preview = splats and self.preview.get()
 
-        def job() -> tuple[str, object]:
-            report = reconstruct(
+        self.launch(
+            "Preparing reconstruction",
+            "Starting the local engine.",
+            lambda control: reconstruct(
                 project,
                 upstream,
                 fps,
@@ -435,13 +452,53 @@ class CaseWorkspace:
                 outputs=outputs,
                 preview=preview,
                 on_log=lambda path: self.events.put(("log", path)),
-            )
+                control=control,
+            ),
+        )
+
+    def resume(self) -> None:
+        project, upstream = self.project, self.engine_root
+        if self.busy or project is None or upstream is None or not self.resumable:
+            return
+        self.launch(
+            "Resuming reconstruction",
+            "Validating saved checkpoints before continuing.",
+            lambda control: reconstruct(
+                project,
+                upstream,
+                0.0,
+                "fast",
+                resume=True,
+                on_log=lambda path: self.events.put(("log", path)),
+                control=control,
+            ),
+        )
+
+    def launch(self, stage: str, detail: str, run: Callable[[RunControl], Path]) -> None:
+        control = RunControl()
+
+        def job() -> tuple[str, object]:
+            try:
+                report = run(control)
+            except RunInterrupted as interrupted:
+                return "interrupted", (interrupted.status, str(interrupted))
             result = json.loads(report.read_text("utf-8"))
             exports = json.loads(report.with_name("exports.json").read_text("utf-8"))
             return "result", (report.parent, result, exports)
 
         self.log = None
-        self.start("Preparing reconstruction", "Starting the local engine.", job)
+        self.control = control
+        self.start(stage, detail, job)
+
+    def pause(self) -> None:
+        if self.control is not None and self.busy:
+            self.control.request_pause()
+            self.activity.set("Pausing after safe checkpoint")
+
+    def stop(self) -> None:
+        if self.control is not None and self.busy:
+            self.control.request_stop()
+            self.activity.set("Stopping")
 
     def start(self, stage: str, detail: str, work: Callable[[], tuple[str, object]]) -> None:
         self.busy = True
@@ -499,15 +556,22 @@ class CaseWorkspace:
                 progress = progress_tail(self.log)
             except OSError:
                 progress = None
-            if progress:
+            paused = self.control is not None and self.control.pause.is_set()
+            if progress and not paused and not (self.control and self.control.stop.is_set()):
                 self.percent.set(progress[0])
                 self.activity.set(progress[1])
+            if progress:
                 self.detail.set(f"{progress[0]:.1f}% · Native log available while the engine runs.")
         self.refresh_controls()
         self.root.after(250, self.poll)
 
     def finish(self, kind: str, value: object) -> None:
         self.busy = False
+        self.control = None
+        self.refresh_resumable()
+        if self.closing:
+            self.root.destroy()
+            return
         if kind == "project":
             self.project, source, metadata, self.erp_available, clip_count = value
             self.imported_source = source
@@ -531,6 +595,7 @@ class CaseWorkspace:
             self.result_text.set("Artifacts appear after a successful run.")
             self.activity.set("Source verified")
             self.detail.set("Choose Run reconstruction when ready.")
+            self.refresh_resumable()
         elif kind == "result":
             self.output, report, exports = value
             self.has_preview = report.get("preview") == "preview.html"
@@ -558,6 +623,15 @@ class CaseWorkspace:
             if "points" in exports:
                 lines.append(f"{exports['points']['vertices']:,} sparse XYZ/RGB points")
             self.result_text.set("\n".join(lines))
+        elif kind == "interrupted":
+            status, message = value  # type: ignore[misc]
+            self.stage.configure(fg=BLUE if status in {"paused", "stopped"} else RED)
+            self.activity.set(
+                {"paused": "Paused", "stopped": "Stopped", "hung": "Engine unresponsive"}.get(
+                    status, "Action stopped"
+                )
+            )
+            self.detail.set(str(message).splitlines()[0][:380])
         elif kind == "package":
             self.percent.set(100)
             self.stage.configure(fg=GREEN)
@@ -586,6 +660,12 @@ class CaseWorkspace:
             ["!disabled"] if not self.busy and self.want_splats.get() else ["disabled"]
         )
         self.run_button.state(["!disabled"] if available else ["disabled"])
+        can_resume = self.engine_root is not None and active and not self.busy and self.resumable
+        self.resume_button.state(["!disabled"] if can_resume else ["disabled"])
+        running = self.busy and self.control is not None
+        self.pause_button.state(["!disabled"] if running else ["disabled"])
+        self.stop_button.state(["!disabled"] if running else ["disabled"])
+        self.history_button.state(["disabled"] if self.project is None else ["!disabled"])
         if self.project:
             self.active.set(
                 f"Active project  ·  {self.project.name}"
@@ -658,13 +738,85 @@ class CaseWorkspace:
         if self.log:
             self.open_local(self.log.parent)
 
+    def refresh_resumable(self) -> None:
+        try:
+            rows = attempts(self.project) if self.project else []
+        except (OSError, ValueError):
+            rows = []
+        self.resumable = bool(rows) and rows[0].get("status") in RESUMABLE
+
+    def show_history(self) -> None:
+        project = self.project
+        if project is None:
+            return
+        window = tk.Toplevel(self.root)
+        window.title("Run history")
+        window.geometry("820x360")
+        columns = ("run", "status", "started", "ended", "settings")
+        table = ttk.Treeview(window, columns=columns, show="headings")
+        for column, title, width in zip(
+            columns,
+            ("Run", "Status", "Started (UTC)", "Ended (UTC)", "Settings"),
+            (110, 100, 170, 170, 250),
+            strict=True,
+        ):
+            table.heading(column, text=title)
+            table.column(column, width=width)
+        for row in attempts(project):
+            settings = row.get("settings", {})
+            table.insert(
+                "",
+                "end",
+                iid=str(row.get("runId")),
+                values=(
+                    row.get("runId"),
+                    str(row.get("status", "")).capitalize(),
+                    str(row.get("startedAt", ""))[:19].replace("T", " "),
+                    str(row.get("endedAt", ""))[:19].replace("T", " "),
+                    f"{settings.get('quality')} · {settings.get('projection')} · "
+                    f"{settings.get('samplingFps')} FPS · {settings.get('requestedOutputs')}",
+                ),
+            )
+        table.pack(fill="both", expand=True)
+
+        def clear_cache() -> None:
+            selected = table.selection()
+            if not selected or self.busy:
+                return
+            if not messagebox.askyesno(
+                "Move cache",
+                "Move this run's intermediate cache to the project's 'delete this' folder? "
+                "It will no longer be resumable. Nothing is deleted.",
+                parent=window,
+            ):
+                return
+            try:
+                target = set_aside_work(project, selected[0])
+            except (OSError, ValueError) as error:
+                messagebox.showerror("Cannot move cache", str(error), parent=window)
+                return
+            messagebox.showinfo("Cache moved", str(target), parent=window)
+            self.refresh_resumable()
+            window.destroy()
+
+        ttk.Button(window, text="Move selected cache to 'delete this'", command=clear_cache).pack(
+            anchor="e", padx=10, pady=8
+        )
+
     def close(self) -> None:
-        if self.busy:
+        if not self.busy:
+            self.root.destroy()
+        elif self.control is not None and messagebox.askyesno(
+            "Local run active",
+            "Stop the reconstruction and close? Completed stages are kept for Resume.",
+            parent=self.root,
+        ):
+            self.closing = True
+            self.control.request_stop()
+        elif self.control is None:
             messagebox.showinfo(
                 "Local run active", "Wait for the current operation to finish.", parent=self.root
             )
-        else:
-            self.root.destroy()
 
 
 def engine_root_for_launch(script: Path, development_root: str, *, installed: bool) -> str:

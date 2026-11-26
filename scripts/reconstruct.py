@@ -1,4 +1,10 @@
-"""Run local perspective or stitched 360° reconstruction on an imported project."""
+"""Run local perspective or stitched 360° reconstruction on an imported project.
+
+Native work is kept in a durable per-project work root (never Windows Temp) and
+each attempt is recorded in ``checkpoints/manifest.json``. A run that is stopped,
+paused, interrupted, hung or failed keeps its native checkpoints and can be
+continued with ``--resume`` when the engine provides the ``resume`` command.
+"""
 
 import argparse
 import json
@@ -13,8 +19,24 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+from splatvr_studio.checkpoints import (
+    SCHEMA_VERSION,
+    durable_work_root,
+    native_task,
+    resume_candidate,
+    save_attempt,
+    utc_now,
+)
 from splatvr_studio.local_files import local_path
 from splatvr_studio.media import probe_video
+from splatvr_studio.native_process import (
+    DEFAULT_IDLE_LIMIT_S,
+    NativeHung,
+    NativeStopped,
+    RunControl,
+    SupervisionReport,
+    run_supervised,
+)
 from splatvr_studio.reconstruction import (
     COVERAGE_REVIEW_RATIO,
     file_sha256,
@@ -23,44 +45,76 @@ from splatvr_studio.reconstruction import (
     validate_erp_video,
 )
 
+EXPORT_IDLE_LIMIT_S = 30 * 60.0
+
 
 def check_source_snapshot(source: Path, expected: str) -> None:
     if file_sha256(source) != expected:
         raise ValueError("Imported source changed while creating the reconstruction snapshot.")
 
 
-def run_native(command: list[str], root: Path, env: dict[str, str], log: Path) -> None:
+class RunInterrupted(ValueError):
+    """A run ended without results but its checkpoints are kept for Resume."""
+
+    def __init__(self, message: str, status: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def native_failure_message(log: Path) -> str | None:
+    with log.open("rb") as diagnostic:
+        size = diagnostic.seek(0, 2)
+        diagnostic.seek(max(0, size - 64 * 1024))
+        tail = diagnostic.read()
+    if b"TASK_BUSY: Generation execution is locked" in tail:
+        return "Another local OOOSplat reconstruction is running. Retry when it ends."
+    if b"No good initial image pair found" in tail and b"Failed to create any sparse model" in tail:
+        return (
+            "COLMAP could not establish an initial camera pair. "
+            "Try moving the camera through the scene while recording overlapping views. "
+            "Rotating in place may provide too little parallax."
+        )
+    if b"INPUT_CHANGED" in tail[-4096:]:
+        return (
+            "The engine detected 360° metadata in this video but Perspective was selected. "
+            "Choose 360° (stitched ERP) for a stitched panorama."
+        )
+    return None
+
+
+def run_native(
+    command: list[str],
+    root: Path,
+    env: dict[str, str],
+    log: Path,
+    *,
+    control: RunControl | None = None,
+    idle_limit_s: float = DEFAULT_IDLE_LIMIT_S,
+) -> SupervisionReport:
+    """Run the native engine under activity supervision; no wall-clock limit."""
+    report = run_supervised(
+        command, cwd=root, env=env, log=log, control=control, idle_limit_s=idle_limit_s
+    )
+    if report.exit_code != 0:
+        message = native_failure_message(log)
+        if message:
+            raise ValueError(message)
+        raise subprocess.CalledProcessError(report.exit_code, command)
+    return report
+
+
+def engine_supports_resume(cli: Path) -> bool:
     try:
-        with log.open("wb") as output:
-            subprocess.run(
-                command,
-                cwd=root,
-                env=env,
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                check=True,
-                timeout=1800,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-    except subprocess.CalledProcessError as error:
-        with log.open("rb") as diagnostic:
-            size = diagnostic.seek(0, 2)
-            diagnostic.seek(max(0, size - 64 * 1024))
-            tail = diagnostic.read()
-        if b"TASK_BUSY: Generation execution is locked" in tail:
-            raise ValueError(
-                "Another local OOOSplat reconstruction is running. Retry when it ends."
-            ) from error
-        if (
-            b"No good initial image pair found" in tail
-            and b"Failed to create any sparse model" in tail
-        ):
-            raise ValueError(
-                "COLMAP could not establish an initial camera pair. "
-                "Try moving the camera through the scene while recording overlapping views. "
-                "Rotating in place may provide too little parallax."
-            ) from error
-        raise
+        help_text = subprocess.run(
+            [str(cli), "--help"],
+            capture_output=True,
+            check=False,
+            timeout=60,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        ).stdout.decode("utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return any(line.strip().startswith("resume ") for line in help_text.splitlines())
 
 
 def engine_tools(upstream: Path) -> dict[str, Path]:
@@ -77,6 +131,29 @@ def engine_tools(upstream: Path) -> dict[str, Path]:
     return tools
 
 
+def stage_sources(
+    sources: list[tuple[Path, str]], work: Path, ffprobe: Path, projection: str
+) -> list[str]:
+    """Snapshot imported sources into the durable work root, reusing verified copies."""
+    folder = work / "sources"
+    folder.mkdir(parents=True, exist_ok=True)
+    staged = []
+    for index, (source, digest) in enumerate(sources, 1):
+        target = folder / (
+            source.name if len(sources) == 1 else f"{index:04d}{source.suffix.lower()}"
+        )
+        if not target.is_file() or file_sha256(target) != digest:
+            partial = target.with_name(f".{target.name}.partial")
+            shutil.copyfile(source, partial)
+            check_source_snapshot(partial, digest)
+            os.replace(partial, target)
+        metadata = probe_video(target, executable=str(ffprobe))
+        if projection == "equirectangular":
+            validate_erp_video(target, metadata)
+        staged.append(str(target))
+    return staged
+
+
 def reconstruct(
     project: Path,
     upstream: Path,
@@ -87,27 +164,53 @@ def reconstruct(
     projection: str = "perspective",
     outputs: str = "both",
     on_log: Callable[[Path], None] | None = None,
+    control: RunControl | None = None,
+    resume: bool = False,
+    idle_limit_s: float = DEFAULT_IDLE_LIMIT_S,
 ) -> Path:
+    project, upstream = local_path(project), local_path(upstream)
+    sources = project_sources(project)
+    engines = local_path(upstream / "engines")
+    tools = engine_tools(upstream)
+    cli, colmap, ffprobe = tools["ooosplatCli"], tools["colmap"], tools["ffprobe"]
+    binaries = {name: file_sha256(path) for name, path in tools.items()}
+    source_rows = [[source.name, digest] for source, digest in sources]
+    resumed_from = None
+    if resume:
+        candidate = resume_candidate(
+            project, sources=[(a, b) for a, b in source_rows], engines=binaries
+        )
+        if candidate is None:
+            raise ValueError("This project has no stopped, paused or failed run to resume.")
+        if not candidate.compatible:
+            raise ValueError(
+                "The saved checkpoint cannot be resumed: " + " ".join(candidate.problems)
+            )
+        if not engine_supports_resume(cli):
+            raise ValueError("This reconstruction engine cannot resume. Start a new run.")
+        saved = candidate.attempt["settings"]
+        fps, quality = float(saved["samplingFps"]), str(saved["quality"])
+        projection, outputs, preview = (
+            str(saved["projection"]),
+            str(saved["requestedOutputs"]),
+            bool(saved["preview"]),
+        )
+        resumed_from = candidate.attempt
     if not math.isfinite(fps) or not 0.1 <= fps <= 30:
         raise ValueError("Choose a frame sampling rate from 0.1 to 30 FPS.")
     if outputs not in {"cloud", "splat", "both"} or (preview and outputs == "cloud"):
         raise ValueError("Choose an output. The HTML preview requires Gaussian splats.")
-    project, upstream = local_path(project), local_path(upstream)
-    sources = project_sources(project)
     if len(sources) > 1 and projection != "perspective":
         raise ValueError("Multi-clip projects currently use Perspective for static scenes.")
-    engines = local_path(upstream / "engines")
-    tools = engine_tools(upstream)
-    cli, colmap, ffprobe = tools["ooosplatCli"], tools["colmap"], tools["ffprobe"]
     if preview and not local_path(upstream / ".cache/html-viewer/runtime.js").is_file():
         raise FileNotFoundError("Build the offline viewer with npm run build:html-viewer.")
-    binaries = {name: file_sha256(path) for name, path in tools.items()}
-    profile = os.environ.get("LOCALAPPDATA")
-    if not profile:
-        raise OSError("Reconstruction requires the local Windows user Temp directory.")
-    scratch_root = local_path(Path(profile) / "Temp")
-    if not scratch_root.is_dir():
-        raise FileNotFoundError("The local Windows user Temp directory is missing.")
+    settings = {
+        "samplingFps": fps,
+        "quality": quality,
+        "projection": projection,
+        "requestedOutputs": outputs,
+        "preview": preview,
+    }
     jobs = local_path(project / "runs")
     job = local_path(jobs / uuid4().hex[:12])
     job.mkdir(parents=True)
@@ -118,74 +221,107 @@ def reconstruct(
     else:
         sys.stderr.write(f"Reconstructing locally. Progress log: {log}\n")
         sys.stderr.flush()
+    work = Path(resumed_from["workRoot"]) if resumed_from else durable_work_root(project) / job.name
+    native = work / "native"
+    attempt: dict[str, object] = {
+        "schemaVersion": SCHEMA_VERSION,
+        "runId": job.name,
+        "status": "running",
+        "ownerPid": os.getpid(),
+        "startedAt": utc_now(),
+        "settings": settings,
+        "sources": source_rows,
+        "engineBinarySha256": binaries,
+        "workRoot": str(work),
+        "nativeLog": f"runs/{job.name}/native.log",
+        "resumedFrom": resumed_from["runId"] if resumed_from else None,
+        "nativeTaskId": resumed_from.get("nativeTaskId") if resumed_from else None,
+    }
+    save_attempt(project, attempt)
+    if resumed_from:
+        resumed_from.update(status="resumed", resumedBy=job.name)
+        save_attempt(project, resumed_from)
 
+    def finish(status: str, **extra: object) -> None:
+        task = native_task(work)
+        if task and not attempt.get("nativeTaskId"):
+            attempt["nativeTaskId"] = task.get("task_id")
+        attempt.update(status=status, endedAt=utc_now(), **extra)
+        attempt.pop("ownerPid", None)
+        save_attempt(project, attempt)
+
+    supervision: SupervisionReport | None = None
     try:
+        native.mkdir(parents=True, exist_ok=True)
+        staged_sources = stage_sources(sources, work, ffprobe, projection)
+        scratch = work / "tmp"
+        scratch.mkdir(exist_ok=True)
+        native_env = {**os.environ, "TMP": str(scratch), "TEMP": str(scratch)}
+        if resumed_from:
+            command = [
+                str(cli),
+                "--engine-dir",
+                str(engines),
+                "resume",
+                "--projects-root",
+                str(native),
+                "--task-id",
+                str(resumed_from["nativeTaskId"]),
+            ]
+        else:
+            command = [
+                str(cli),
+                "--engine-dir",
+                str(engines),
+                "generate",
+                "--projects-root",
+                str(native),
+                "--quality",
+                quality,
+                "--video-projection",
+                projection,
+                "--frame-sampling-fps",
+                str(fps),
+                *staged_sources,
+            ]
+        supervision = run_native(
+            command, native, native_env, log, control=control, idle_limit_s=idle_limit_s
+        )
+        result = read_native_result(log, native)
         with TemporaryDirectory(prefix=".publish-", dir=job) as workspace:
             staged = Path(workspace) / "output"
-            # Keep long Windows engine paths away from deep project locations.
-            with TemporaryDirectory(prefix="svr-", dir=scratch_root) as scratch:
-                root = local_path(Path(scratch))
-                native = root / "native"
-                native.mkdir()
-                staged_sources = []
-                for index, (source, digest) in enumerate(sources, 1):
-                    staged_source = root / (
-                        source.name if len(sources) == 1 else f"{index:04d}{source.suffix.lower()}"
-                    )
-                    shutil.copyfile(source, staged_source)
-                    check_source_snapshot(staged_source, digest)
-                    metadata = probe_video(staged_source, executable=str(ffprobe))
-                    if projection == "equirectangular":
-                        validate_erp_video(staged_source, metadata)
-                    staged_sources.append(str(staged_source))
-                native_env = {**os.environ, "TMP": str(root), "TEMP": str(root)}
-                command = [
-                    str(cli),
-                    "--engine-dir",
-                    str(engines),
-                    "generate",
-                    "--projects-root",
-                    str(native),
-                    "--quality",
-                    quality,
-                    "--video-projection",
-                    projection,
-                    "--frame-sampling-fps",
-                    str(fps),
-                    *staged_sources,
-                ]
-                run_native(command, native, native_env, log)
-                result = read_native_result(log, native)
-                collector = Path(__file__).with_name("collect-poc-exports.py")
-                python = Path(sys.executable)
-                if python.name.lower() == "pythonw.exe":
-                    python = python.with_name("python.exe")
-                collect_args = [
-                    str(python),
-                    "-B",
-                    str(collector),
-                    str(result.run),
-                    str(colmap),
-                    str(staged),
-                    "--projection",
-                    projection,
-                    "--outputs",
-                    outputs,
-                ]
-                if len(sources) > 1:
-                    collect_args.extend(f"--clip-name={source.name}" for source, _ in sources)
-                if preview:
-                    collect_args.extend(["--preview-upstream", str(upstream)])
-                with log.open("ab") as output:
-                    subprocess.run(
-                        collect_args,
-                        env=native_env,
-                        stdout=output,
-                        stderr=subprocess.STDOUT,
-                        check=True,
-                        timeout=360,
-                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                    )
+            collector = Path(__file__).with_name("collect-poc-exports.py")
+            python = Path(sys.executable)
+            if python.name.lower() == "pythonw.exe":
+                python = python.with_name("python.exe")
+            collect_args = [
+                str(python),
+                "-B",
+                str(collector),
+                str(result.run),
+                str(colmap),
+                str(staged),
+                "--projection",
+                projection,
+                "--outputs",
+                outputs,
+            ]
+            if len(sources) > 1:
+                collect_args.extend(f"--clip-name={source.name}" for source, _ in sources)
+            if preview:
+                collect_args.extend(["--preview-upstream", str(upstream)])
+            exported = run_supervised(
+                collect_args,
+                cwd=job,
+                env=native_env,
+                log=log,
+                control=control,
+                idle_limit_s=EXPORT_IDLE_LIMIT_S,
+            )
+            if exported.exit_code != 0:
+                raise subprocess.CalledProcessError(  # noqa: TRY301 - keep the job log context
+                    exported.exit_code, collect_args
+                )
             exports = json.loads((staged / "exports.json").read_text("utf-8"))
             if (
                 ("scene" in exports) != (outputs in {"both", "splat"})
@@ -237,6 +373,12 @@ def reconstruct(
                 "coverageReviewBelowRatio": COVERAGE_REVIEW_RATIO,
                 "exports": "exports.json",
                 "nativeLog": "../native.log",
+                "supervision": {
+                    "elapsedSeconds": round(supervision.elapsed_s, 1),
+                    "longestQuietSeconds": round(supervision.max_idle_s, 1),
+                    "idleLimitSeconds": idle_limit_s,
+                },
+                **({"resumedFrom": resumed_from["runId"]} if resumed_from else {}),
             }
             if "preview" in exports:
                 report["preview"] = exports["preview"]["path"]
@@ -244,8 +386,25 @@ def reconstruct(
                 json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
             )
             staged.rename(job / "result")
+    except NativeStopped as stopped:
+        finish(stopped.reason)
+        verb = "paused after a safe checkpoint" if stopped.reason == "paused" else "stopped"
+        raise RunInterrupted(
+            f"Reconstruction {verb}. Completed stages are kept; choose Resume to continue.\n"
+            f"Log: {log}",
+            stopped.reason,
+        ) from stopped
+    except NativeHung as hung:
+        finish("hung", detail=str(hung))
+        raise RunInterrupted(f"Reconstruction stopped: {hung}\nLog: {log}", "hung") from hung
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        exit_code = getattr(error, "returncode", None)
+        finish("failed", detail=str(error), exitCode=exit_code)
         raise ValueError(f"Reconstruction stopped: {error}\nLog: {log}") from error
+    except BaseException:
+        finish("interrupted")
+        raise
+    finish("completed", result=f"runs/{job.name}/result/result.json")
     if on_log is None:
         if result.limited_coverage:
             sys.stderr.write(
@@ -276,6 +435,17 @@ def main() -> int:
     parser.add_argument(
         "--preview", action="store_true", help="Include a self-contained offline preview"
     )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Continue the newest stopped, paused or failed run from its checkpoints",
+    )
+    parser.add_argument(
+        "--idle-limit",
+        type=float,
+        default=DEFAULT_IDLE_LIMIT_S,
+        help="Seconds without any CPU, disk or log activity before a run counts as hung",
+    )
     args = parser.parse_args()
     try:
         result = reconstruct(
@@ -286,13 +456,18 @@ def main() -> int:
             preview=args.preview,
             projection=args.projection,
             outputs=args.outputs,
+            resume=args.resume,
+            idle_limit_s=args.idle_limit,
         )
         sys.stdout.write(f"{result}\n")
+    except RunInterrupted as error:
+        sys.stderr.write(f"{error}\n")
+        return 75
     except (OSError, TypeError, ValueError) as error:
         sys.stderr.write(f"{error}\n")
         return 1
     except KeyboardInterrupt:
-        sys.stderr.write("Reconstruction interrupted. Earlier results are preserved.\n")
+        sys.stderr.write("Reconstruction interrupted. Checkpoints are kept; use --resume.\n")
         return 130
     return 0
 
