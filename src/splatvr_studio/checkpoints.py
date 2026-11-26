@@ -177,6 +177,35 @@ def native_task_count(work_root: Path) -> int:
     return len(tasks) if isinstance(tasks, dict | list) else 0
 
 
+def training_checkpoint(attempt: dict[str, Any]) -> tuple[int, int] | None:
+    """Newest Brush training checkpoint ``(step, total)`` the engine kept for an attempt.
+
+    Engine patch 0003 (ADR 0007) writes ``checkpoints/checkpoint.json`` next to
+    the training output. The engine re-verifies the plan before using it; this
+    only tells the user how far training will resume.
+    """
+    work = Path(str(attempt.get("workRoot", "")))
+    task = native_task(work) if work.is_absolute() else None
+    native = Path(str((task or {}).get("project_path") or ""))
+    if task is None or not native.is_absolute():
+        return None
+    brush = local_path(native / "work" / "brush")
+    manifests = [brush / "checkpoints" / "checkpoint.json"]
+    manifests += sorted(brush.glob("*/checkpoints/checkpoint.json")) if brush.is_dir() else []
+    best: tuple[int, int] | None = None
+    for manifest in manifests:
+        try:
+            data = json.loads(manifest.read_text("utf-8"))
+            step, total, name = int(data["iteration"]), int(data["total"]), str(data["file"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if Path(name).name != name or not 0 < step < total:
+            continue
+        if (manifest.parent / name).is_file() and (best is None or step > best[0]):
+            best = (step, total)
+    return best
+
+
 @dataclass(frozen=True)
 class ResumeCandidate:
     attempt: dict[str, Any]

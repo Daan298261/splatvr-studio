@@ -328,3 +328,109 @@ def import_collection(
     if files and all(path.is_file() and path.suffix.lower() in VIDEO_SUFFIXES for path in files):
         return import_videos(files, project, executable=executable)
     return import_sources(files, project, recursive=recursive, executable=executable)
+
+
+def source_inventory(project: Path) -> list[dict[str, object]]:
+    """One verified row per source, in project order, for the desktop inventory."""
+    from .reconstruction import project_sources
+
+    rows: list[dict[str, object]] = []
+    for index, (path, digest) in enumerate(project_sources(project), 1):
+        if path.is_dir():
+            photos = [item for item in path.iterdir() if item.is_file() and is_image(item)]
+            sizes = sorted({image_size(item) for item in photos})
+            detail = f"{len(photos)} photos \u00b7 " + ", ".join(f"{w}x{h}" for w, h in sizes)
+            rows.append(
+                {
+                    "index": index,
+                    "kind": "Photos",
+                    "name": path.name,
+                    "detail": detail,
+                    "sha256": digest,
+                    "path": path,
+                }
+            )
+        else:
+            size = path.stat().st_size / 1024**2
+            rows.append(
+                {
+                    "index": index,
+                    "kind": "Video",
+                    "name": path.name,
+                    "detail": f"{size:.0f} MB",
+                    "sha256": digest,
+                    "path": path,
+                }
+            )
+    return rows
+
+
+def revise_sources(
+    project: Path,
+    *,
+    add: list[Path] | tuple[Path, ...] = (),
+    remove: set[int] | frozenset[int] = frozenset(),
+    recursive: bool = False,
+    executable: str | None = None,
+) -> Path:
+    """Add or remove sources of an existing project (1-based ``remove`` indices).
+
+    The kept sources and the additions go through the normal verified import into a staging
+    folder inside the project (checksums, duplicate skipping, resolution splits). Only then
+    are ``source`` and ``project.json`` swapped. The previous ones move to
+    ``previous-sources/<time>`` and are never deleted. Runs, checkpoints and caches stay;
+    a run made with the old sources can no longer be continued.
+    """
+    from .reconstruction import project_sources
+
+    project = local_path(project)
+    current = [path for path, _ in project_sources(project)]
+    unknown = sorted(index for index in remove if not 1 <= index <= len(current))
+    if unknown:
+        raise ValueError(f"No source number {unknown[0]} in this project.")
+    if not add and not remove:
+        raise ValueError("Choose sources to add or remove.")
+    keep = [path for index, path in enumerate(current, 1) if index not in remove]
+    additions = [local_path(path) for path in add]
+    if not keep and not additions:
+        raise ValueError("A project needs at least one source.")
+    inside = [path for path in additions if path.is_relative_to(project)]
+    if inside:
+        raise ValueError(f"Choose sources outside the project folder: {inside[0].name}")
+    old = json.loads((project / "project.json").read_text("utf-8"))
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    staging = project / f".revise-{stamp}"
+    staging.mkdir()
+    staged = staging / "project"
+    try:
+        import_collection(keep + additions, staged, recursive=recursive, executable=executable)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)  # Only our own staging copy.
+        raise
+    manifest = json.loads((staged / "project.json").read_text("utf-8"))
+    history = old.get("history") if isinstance(old.get("history"), list) else []
+    manifest["history"] = [
+        *history,
+        {
+            "event": "sources-revised",
+            "timestamp": datetime.now(UTC).isoformat(),
+            "added": [path.name for path in additions],
+            "removed": sorted(remove),
+            "previous": f"previous-sources/{stamp}",
+        },
+    ]
+    for key in ("preset",):
+        if key in old:
+            manifest[key] = old[key]
+    (staged / "project.json").write_text(
+        json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
+    previous = project / "previous-sources" / stamp
+    previous.mkdir(parents=True)
+    (project / "source").rename(previous / "source")
+    (project / "project.json").rename(previous / "project.json")
+    (staged / "source").rename(project / "source")
+    (staged / "project.json").rename(project / "project.json")
+    staged.rmdir()
+    staging.rmdir()
+    return project / "project.json"

@@ -93,3 +93,59 @@ begin
   else if DirectoryHasEntries(Destination) then
     Result := 'The local application folder is occupied. Keep your case projects in a separate folder.';
 end;
+
+// INST-02: Python may write bytecode next to installed modules (for example a manual
+// run without -B). Remove only __pycache__ folders that hold nothing but .pyc files,
+// then empty folders, so a same-build reinstall is not blocked and user files survive.
+function OnlyBytecode(const Directory: String): Boolean;
+var
+  Item: TFindRec;
+begin
+  Result := True;
+  if FindFirst(AddBackslash(Directory) + '*', Item) then
+  begin
+    try
+      repeat
+        if (Item.Name <> '.') and (Item.Name <> '..') then
+          if ((Item.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0)
+             or (CompareText(ExtractFileExt(Item.Name), '.pyc') <> 0) then
+            Result := False;
+      until not Result or not FindNext(Item);
+    finally
+      FindClose(Item);
+    end;
+  end;
+end;
+
+procedure RemoveBytecode(const Directory: String);
+var
+  Item: TFindRec;
+  Child: String;
+begin
+  if FindFirst(AddBackslash(Directory) + '*', Item) then
+  begin
+    try
+      repeat
+        if (Item.Name <> '.') and (Item.Name <> '..')
+           and ((Item.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0)
+           and ((Item.Attributes and $400) = 0) then
+        begin
+          Child := AddBackslash(Directory) + Item.Name;
+          if (CompareText(Item.Name, '__pycache__') = 0) and OnlyBytecode(Child) then
+            DelTree(Child, True, True, False)
+          else
+            RemoveBytecode(Child);
+        end;
+      until not FindNext(Item);
+    finally
+      FindClose(Item);
+    end;
+  end;
+  RemoveDir(Directory);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+    RemoveBytecode(ExpandConstant('{app}'));
+end;

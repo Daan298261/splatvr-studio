@@ -5,6 +5,7 @@ import json
 import shutil
 import sys
 import sysconfig
+import zipfile
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 
@@ -12,16 +13,23 @@ from splatvr_studio.local_files import local_path
 from splatvr_studio.reconstruction import file_sha256
 
 UPSTREAM_COMMIT = "d6ae37b46d507f67889a8da66070ae7f69556769"
-# splatstudio.exe is the d6ae37b debug CLI rebuilt with these reviewed patches (ADR 0004).
+# splatstudio.exe is the d6ae37b debug CLI rebuilt with these reviewed patches, applied in
+# order (ADR 0004 resume, ADR 0005 optimised parallel ERP conversion, ADR 0007 checkpoints).
 UPSTREAM_PATCHES = {
     "upstream-patches/ooosplat/0001-cli-resume.patch": (
         "6f53c0b5d7eee22a10ef6151019ae9f1926e70eef6342f39b844bce172198c0f"
+    ),
+    "upstream-patches/ooosplat/0002-erp-parallel-conversion.patch": (
+        "3079ac64ab4cea7314f793fd53d4197951f387e1a07b45e2fa9858bffca7711c"
+    ),
+    "upstream-patches/ooosplat/0003-brush-training-checkpoints.patch": (
+        "d08366c3f461960be27ebd7d036136042743e20eadc2203748f4089761ce29cd"
     ),
 }
 PINNED = {
     "engines/manifest.json": "6e12d2004af9c075a1f76789a32aea94e2c62c9a2dd54dc08c4eb2e5f81355cd",
     "src-tauri/target/debug/splatstudio.exe": (
-        "be9fd5b9e820ad5ed5f83273a8759d9c97e271de4f817af32acb4364d6fefda5"
+        "f83884b9e72f4cfd0619fd3ef5c98571a0f5a3c4879da061d48050b3750d914b"
     ),
     ".cache/html-viewer/runtime.js": (
         "6c81394cafd491e3196912ec3a1aae90595dfb0eff003e5275716c71ad0c2230"
@@ -40,7 +48,25 @@ PYTHON_RUNTIME = (
     "vcruntime140_1.dll",
     "LICENSE.txt",
 )
-APP_SCRIPTS = ("desktop.py", "reconstruct.py", "collect-poc-exports.py", "build-poc-preview.py")
+# UX-03 drag-and-drop (ADR 0006): tkdnd's Windows x64 build from the hash-pinned
+# tkinterdnd2 wheel (provision with: pip download tkinterdnd2==0.7.0 --no-deps -d .verify/vendor).
+DND_WHEEL = (
+    ".verify/vendor/tkinterdnd2-0.7.0-py3-none-any.whl",
+    "f93d4f5ad439648ba1673f15db3e271cdd08f075c87f43553ffcdde4e634a717",
+)
+TKDND_LICENSE = (
+    "licenses/tkdnd-license.terms",
+    "86501f2f0b7dc0ade34deef0cfba930286ec28a12c63949c7417ef53f01aae88",
+)
+APP_SCRIPTS = (
+    "desktop.py",
+    "reconstruct.py",
+    "collect-poc-exports.py",
+    "build-poc-preview.py",
+    # Optional LingBot-Map backend (ADR 0008); its environment and weights install on request.
+    "lingbot_install.py",
+    "lingbot_infer.py",
+)
 EXCLUDE_DIRS = {"site-packages", "__pycache__", "test", "tests", "ensurepip", "idlelib"}
 
 
@@ -58,6 +84,27 @@ def copy_tree(source: Path, target: Path) -> None:
             continue
         if local_path(path).is_file():
             copy_file(path, target / relative)
+
+
+def copy_tkdnd(repo: Path, app: Path) -> None:
+    wheel = local_path(repo / DND_WHEEL[0])
+    if not wheel.is_file() or file_sha256(wheel) != DND_WHEEL[1]:
+        raise ValueError("Provision the pinned tkinterdnd2 wheel (see DND_WHEEL).")
+    prefix = "tkinterdnd2/tkdnd/win-x64/"
+    with zipfile.ZipFile(wheel) as archive:
+        names = [n for n in archive.namelist() if n.startswith(prefix) and not n.endswith(".lib")]
+        if not any(n.endswith(".dll") for n in names):
+            raise ValueError("The tkinterdnd2 wheel has no Windows x64 tkdnd build.")
+        for name in names:
+            target = app / "vendor/tkdnd" / PurePosixPath(name).name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(archive.read(name))
+        license_text = archive.read("tkinterdnd2-0.7.0.dist-info/licenses/LICENSE")
+    (app / "vendor/licenses").mkdir(parents=True, exist_ok=True)
+    (app / "vendor/licenses/tkinterdnd2-LICENSE.txt").write_bytes(license_text)
+    copy_file(
+        repo / TKDND_LICENSE[0], app / "vendor/licenses/tkdnd-license.terms", TKDND_LICENSE[1]
+    )
 
 
 def copy_colmap(upstream: Path, backend: Path) -> None:
@@ -102,6 +149,7 @@ def stage(upstream: Path, destination: Path, viewer_runtime: Path) -> None:
         copy_tree(repo / "src/splatvr_studio", app / "splatvr_studio")
         for script in APP_SCRIPTS:
             copy_file(repo / "scripts" / script, app / "scripts" / script)
+        copy_tkdnd(repo, app)
         for filename, digest in PINNED.items():
             source = (
                 viewer_runtime
@@ -134,6 +182,7 @@ def stage(upstream: Path, destination: Path, viewer_runtime: Path) -> None:
             "upstreamCommit": UPSTREAM_COMMIT,
             "upstreamPatches": sorted(UPSTREAM_PATCHES),
             "python": "3.11.9",
+            "vendor": {"tkinterdnd2": {"version": "0.7.0", "wheelSha256": DND_WHEEL[1]}},
             "files": {
                 path.relative_to(payload).as_posix(): file_sha256(path)
                 for path in sorted(payload.rglob("*"))

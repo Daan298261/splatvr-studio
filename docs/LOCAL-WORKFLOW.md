@@ -30,6 +30,8 @@ There is no wall-clock timeout. The engine runs in a Windows Job Object; SplatVR
 
 To continue the newest stopped, paused, failed, hung or interrupted run, add `--resume` (other settings are taken from the saved attempt). SplatVR first validates the attempt: the sources and all five engine binaries must hash to the recorded values, and the native task record and project folder must exist. The engine then re-verifies its own stage artifacts and skips finished stages. A changed source, setting or engine means a new run. An interrupted run exits with code 75.
 
+To pause or stop a run from another terminal, run `python scripts/reconstruct.py PROJECT --pause` (or `--stop`). This writes a request file in `PROJECT/control/`; the running command picks it up within a second and pauses after the next safe checkpoint (or stops), keeping all checkpoints. Requests left over from an earlier session are cleared when a run starts.
+
 For a failed initial camera pair, walk the camera through a static scene and preserve overlap across views. A sweep from a fixed tripod may supply too little parallax. Native execution is serialized. A busy engine returns a retry message with a log path. The workflow supports perspective MP4/MOV and stitched ERP MP4. Native dual-fisheye rig support, headset playback and system-wide air-gap certification remain open.
 
 ## Photos, image folders and mixed sources

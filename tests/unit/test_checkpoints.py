@@ -13,6 +13,7 @@ from splatvr_studio.checkpoints import (
     resume_candidate,
     save_attempt,
     set_aside_work,
+    training_checkpoint,
     write_json_atomic,
 )
 
@@ -186,3 +187,29 @@ def test_crashed_owner_without_task_id_adopts_the_single_native_task(tmp_path: P
     candidate = resume_candidate(project, sources=SOURCES, engines=ENGINES)
     assert candidate is not None and candidate.compatible
     assert candidate.attempt["nativeTaskId"] == "task-9"
+
+
+def test_training_checkpoint_reports_the_newest_engine_checkpoint(tmp_path: Path) -> None:
+    """STAB-02: the UI can say from which Brush step training resumes (ADR 0007)."""
+    work = tmp_path / "w"
+    native = native_record(work)
+    row = attempt(work)
+    assert training_checkpoint(row) is None  # No training output yet.
+
+    def keep(folder: str, step: int, total: int = 8000, name: str | None = None) -> None:
+        directory = native / "work" / "brush" / folder / "checkpoints"
+        directory.mkdir(parents=True, exist_ok=True)
+        name = name or f"step-{step}.ply"
+        (directory / f"step-{step}.ply").write_bytes(b"ply")
+        manifest = {"format": 1, "iteration": step, "total": total, "file": name}
+        (directory / "checkpoint.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    keep("collection-training-0", 3200)
+    assert training_checkpoint(row) == (3200, 8000)
+    keep("collection-training-1", 4800)
+    assert training_checkpoint(row) == (4800, 8000)
+    keep("collection-training-1", 8000)  # A final step is not a resume point.
+    assert training_checkpoint(row) == (3200, 8000)
+    keep("collection-training-0", 1600, name="../step-1600.ply")  # Never leaves the folder.
+    assert training_checkpoint(row) is None
+    assert training_checkpoint({"workRoot": "relative"}) is None

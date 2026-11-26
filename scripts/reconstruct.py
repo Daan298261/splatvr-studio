@@ -15,10 +15,13 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 from uuid import uuid4
 
 from splatvr_studio.checkpoints import (
@@ -27,6 +30,7 @@ from splatvr_studio.checkpoints import (
     native_task,
     resume_candidate,
     save_attempt,
+    training_checkpoint,
     utc_now,
     write_json_atomic,
 )
@@ -53,6 +57,7 @@ from splatvr_studio.reconstruction import (
     file_sha256,
     project_sources,
     read_native_result,
+    validate_clip_projection,
     validate_erp_video,
 )
 from splatvr_studio.sources import image_size
@@ -143,6 +148,46 @@ def engine_supports_resume(cli: Path) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     return any(line.strip().startswith("resume ") for line in help_text.splitlines())
+
+
+ENGINE_CANNOT_RESUME = "This reconstruction engine cannot resume."
+
+
+@dataclass(frozen=True)
+class ContinueCheck:
+    """Whether the newest unfinished run can continue, with every reason it cannot."""
+
+    attempt: dict[str, Any]
+    problems: tuple[str, ...]
+    training_step: tuple[int, int] | None = None
+
+    @property
+    def can_continue(self) -> bool:
+        return not self.problems
+
+
+def _continue_check(
+    project: Path, source_rows: list[list[str]], binaries: dict[str, str], cli: Path
+) -> ContinueCheck | None:
+    candidate = resume_candidate(
+        project, sources=[(a, b) for a, b in source_rows], engines=binaries
+    )
+    if candidate is None:
+        return None
+    problems = candidate.problems
+    if not problems and not engine_supports_resume(cli):
+        problems = (ENGINE_CANNOT_RESUME,)
+    return ContinueCheck(candidate.attempt, problems, training_checkpoint(candidate.attempt))
+
+
+def continue_check(project: Path, upstream: Path) -> ContinueCheck | None:
+    """The same compatibility check ``reconstruct(resume=True)`` applies, for the UI."""
+    project, upstream = local_path(project), local_path(upstream)
+    sources = project_sources(project)
+    tools = engine_tools(upstream)
+    binaries = {name: file_sha256(path) for name, path in tools.items()}
+    rows = [[source.name, digest] for source, digest in sources]
+    return _continue_check(project, rows, binaries, tools["ooosplatCli"])
 
 
 def engine_tools(upstream: Path) -> dict[str, Path]:
@@ -254,18 +299,14 @@ def reconstruct(
     source_rows = [[source.name, digest] for source, digest in sources]
     resumed_from = None
     if resume:
-        candidate = resume_candidate(
-            project, sources=[(a, b) for a, b in source_rows], engines=binaries
-        )
-        if candidate is None:
+        check = _continue_check(project, source_rows, binaries, cli)
+        if check is None:
             raise ValueError("This project has no stopped, paused or failed run to resume.")
-        if not candidate.compatible:
-            raise ValueError(
-                "The saved checkpoint cannot be resumed: " + " ".join(candidate.problems)
-            )
-        if not engine_supports_resume(cli):
-            raise ValueError("This reconstruction engine cannot resume. Start a new run.")
-        saved = candidate.attempt["settings"]
+        if check.problems == (ENGINE_CANNOT_RESUME,):
+            raise ValueError(f"{ENGINE_CANNOT_RESUME} Start a new run.")
+        if not check.can_continue:
+            raise ValueError("The saved checkpoint cannot be resumed: " + " ".join(check.problems))
+        saved = check.attempt["settings"]
         fps, quality = float(saved["samplingFps"]), str(saved["quality"])
         projection, outputs, preview = (
             str(saved["projection"]),
@@ -273,13 +314,12 @@ def reconstruct(
             bool(saved["preview"]),
         )
         image_order = str(saved.get("imageOrder", "auto"))
-        resumed_from = candidate.attempt
+        resumed_from = check.attempt
     if not math.isfinite(fps) or not 0.1 <= fps <= 30:
         raise ValueError("Choose a frame sampling rate from 0.1 to 30 FPS.")
     if outputs not in {"cloud", "splat", "both"} or (preview and outputs == "cloud"):
         raise ValueError("Choose an output. The HTML preview requires Gaussian splats.")
-    if len(sources) > 1 and projection != "perspective":
-        raise ValueError("Multi-clip projects currently use Perspective for static scenes.")
+    validate_clip_projection(len(sources), projection)
     if preview and not local_path(upstream / ".cache/html-viewer/runtime.js").is_file():
         raise FileNotFoundError("Build the offline viewer with npm run build:html-viewer.")
     settings = {
@@ -526,12 +566,48 @@ def reconstruct(
     return job / "result" / "result.json"
 
 
+REQUESTS = ("pause", "stop")
+
+
+def request_path(project: Path, kind: str) -> Path:
+    return project / "control" / f"{kind}.request"
+
+
+def request_run_change(project: Path, kind: str) -> Path:
+    """Ask a reconstruction running from another terminal to pause or stop (UX-02)."""
+    if kind not in REQUESTS:
+        raise ValueError(f"Unknown request: {kind}")
+    if not (project / "project.json").is_file():
+        raise ValueError(f"Not a SplatVR project: {project}")
+    path = request_path(project, kind)
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(datetime.now(UTC).isoformat(), encoding="utf-8")
+    return path
+
+
+def clear_requests(project: Path) -> None:
+    for kind in REQUESTS:
+        with contextlib.suppress(FileNotFoundError):
+            request_path(project, kind).unlink()
+
+
+def watch_requests(
+    project: Path, control: RunControl, done: threading.Event, interval_s: float = 1.0
+) -> None:
+    """Turn request files into RunControl requests until the run ends."""
+    while not done.wait(interval_s):
+        for kind, act in (("stop", control.request_stop), ("pause", control.request_pause)):
+            path = request_path(project, kind)
+            if path.is_file():
+                with contextlib.suppress(FileNotFoundError):
+                    path.unlink()
+                act()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=Path, help="Directory created by splatvr-studio import")
-    parser.add_argument(
-        "--upstream", required=True, type=Path, help="Verified local OOOSplat checkout"
-    )
+    parser.add_argument("--upstream", type=Path, help="Verified local OOOSplat checkout")
     parser.add_argument("--fps", default=3.0, type=float)
     parser.add_argument("--quality", choices=("fast", "balanced", "high"), default="fast")
     parser.add_argument("--outputs", choices=("both", "cloud", "splat"), default="both")
@@ -555,7 +631,36 @@ def main() -> int:
         default=DEFAULT_IDLE_LIMIT_S,
         help="Seconds without any CPU, disk or log activity before a run counts as hung",
     )
+    requests = parser.add_mutually_exclusive_group()
+    requests.add_argument(
+        "--pause",
+        action="store_true",
+        help="Ask the run already going for PROJECT to pause after its next safe checkpoint",
+    )
+    requests.add_argument(
+        "--stop", action="store_true", help="Ask the run already going for PROJECT to stop"
+    )
     args = parser.parse_args()
+    if args.pause or args.stop:
+        kind = "pause" if args.pause else "stop"
+        try:
+            request_run_change(args.project, kind)
+        except (OSError, ValueError) as error:
+            sys.stderr.write(f"{error}\n")
+            return 1
+        sys.stdout.write(
+            "Pause requested: the run pauses after its next safe checkpoint; continue it with"
+            " --resume.\n"
+            if kind == "pause"
+            else "Stop requested: the run stops and keeps its checkpoints.\n"
+        )
+        return 0
+    if args.upstream is None:
+        parser.error("--upstream is required to run a reconstruction")
+    control, done = RunControl(), threading.Event()
+    with contextlib.suppress(OSError):
+        clear_requests(args.project)
+    threading.Thread(target=watch_requests, args=(args.project, control, done), daemon=True).start()
     try:
         result = reconstruct(
             args.project,
@@ -567,6 +672,7 @@ def main() -> int:
             outputs=args.outputs,
             resume=args.resume,
             idle_limit_s=args.idle_limit,
+            control=control,
         )
         sys.stdout.write(f"{result}\n")
     except RunInterrupted as error:
@@ -578,6 +684,8 @@ def main() -> int:
     except KeyboardInterrupt:
         sys.stderr.write("Reconstruction interrupted. Checkpoints are kept; use --resume.\n")
         return 130
+    finally:
+        done.set()
     return 0
 
 

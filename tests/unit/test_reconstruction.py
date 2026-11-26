@@ -5,7 +5,13 @@ from pathlib import Path
 import pytest
 
 from splatvr_studio.media import VideoMetadata
-from splatvr_studio.reconstruction import project_source, read_native_result, validate_erp_video
+from splatvr_studio.reconstruction import (
+    clips_support_erp,
+    project_source,
+    read_native_result,
+    validate_clip_projection,
+    validate_erp_video,
+)
 
 
 @pytest.mark.parametrize(
@@ -119,3 +125,20 @@ def test_rejects_relative_and_malformed_native_results(tmp_path: Path) -> None:
     log.write_text(json.dumps({"projectPath": str(run), "inputImages": True}), encoding="utf-8")
     with pytest.raises(ValueError, match="invalid reconstruction counts"):
         read_native_result(log, tmp_path)
+
+
+def test_multi_clip_projects_allow_360_only_for_all_panorama_clips() -> None:
+    """P1 multi-clip 360°: every clip must be a stitched 2:1 MP4."""
+    erp = {"width": 3840, "height": 1920, "rotationDegrees": 0}
+    phone = {"width": 1920, "height": 1080, "rotationDegrees": 90}
+    a, b = Path("a.mp4"), Path("b.mp4")
+    assert clips_support_erp([a, b], [erp, erp])
+    assert not clips_support_erp([a, b], [erp, phone])
+    assert not clips_support_erp([a, Path("b.mov")], [erp, erp])
+    assert not clips_support_erp([a], [erp])  # Single clips use supports_erp.
+    assert not clips_support_erp([a, b], [erp])  # Missing capture metadata.
+    validate_clip_projection(2, "perspective")
+    validate_clip_projection(2, "equirectangular")
+    validate_clip_projection(1, "auto")
+    with pytest.raises(ValueError, match="Multi-clip projects use Perspective, or 360"):
+        validate_clip_projection(2, "auto")

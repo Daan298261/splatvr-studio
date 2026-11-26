@@ -76,9 +76,12 @@ Root cause of the 62.32 % ERP failure: a fixed 1800 s timeout in the wrapper kil
 
 Verified on VRPC with copies under SplatVR-testdata: 114 tests and es_verify PASS; ERP High copy ran past 30 minutes and survived two forced crashes; pause, stop and resume; point-cloud-only in 198.8 s versus 397 s; a 39-photo folder; a mixed video and 29-photo project with 88/88 views registered. The Preview19 installer (SHA-256 `0636d5ca633ec5da…`) installs side by side and the Start menu opens Preview19. Full matrix, blockers and limitations: [VERIFICATION-PREVIEW19.md](docs/VERIFICATION-PREVIEW19.md).
 
+## Preview20 (P1, part 1)
+Start view, recent projects and Continue run (Taco t360u), visible build id, Sources window with add/remove, resource monitor, INST-02 uninstaller fix, UX-02 hints and CLI pause/stop. PERF-01 is benchmarked and committed as patch 0002 (112× on 40 real ERP frames, byte-identical) but not shipped until the ERP long run frees the engine binary. Evidence: [VERIFICATION-PREVIEW20](docs/VERIFICATION-PREVIEW20.md).
+
 ## Resume here
 
 1. Raise coverage on representative perspective recordings and measure other 360° cameras before adopting a default sampling policy. Use the [local reconstruction command](docs/LOCAL-WORKFLOW.md) for both supported projections.
-2. Stage recovery shipped in Preview19. Next: PERF-01, STAB-02, INST-02 and UX-02, then the open lock-screen, reboot, disk-full and OOM tests. Native dual-fisheye input remains future work. Existing stitched ERP results can exercise the viewer packaging path.
+2. Stage recovery shipped in Preview19; INST-02/UX-02 in Preview20. Next: install and pin the PERF-01 binary after the ERP long run (then real end-to-end ERP timing), STAB-02 (Brush mid-training resume), multi-clip 360°, LingBot-Map experimental, output/backend selector, then the open lock-screen, reboot, disk-full and OOM tests. Native dual-fisheye input remains future work. Existing stitched ERP results can exercise the viewer packaging path.
 3. Pin a compatible Godot/GDGS pair and exercise an attached HTC Vive. SteamVR OpenXR runtime is installed. No attached Vive was detected. Use a real viewer-only station for air-gap and portability tests. See [risks](docs/RISKS.md).
 4. Validate the installer on a separate clean offline Windows machine. Complete redistribution review, full network-isolation checks, stage recovery and image-folder intake. Deferred AI and Unity work remain outside this phase.

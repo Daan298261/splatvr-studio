@@ -1,0 +1,530 @@
+diff --git a/src-tauri/Cargo.toml b/src-tauri/Cargo.toml
+index 4aaa0b8..ed47f4c 100644
+--- a/src-tauri/Cargo.toml
++++ b/src-tauri/Cargo.toml
+@@ -94,3 +94,8 @@ libc = "0.2"
+ tempfile = "3"
+ rmcp = { version = "=3.5.1", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }
+ reqwest13 = { package = "reqwest", version = "0.13", default-features = false }
++
++# SplatVR ships the debug-profile CLI (target/debug). Optimize it so pixel work such as
++# ERP-to-face conversion is not run unoptimized; debug assertions and overflow checks stay on.
++[profile.dev]
++opt-level = 3
+diff --git a/src-tauri/src/video/panorama.rs b/src-tauri/src/video/panorama.rs
+index 7ef4773..e7ae881 100644
+--- a/src-tauri/src/video/panorama.rs
++++ b/src-tauri/src/video/panorama.rs
+@@ -751,6 +751,200 @@ pub fn prepare_reshoot_training_cache_for_policy(
+     native: bool,
+     cancel: &tokio_util::sync::CancellationToken,
+     progress: impl Fn(TrainingCacheUpdate),
++) -> Result<PathBuf> {
++    prepare_reshoot_training_cache_with_workers(
++        frames, model, root, records, quality, native, None, cancel, progress,
++    )
++}
++
++/// Upper bound for parallel ERP frame conversion. Each worker holds one decoded
++/// ERP frame (about 30 MB at 3840x1920, 120 MB at 7680x3840) plus one face, so
++/// 16 workers stay near 1 GB for 4K and 4 GB for 8K sources.
++const MAX_CONVERSION_WORKERS: usize = 16;
++
++/// Worker count for ERP conversion: SPLATSTUDIO_ERP_WORKERS (1-64) when set,
++/// otherwise all but one logical CPU up to MAX_CONVERSION_WORKERS.
++fn conversion_workers(jobs: usize) -> usize {
++    let configured = std::env::var("SPLATSTUDIO_ERP_WORKERS")
++        .ok()
++        .and_then(|value| value.trim().parse::<usize>().ok())
++        .filter(|value| (1..=64).contains(value));
++    let available = std::thread::available_parallelism()
++        .map(|n| n.get())
++        .unwrap_or(1);
++    configured
++        .unwrap_or_else(|| available.saturating_sub(1).clamp(1, MAX_CONVERSION_WORKERS))
++        .min(jobs.max(1))
++}
++
++struct FaceJob {
++    // Only the e2e lifecycle hooks report per-face positions.
++    #[cfg_attr(not(feature = "e2e"), allow(dead_code))]
++    index: usize,
++    basename: String,
++    source: PathBuf,
++    size: u32,
++    width: u64,
++    height: u64,
++}
++
++enum FaceProgress {
++    Rendered,
++    Reused,
++}
++
++/// Convert one ERP frame into its six published faces, reusing a complete batch
++/// with the same source fingerprint, size and field of view.
++fn convert_face_batch(
++    images: &Path,
++    job: &FaceJob,
++    total_faces: usize,
++    cancel: &tokio_util::sync::CancellationToken,
++    report: &dyn Fn(FaceProgress),
++) -> Result<()> {
++    #[cfg(not(feature = "e2e"))]
++    let _ = total_faces;
++    let published = images.join(&job.basename);
++    let key = format!(
++        "reshoot-v2:{}:{}:{}",
++        fingerprint_cancellable(&job.source, cancel)?,
++        job.size,
++        FOV_DEGREES
++    );
++    let reusable = fs::read_to_string(published.join("complete"))
++        .ok()
++        .as_deref()
++        == Some(&key)
++        && FACES.iter().all(|(name, _)| {
++            image::image_dimensions(published.join(format!("{name}.png"))).ok()
++                == Some((job.size, job.size))
++        });
++    if reusable {
++        report(FaceProgress::Reused);
++        return Ok(());
++    }
++    let staging = images.join(format!("{}.partial", job.basename));
++    if staging.exists() {
++        fs::remove_dir_all(&staging)?;
++    }
++    fs::create_dir_all(&staging)?;
++    let prepared = (|| -> Result<()> {
++        let mut reader = image::ImageReader::open(&job.source)?.with_guessed_format()?;
++        let mut limits = image::Limits::default();
++        limits.max_alloc = Some(MAX_DECODE_BYTES);
++        reader.limits(limits);
++        let rgba = reader
++            .decode()
++            .map_err(|e| process_error(e.to_string()))?
++            .to_rgba8();
++        if rgba.width() as u64 != job.width || rgba.height() as u64 != job.height {
++            return Err(process_error("ERP image/camera dimensions differ"));
++        }
++        for (face_index, (name, q)) in FACES.iter().enumerate() {
++            #[cfg(not(feature = "e2e"))]
++            let _ = face_index;
++            render_face(&rgba, None, *q, job.size, cancel)?
++                .save(staging.join(format!("{name}.png")))
++                .map_err(|e| process_error(e.to_string()))?;
++            #[cfg(feature = "e2e")]
++            crate::testing::lifecycle::partial(
++                &staging,
++                "erpFaces",
++                job.index * 6 + face_index + 1,
++                total_faces,
++            )?;
++            report(FaceProgress::Rendered);
++        }
++        fs::write(staging.join("complete"), &key)?;
++        Ok(())
++    })();
++    if let Err(error) = prepared {
++        let _ = fs::remove_dir_all(&staging);
++        return Err(error);
++    }
++    if published.exists() {
++        fs::remove_dir_all(&published)?;
++    }
++    fs::rename(staging, published)?;
++    Ok(())
++}
++
++/// Run the per-frame conversions on a bounded worker pool. Progress callbacks
++/// stay on the calling thread; the first error stops further frames, and frames
++/// already in flight finish or clean up their own staging directory.
++fn convert_face_batches(
++    images: &Path,
++    jobs: &[FaceJob],
++    workers: usize,
++    cancel: &tokio_util::sync::CancellationToken,
++    progress: &dyn Fn(TrainingCacheUpdate),
++) -> Result<()> {
++    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++    let total = jobs.len() as u64 * 6;
++    #[cfg(feature = "e2e")]
++    let workers = {
++        let _ = workers;
++        1
++    };
++    let next = AtomicUsize::new(0);
++    let stop = AtomicBool::new(false);
++    let failure = std::sync::Mutex::new(None::<SplatError>);
++    let (sender, receiver) = std::sync::mpsc::channel::<FaceProgress>();
++    std::thread::scope(|scope| {
++        for _ in 0..workers.max(1) {
++            let sender = sender.clone();
++            let (next, stop, failure) = (&next, &stop, &failure);
++            scope.spawn(move || {
++                let report = |update| {
++                    let _ = sender.send(update);
++                };
++                while !stop.load(Ordering::SeqCst) {
++                    let error = if cancel.is_cancelled() {
++                        Some(SplatError::Cancelled)
++                    } else if let Some(job) = jobs.get(next.fetch_add(1, Ordering::SeqCst)) {
++                        convert_face_batch(images, job, total as usize, cancel, &report).err()
++                    } else {
++                        break;
++                    };
++                    if let Some(error) = error {
++                        let mut slot = failure.lock().unwrap_or_else(|p| p.into_inner());
++                        if slot.is_none() {
++                            *slot = Some(error);
++                        }
++                        stop.store(true, Ordering::SeqCst);
++                    }
++                }
++            });
++        }
++        drop(sender);
++        let mut completed = 0u64;
++        for update in receiver {
++            let reused = matches!(update, FaceProgress::Reused);
++            completed += if reused { 6 } else { 1 };
++            progress(TrainingCacheUpdate::Faces {
++                completed,
++                total,
++                reused,
++            });
++        }
++    });
++    match failure.into_inner().unwrap_or_else(|p| p.into_inner()) {
++        Some(error) => Err(error),
++        None => Ok(()),
++    }
++}
++
++#[allow(clippy::too_many_arguments)]
++fn prepare_reshoot_training_cache_with_workers(
++    frames: &Path,
++    model: &Path,
++    root: &Path,
++    records: &[crate::pipeline::reshoot::PanoramaFrameRecord],
++    quality: Quality,
++    native: bool,
++    workers: Option<usize>,
++    cancel: &tokio_util::sync::CancellationToken,
++    progress: impl Fn(TrainingCacheUpdate),
+ ) -> Result<PathBuf> {
+     let cameras = crate::reconstruction::colmap_model::read_cameras(model)?;
+     let poses = read_poses(model)?;
+@@ -779,6 +973,7 @@ pub fn prepare_reshoot_training_cache_for_policy(
+     let mut sizes: Vec<u32> = Vec::new();
+     let mut face_rows = Vec::new();
+     let mut manifest = Vec::new();
++    let mut jobs = Vec::with_capacity(ordered.len());
+     for (index, (record, pose)) in ordered.iter().enumerate() {
+         if cancel.is_cancelled() {
+             return Err(SplatError::Cancelled);
+@@ -806,75 +1001,14 @@ pub fn prepare_reshoot_training_cache_for_policy(
+         }
+         let camera_id = (sizes.iter().position(|s| *s == size).unwrap() + 1) as u32;
+         let basename = format!("frame_{index:010}");
+-        let published = images.join(&basename);
+-        let source = frames.join(&pose.name);
+-        let key = format!(
+-            "reshoot-v2:{}:{}:{}",
+-            fingerprint_cancellable(&source, cancel)?,
++        jobs.push(FaceJob {
++            index,
++            basename: basename.clone(),
++            source: frames.join(&pose.name),
+             size,
+-            FOV_DEGREES
+-        );
+-        let reusable = fs::read_to_string(published.join("complete"))
+-            .ok()
+-            .as_deref()
+-            == Some(&key)
+-            && FACES.iter().all(|(name, _)| {
+-                image::image_dimensions(published.join(format!("{name}.png"))).ok()
+-                    == Some((size, size))
+-            });
+-        if !reusable {
+-            let staging = images.join(format!("{basename}.partial"));
+-            if staging.exists() {
+-                fs::remove_dir_all(&staging)?;
+-            }
+-            fs::create_dir_all(&staging)?;
+-            let prepared = (|| -> Result<()> {
+-                let mut reader = image::ImageReader::open(&source)?.with_guessed_format()?;
+-                let mut limits = image::Limits::default();
+-                limits.max_alloc = Some(MAX_DECODE_BYTES);
+-                reader.limits(limits);
+-                let rgba = reader
+-                    .decode()
+-                    .map_err(|e| process_error(e.to_string()))?
+-                    .to_rgba8();
+-                if rgba.width() as u64 != camera.width || rgba.height() as u64 != camera.height {
+-                    return Err(process_error("ERP image/camera dimensions differ"));
+-                }
+-                for (face_index, (name, q)) in FACES.iter().enumerate() {
+-                    render_face(&rgba, None, *q, size, cancel)?
+-                        .save(staging.join(format!("{name}.png")))
+-                        .map_err(|e| process_error(e.to_string()))?;
+-                    #[cfg(feature = "e2e")]
+-                    crate::testing::lifecycle::partial(
+-                        &staging,
+-                        "erpFaces",
+-                        index * 6 + face_index + 1,
+-                        ordered.len() * 6,
+-                    )?;
+-                    progress(TrainingCacheUpdate::Faces {
+-                        completed: (index * 6 + face_index + 1) as u64,
+-                        total: ordered.len() as u64 * 6,
+-                        reused: false,
+-                    });
+-                }
+-                fs::write(staging.join("complete"), &key)?;
+-                Ok(())
+-            })();
+-            if let Err(error) = prepared {
+-                let _ = fs::remove_dir_all(&staging);
+-                return Err(error);
+-            }
+-            if published.exists() {
+-                fs::remove_dir_all(&published)?;
+-            }
+-            fs::rename(staging, published)?;
+-        } else {
+-            progress(TrainingCacheUpdate::Faces {
+-                completed: (index + 1) as u64 * 6,
+-                total: ordered.len() as u64 * 6,
+-                reused: true,
+-            });
+-        }
++            width: camera.width,
++            height: camera.height,
++        });
+         for (face_index, (name, q)) in FACES.iter().enumerate() {
+             let id = u32::try_from(
+                 index
+@@ -890,6 +1024,8 @@ pub fn prepare_reshoot_training_cache_for_policy(
+             manifest.push(serde_json::json!({"source_frame_index":record.source_index,"source_image_index":if record.timestamp_seconds.is_none() {Some(record.source_index)} else {None},"timestamp_seconds":record.timestamp_seconds,"pts":record.pts,"source_name":record.source_name,"source_sha256":record.source_sha256,"orientation":record.orientation,"batch_id":record.batch_id,"erp_image_id":pose.id,"erp_name":pose.name,"face":name,"image_id":id,"image_name":image_name,"qvec":qvec,"tvec":tvec}));
+         }
+     }
++    let workers = workers.unwrap_or_else(|| conversion_workers(jobs.len()));
++    convert_face_batches(&images, &jobs, workers, cancel, &progress)?;
+     progress(TrainingCacheUpdate::Validating);
+     let mut out = BufWriter::new(File::create(sparse.join("cameras.bin"))?);
+     out.write_all(&(sizes.len() as u64).to_le_bytes())?;
+@@ -1295,6 +1431,211 @@ pub fn prepare_training_cache(
+ mod tests {
+     use super::*;
+ 
++    fn erp_set(
++        root: &Path,
++        count: usize,
++    ) -> (
++        PathBuf,
++        PathBuf,
++        Vec<crate::pipeline::reshoot::PanoramaFrameRecord>,
++    ) {
++        let frames = root.join("erp-frames");
++        let sparse = root.join("erp-sparse");
++        fs::create_dir_all(&frames).unwrap();
++        fs::create_dir_all(&sparse).unwrap();
++        let mut cameras = 1u64.to_le_bytes().to_vec();
++        cameras.extend(1u32.to_le_bytes());
++        cameras.extend(17i32.to_le_bytes());
++        for n in [128u64, 64] {
++            cameras.extend(n.to_le_bytes());
++        }
++        for n in [128f64, 64.] {
++            cameras.extend(n.to_le_bytes());
++        }
++        fs::write(sparse.join("cameras.bin"), cameras).unwrap();
++        let mut images = (count as u64).to_le_bytes().to_vec();
++        let mut records = Vec::new();
++        for i in 0..count {
++            let name = format!("input_{i:010}.png");
++            image::RgbaImage::from_fn(128, 64, |x, y| {
++                image::Rgba([
++                    (x * 2 + i as u32 * 17) as u8,
++                    (y * 4) as u8,
++                    ((x ^ y) + i as u32) as u8,
++                    255,
++                ])
++            })
++            .save(frames.join(&name))
++            .unwrap();
++            images.extend((i as u32 + 1).to_le_bytes());
++            for n in [1f64, 0., 0., 0., i as f64, 0., 0.] {
++                images.extend(n.to_le_bytes());
++            }
++            images.extend(1u32.to_le_bytes());
++            images.extend(name.as_bytes());
++            images.push(0);
++            images.extend(0u64.to_le_bytes());
++            records.push(crate::pipeline::reshoot::PanoramaFrameRecord {
++                prepared_name: name.clone(),
++                batch_id: "batch".into(),
++                source_name: name,
++                source_sha256: String::new(),
++                orientation: None,
++                source_index: i as u64,
++                timestamp_seconds: Some(i as f64),
++                pts: Some(i as i64),
++            });
++        }
++        fs::write(sparse.join("images.bin"), images).unwrap();
++        fs::write(sparse.join("points3D.bin"), 0u64.to_le_bytes()).unwrap();
++        (frames, sparse, records)
++    }
++
++    fn tree(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
++        let mut files = std::collections::BTreeMap::new();
++        let mut stack = vec![root.to_path_buf()];
++        while let Some(dir) = stack.pop() {
++            for entry in fs::read_dir(dir).unwrap() {
++                let path = entry.unwrap().path();
++                if path.is_dir() {
++                    stack.push(path);
++                } else {
++                    let key = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
++                    files.insert(key, fs::read(path).unwrap());
++                }
++            }
++        }
++        files
++    }
++
++    #[test]
++    fn parallel_erp_conversion_is_byte_identical_and_reports_every_face() {
++        let temp = tempfile::tempdir().unwrap();
++        let (frames, sparse, records) = erp_set(temp.path(), 7);
++        let token = tokio_util::sync::CancellationToken::new();
++        let convert = |out: &Path, workers: usize| {
++            let seen = std::cell::RefCell::new(Vec::new());
++            prepare_reshoot_training_cache_with_workers(
++                &frames,
++                &sparse,
++                out,
++                &records,
++                Quality::High,
++                true,
++                Some(workers),
++                &token,
++                |update| {
++                    if let TrainingCacheUpdate::Faces {
++                        completed,
++                        total,
++                        reused,
++                    } = update
++                    {
++                        seen.borrow_mut().push((completed, total, reused));
++                    }
++                },
++            )
++            .unwrap();
++            seen.into_inner()
++        };
++        let sequential = temp.path().join("one");
++        let parallel = temp.path().join("four");
++        let first = convert(&sequential, 1);
++        let updates = convert(&parallel, 4);
++        assert_eq!(tree(&sequential), tree(&parallel));
++        assert_eq!(updates.len(), 42);
++        assert!(updates.windows(2).all(|w| w[0].0 < w[1].0));
++        assert_eq!(updates.last(), Some(&(42, 42, false)));
++        assert_eq!(first.last(), Some(&(42, 42, false)));
++        let reused = convert(&parallel, 4);
++        assert_eq!(reused.len(), 7);
++        assert!(reused.iter().all(|u| u.2));
++        assert_eq!(reused.last().map(|u| u.0), Some(42));
++    }
++
++    #[test]
++    fn parallel_erp_conversion_failure_leaves_no_partial_batches() {
++        let temp = tempfile::tempdir().unwrap();
++        let (frames, sparse, records) = erp_set(temp.path(), 9);
++        fs::write(frames.join("input_0000000004.png"), b"not a png").unwrap();
++        let token = tokio_util::sync::CancellationToken::new();
++        let out = temp.path().join("cache");
++        let result = prepare_reshoot_training_cache_with_workers(
++            &frames,
++            &sparse,
++            &out,
++            &records,
++            Quality::High,
++            true,
++            Some(4),
++            &token,
++            |_| {},
++        );
++        assert!(result.is_err());
++        for entry in fs::read_dir(out.join("images")).unwrap() {
++            let path = entry.unwrap().path();
++            let name = path.file_name().unwrap().to_string_lossy().to_string();
++            assert!(!name.ends_with(".partial"), "{name}");
++            assert!(path.join("complete").is_file(), "{name}");
++        }
++        assert!(!out.join("manifest.json").exists());
++        token.cancel();
++        assert!(matches!(
++            prepare_reshoot_training_cache_with_workers(
++                &frames,
++                &sparse,
++                &temp.path().join("cancelled"),
++                &records,
++                Quality::High,
++                true,
++                Some(4),
++                &token,
++                |_| {},
++            ),
++            Err(SplatError::Cancelled)
++        ));
++    }
++
++    /// Benchmark of the production ERP-to-face conversion on real frames.
++    /// Run with SPLATSTUDIO_BENCH_FRAMES, SPLATSTUDIO_BENCH_MODEL and SPLATSTUDIO_BENCH_OUT set:
++    /// cargo test --lib bench_reshoot_conversion -- --ignored --nocapture
++    #[test]
++    #[ignore = "benchmark on local media"]
++    fn bench_reshoot_conversion() {
++        let var = |name: &str| PathBuf::from(std::env::var(name).expect(name));
++        let frames = var("SPLATSTUDIO_BENCH_FRAMES");
++        let model = var("SPLATSTUDIO_BENCH_MODEL");
++        let out = var("SPLATSTUDIO_BENCH_OUT");
++        let poses = read_poses(&model).unwrap();
++        let records: Vec<_> = poses
++            .iter()
++            .enumerate()
++            .map(|(i, p)| crate::pipeline::reshoot::PanoramaFrameRecord {
++                prepared_name: p.name.clone(),
++                batch_id: "bench".into(),
++                source_name: p.name.clone(),
++                source_sha256: String::new(),
++                orientation: None,
++                source_index: i as u64,
++                timestamp_seconds: Some(i as f64),
++                pts: Some(i as i64),
++            })
++            .collect();
++        let token = tokio_util::sync::CancellationToken::new();
++        let started = std::time::Instant::now();
++        prepare_reshoot_training_cache_for_policy(
++            &frames, &model, &out, &records, Quality::High, true, &token, |_| {},
++        )
++        .unwrap();
++        let seconds = started.elapsed().as_secs_f64();
++        eprintln!(
++            "BENCH frames={} faces={} seconds={seconds:.2} faces_per_min={:.1}",
++            poses.len(),
++            poses.len() * 6,
++            poses.len() as f64 * 6. * 60. / seconds
++        );
++    }
++
+     #[test]
+     fn training_cache_above_twenty_gib_keeps_decode_and_count_guards() {
+         // Former face-cache estimate: 1000 * 6 * 1024^2 * 6 > 20 GiB.

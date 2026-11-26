@@ -1,0 +1,690 @@
+diff --git a/src-tauri/src/engines/brush.rs b/src-tauri/src/engines/brush.rs
+index 14ee73b..d7a0508 100644
+--- a/src-tauri/src/engines/brush.rs
++++ b/src-tauri/src/engines/brush.rs
+@@ -360,7 +360,12 @@ fn train_args(
+     }
+     args.extend([
+         OsString::from("--export-every"),
+-        preset.total_steps.to_string().into(),
++        // STAB-02: intermediate exports feed resumable checkpoints; the last
++        // interval always coincides with the final export.
++        super::brush_checkpoint::interval(preset.total_steps)
++            .unwrap_or(preset.total_steps)
++            .to_string()
++            .into(),
+         OsString::from("--export-path"),
+         output_directory.into(),
+         OsString::from("--export-name"),
+@@ -465,6 +470,34 @@ pub async fn train(
+             .flat_map(|(key, value)| [OsString::from(key), OsString::from(value)]),
+         );
+     }
++    let total_steps = options.preset.total_steps;
++    let checkpoint_plan = super::brush_checkpoint::interval(total_steps)
++        .and_then(|_| super::brush_checkpoint::fingerprint(&args, dataset).ok());
++    if let Some(plan) = &checkpoint_plan {
++        if let Some((start, checkpoint)) =
++            super::brush_checkpoint::latest(output_directory, plan, total_steps)
++        {
++            match super::brush_checkpoint::resume_dataset(output_directory, dataset, &checkpoint) {
++                Ok(shadow) => {
++                    tracing::info!("Resuming Brush training from checkpoint at iteration {start}");
++                    super::brush_checkpoint::resume_args(&mut args, start, total_steps, &shadow);
++                }
++                Err(error) => {
++                    tracing::warn!(
++                        "Brush checkpoint could not be prepared, training from step 0: {error}"
++                    )
++                }
++            }
++        }
++    }
++    let recorder = checkpoint_plan.map(|plan| {
++        std::sync::Arc::new(super::brush_checkpoint::Recorder::new(
++            output_directory,
++            plan,
++            total_steps,
++        ))
++    });
++    let live_recorder = recorder.clone();
+     let last_splat_count = std::sync::Arc::new(std::sync::Mutex::new(None));
+     let evidence = std::sync::Arc::new(std::sync::Mutex::new(
+         crate::failure::EngineFailureEvidence::brush_training(options.preset.total_steps as u64),
+@@ -489,6 +522,9 @@ pub async fn train(
+             if let Some(count) = crate::pipeline::runtime::brush_splat_count(line) {
+                 *counts.lock().unwrap_or_else(|p| p.into_inner()) = Some(count);
+             }
++            if let Some(recorder) = &live_recorder {
++                recorder.observe(line);
++            }
+             if let Some(name) = observed_wgpu_device(line) {
+                 *live_device.lock().unwrap_or_else(|p| p.into_inner()) = Some(name.clone());
+                 if let Some(expected) = expected_device.as_deref() {
+@@ -517,6 +553,9 @@ pub async fn train(
+             &environment,
+         )
+         .await;
++    if let Some(recorder) = &recorder {
++        recorder.finish();
++    }
+     if let Some(observed) = device_mismatch
+         .lock()
+         .unwrap_or_else(|p| p.into_inner())
+@@ -551,18 +590,24 @@ pub async fn train(
+         }
+     }
+     let evidence = evidence.lock().unwrap_or_else(|p| p.into_inner());
+-    resolve_train_output(&output, candidate, alternate, &evidence).map_err(|mut error| {
+-        if let SplatError::EngineProcess(failure) = &mut error {
+-            **failure = crate::failure::EngineProcessFailure::from_output_with_evidence(
+-                crate::pipeline::PipelineEngine::Brush,
+-                "train",
+-                &output,
+-                &evidence,
+-            );
+-            failure.last_splat_count = *last_splat_count.lock().unwrap_or_else(|p| p.into_inner());
+-        }
+-        error
+-    })
++    let resolved =
++        resolve_train_output(&output, candidate, alternate, &evidence).map_err(|mut error| {
++            if let SplatError::EngineProcess(failure) = &mut error {
++                **failure = crate::failure::EngineProcessFailure::from_output_with_evidence(
++                    crate::pipeline::PipelineEngine::Brush,
++                    "train",
++                    &output,
++                    &evidence,
++                );
++                failure.last_splat_count =
++                    *last_splat_count.lock().unwrap_or_else(|p| p.into_inner());
++            }
++            error
++        });
++    if resolved.is_ok() {
++        super::brush_checkpoint::clear(output_directory);
++    }
++    resolved
+ }
+ 
+ fn resolve_train_output(
+diff --git a/src-tauri/src/engines/brush_checkpoint.rs b/src-tauri/src/engines/brush_checkpoint.rs
+new file mode 100644
+index 0000000..d55dffa
+--- /dev/null
++++ b/src-tauri/src/engines/brush_checkpoint.rs
+@@ -0,0 +1,564 @@
++//! STAB-02: durable Brush training checkpoints and warm resume.
++//!
++//! Brush keeps exporting to the single `final.ply.tmp` candidate that the rest
++//! of the pipeline already validates. When the plan allows it, exports happen
++//! every `total / PERIODS` steps; each completed intermediate export is copied
++//! into `checkpoints/` together with a manifest that binds it to the exact
++//! training arguments and dataset. A later invocation with an identical plan
++//! resumes from the newest complete checkpoint through Brush's own `init.ply`
++//! override and `--start-iter`. Anything that does not match exactly starts
++//! from step zero, as before. Optimizer moments are not part of a PLY, so a
++//! resumed run is close to, not bit-identical with, an uninterrupted one.
++
++use sha2::{Digest, Sha256};
++use std::ffi::OsString;
++use std::io::{BufRead, BufReader, Read};
++use std::path::{Path, PathBuf};
++use std::sync::Mutex;
++
++pub(crate) const DIRECTORY: &str = "checkpoints";
++pub(crate) const RESUME_DATASET: &str = "resume-dataset";
++const MANIFEST: &str = "checkpoint.json";
++const PERIODS: usize = 5;
++const MIN_INTERVAL: usize = 1_000;
++const FORMAT: u32 = 1;
++const CONTENT_HASH_LIMIT: u64 = 16 * 1024 * 1024;
++
++/// Steps between checkpoints, or `None` when the plan keeps a single final
++/// export (short runs, or totals that the period does not divide exactly so
++/// the final export would not coincide with an interval).
++pub(crate) fn interval(total: usize) -> Option<usize> {
++    (total.is_multiple_of(PERIODS) && total / PERIODS >= MIN_INTERVAL).then_some(total / PERIODS)
++}
++
++/// Parses Brush's `Export succeeded in 0.08s: iteration 8000, final.ply.tmp`.
++pub(crate) fn export_succeeded_iteration(line: &str) -> Option<usize> {
++    let rest = line.split_once("Export succeeded in ")?.1;
++    let rest = rest.split_once(": iteration ")?.1;
++    let (iteration, destination) = rest.split_once(", ")?;
++    if !destination.trim_end().starts_with("final.ply.tmp") {
++        return None;
++    }
++    if iteration.is_empty() || !iteration.bytes().all(|b| b.is_ascii_digit()) {
++        return None;
++    }
++    iteration.parse().ok()
++}
++
++/// Identity of one training plan: every argument except the dataset path
++/// (the last argument) plus the dataset's file names, sizes and the content
++/// of its small metadata files.
++pub(crate) fn fingerprint(args: &[OsString], dataset: &Path) -> std::io::Result<String> {
++    let mut hash = Sha256::new();
++    hash.update(b"splatvr-brush-checkpoint\0");
++    hash.update(FORMAT.to_le_bytes());
++    for arg in &args[..args.len().saturating_sub(1)] {
++        hash.update(arg.to_string_lossy().as_bytes());
++        hash.update([0]);
++    }
++    hash_tree(&mut hash, dataset, dataset)?;
++    Ok(format!("{:x}", hash.finalize()))
++}
++
++fn sorted_entries(directory: &Path) -> std::io::Result<Vec<std::fs::DirEntry>> {
++    let mut entries = std::fs::read_dir(directory)?.collect::<std::io::Result<Vec<_>>>()?;
++    entries.sort_by_key(|entry| entry.file_name());
++    Ok(entries)
++}
++
++fn hash_tree(hash: &mut Sha256, root: &Path, directory: &Path) -> std::io::Result<()> {
++    for entry in sorted_entries(directory)? {
++        let path = entry.path();
++        let kind = entry.file_type()?;
++        let relative = path.strip_prefix(root).unwrap_or(&path);
++        hash.update(relative.to_string_lossy().as_bytes());
++        hash.update([0]);
++        if kind.is_dir() {
++            hash_tree(hash, root, &path)?;
++        } else {
++            let length = entry.metadata()?.len();
++            hash.update(length.to_le_bytes());
++            let media = relative
++                .components()
++                .next()
++                .is_some_and(|c| matches!(c.as_os_str().to_str(), Some("images" | "masks")));
++            if !media && length <= CONTENT_HASH_LIMIT {
++                hash.update(std::fs::read(&path)?);
++            }
++        }
++    }
++    Ok(())
++}
++
++/// True when the file is a binary PLY whose length is exactly what its
++/// header declares, i.e. the export was written completely.
++pub(crate) fn complete_ply(path: &Path) -> bool {
++    fn scalar(kind: &str) -> Option<u64> {
++        Some(match kind {
++            "char" | "uchar" | "int8" | "uint8" => 1,
++            "short" | "ushort" | "int16" | "uint16" => 2,
++            "int" | "uint" | "float" | "int32" | "uint32" | "float32" => 4,
++            "double" | "float64" => 8,
++            _ => return None,
++        })
++    }
++    let inspect = || -> Option<bool> {
++        let file = std::fs::File::open(path).ok()?;
++        let length = file.metadata().ok()?.len();
++        let mut reader = BufReader::new(file.take(1024 * 1024));
++        let mut header = 0u64;
++        let mut body = 0u64;
++        let mut count = 0u64;
++        let mut line = String::new();
++        let mut first = true;
++        loop {
++            line.clear();
++            let read = reader.read_line(&mut line).ok()?;
++            if read == 0 {
++                return Some(false);
++            }
++            header += read as u64;
++            let words: Vec<&str> = line.split_whitespace().collect();
++            if first {
++                if words != ["ply"] {
++                    return Some(false);
++                }
++                first = false;
++                continue;
++            }
++            match words.as_slice() {
++                ["format", "binary_little_endian", _] => {}
++                ["format", ..] => return Some(false),
++                ["element", _, n] => count = n.parse().ok()?,
++                ["property", "list", ..] => return Some(false),
++                ["property", kind, _] => {
++                    body = body.checked_add(count.checked_mul(scalar(kind)?)?)?
++                }
++                ["end_header"] => break,
++                _ => {}
++            }
++        }
++        Some(body > 0 && header.checked_add(body)? == length)
++    };
++    inspect().unwrap_or(false)
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++struct Manifest {
++    format: u32,
++    fingerprint: String,
++    iteration: usize,
++    total: usize,
++    file: String,
++}
++
++fn step_name(iteration: usize) -> String {
++    format!("step-{iteration}.ply")
++}
++
++/// Copies one completed intermediate export into the checkpoint directory and
++/// makes it the current checkpoint. Only engine-owned files are touched.
++pub(crate) fn record(
++    output_directory: &Path,
++    fingerprint: &str,
++    iteration: usize,
++    total: usize,
++) -> std::io::Result<()> {
++    let directory = output_directory.join(DIRECTORY);
++    std::fs::create_dir_all(&directory)?;
++    let name = step_name(iteration);
++    let part = directory.join(format!("{name}.part"));
++    std::fs::copy(output_directory.join("final.ply.tmp"), &part)?;
++    if !complete_ply(&part) {
++        let _ = std::fs::remove_file(&part);
++        return Err(std::io::Error::other("incomplete Brush export"));
++    }
++    std::fs::rename(&part, directory.join(&name))?;
++    let manifest = Manifest {
++        format: FORMAT,
++        fingerprint: fingerprint.into(),
++        iteration,
++        total,
++        file: name.clone(),
++    };
++    let staged = directory.join(format!("{MANIFEST}.part"));
++    std::fs::write(&staged, serde_json::to_vec_pretty(&manifest)?)?;
++    std::fs::rename(&staged, directory.join(MANIFEST))?;
++    for entry in std::fs::read_dir(&directory)?.flatten() {
++        let other = entry.file_name().to_string_lossy().into_owned();
++        if other.starts_with("step-") && other != name {
++            let _ = std::fs::remove_file(entry.path());
++        }
++    }
++    Ok(())
++}
++
++/// The newest checkpoint that belongs to exactly this plan.
++pub(crate) fn latest(
++    output_directory: &Path,
++    fingerprint: &str,
++    total: usize,
++) -> Option<(usize, PathBuf)> {
++    let directory = output_directory.join(DIRECTORY);
++    let manifest: Manifest =
++        serde_json::from_slice(&std::fs::read(directory.join(MANIFEST)).ok()?).ok()?;
++    let plain =
++        !manifest.file.contains(['/', '\\']) && manifest.file == step_name(manifest.iteration);
++    let path = directory.join(&manifest.file);
++    (manifest.format == FORMAT
++        && manifest.fingerprint == fingerprint
++        && manifest.total == total
++        && manifest.iteration > 0
++        && manifest.iteration < total
++        && plain
++        && complete_ply(&path))
++    .then_some((manifest.iteration, path))
++}
++
++fn link_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
++    if std::fs::hard_link(from, to).is_err() {
++        std::fs::copy(from, to)?;
++    }
++    Ok(())
++}
++
++fn mirror(from: &Path, to: &Path, root: bool) -> std::io::Result<()> {
++    std::fs::create_dir_all(to)?;
++    for entry in sorted_entries(from)? {
++        let name = entry.file_name();
++        if root && name == "init.ply" {
++            continue;
++        }
++        let kind = entry.file_type()?;
++        if kind.is_dir() {
++            mirror(&entry.path(), &to.join(&name), false)?;
++        } else if kind.is_file() {
++            link_or_copy(&entry.path(), &to.join(&name))?;
++        }
++    }
++    Ok(())
++}
++
++/// Builds `resume-dataset/`: the original dataset (hard links where possible)
++/// with the checkpoint as Brush's `init.ply` override.
++pub(crate) fn resume_dataset(
++    output_directory: &Path,
++    dataset: &Path,
++    checkpoint: &Path,
++) -> std::io::Result<PathBuf> {
++    let shadow = output_directory.join(RESUME_DATASET);
++    match std::fs::remove_dir_all(&shadow) {
++        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
++        _ => {}
++    }
++    mirror(dataset, &shadow, true)?;
++    link_or_copy(checkpoint, &shadow.join("init.ply"))?;
++    Ok(shadow)
++}
++
++/// Removes engine-owned checkpoint state once the final export is accepted.
++pub(crate) fn clear(output_directory: &Path) {
++    for name in [DIRECTORY, RESUME_DATASET] {
++        let _ = std::fs::remove_dir_all(output_directory.join(name));
++    }
++}
++
++/// Brush's CLI defaults for the mean learning-rate schedule.
++const LR_MEAN: f64 = 2e-5;
++const LR_MEAN_END: f64 = 2e-7;
++
++fn arg_value(args: &[OsString], key: &str) -> Option<f64> {
++    let index = args.iter().rposition(|arg| arg == key)?;
++    args.get(index + 1)?.to_str()?.parse().ok()
++}
++
++fn set_arg(args: &mut Vec<OsString>, key: &str, value: String) {
++    if let Some(index) = args.iter().rposition(|arg| arg == key) {
++        if index + 1 < args.len() {
++            args[index + 1] = value.into();
++            return;
++        }
++    }
++    args.splice(0..0, [OsString::from(key), value.into()]);
++}
++
++/// Inserts the resume arguments: `--start-iter`, the shadow dataset and a mean
++/// learning-rate schedule that continues where the checkpoint left off.
++///
++/// Brush restarts its internal step counter at zero on every launch and decays
++/// the mean learning rate as `lr * d^(k-1)` with `d = (end / lr)^(1 / total)`.
++/// Starting at `lr * d^start` and ending at `lr * d^(start + total)` keeps the
++/// same `d`, so step `k` after resuming gets exactly the original rate of
++/// iteration `start + k - 1` instead of jumping back to the initial rate.
++pub(crate) fn resume_args(args: &mut Vec<OsString>, start: usize, total: usize, shadow: &Path) {
++    let lr = arg_value(args, "--lr-mean").unwrap_or(LR_MEAN);
++    let end = arg_value(args, "--lr-mean-end").unwrap_or(LR_MEAN_END);
++    if lr > 0.0 && end > 0.0 && total > 0 {
++        let decay = (end / lr).powf(1.0 / total as f64);
++        set_arg(
++            args,
++            "--lr-mean",
++            (lr * decay.powf(start as f64)).to_string(),
++        );
++        set_arg(
++            args,
++            "--lr-mean-end",
++            (lr * decay.powf((start + total) as f64)).to_string(),
++        );
++    }
++    if let Some(last) = args.last_mut() {
++        *last = shadow.as_os_str().to_owned();
++    }
++    args.splice(
++        0..0,
++        [OsString::from("--start-iter"), start.to_string().into()],
++    );
++}
++
++/// Copies intermediate exports in the background so log reading never waits
++/// on a multi-gigabyte copy. Failures only cost resumability, never training.
++pub(crate) struct Recorder {
++    output_directory: PathBuf,
++    fingerprint: String,
++    total: usize,
++    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
++}
++
++impl Recorder {
++    pub(crate) fn new(output_directory: &Path, fingerprint: String, total: usize) -> Self {
++        Self {
++            output_directory: output_directory.into(),
++            fingerprint,
++            total,
++            worker: Mutex::new(None),
++        }
++    }
++
++    pub(crate) fn observe(&self, line: &str) {
++        let Some(iteration) = export_succeeded_iteration(line) else {
++            return;
++        };
++        if iteration == 0 || iteration >= self.total {
++            return;
++        }
++        let mut worker = self.worker.lock().unwrap_or_else(|p| p.into_inner());
++        if let Some(previous) = worker.take() {
++            let _ = previous.join();
++        }
++        let (directory, fingerprint, total) = (
++            self.output_directory.clone(),
++            self.fingerprint.clone(),
++            self.total,
++        );
++        *worker = Some(std::thread::spawn(move || {
++            if let Err(error) = record(&directory, &fingerprint, iteration, total) {
++                tracing::warn!("Brush checkpoint at iteration {iteration} was not kept: {error}");
++            }
++        }));
++    }
++
++    pub(crate) fn finish(&self) {
++        if let Some(worker) = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take() {
++            let _ = worker.join();
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn ply(path: &Path, vertices: u64, truncate: u64) {
++        let header = format!(
++            "ply\nformat binary_little_endian 1.0\nelement vertex {vertices}\nproperty float x\nproperty float y\nproperty float z\nproperty uchar a\nend_header\n"
++        );
++        let mut bytes = header.into_bytes();
++        bytes.extend(std::iter::repeat_n(
++            7u8,
++            (vertices * 13 - truncate) as usize,
++        ));
++        std::fs::write(path, bytes).unwrap();
++    }
++
++    fn dataset(root: &Path) -> PathBuf {
++        let dataset = root.join("dataset");
++        std::fs::create_dir_all(dataset.join("images")).unwrap();
++        std::fs::create_dir_all(dataset.join("sparse/0")).unwrap();
++        std::fs::write(dataset.join("images/a.png"), b"image-a").unwrap();
++        std::fs::write(dataset.join("sparse/0/cameras.txt"), b"camera").unwrap();
++        dataset
++    }
++
++    #[test]
++    fn interval_only_when_the_final_export_lands_on_a_period() {
++        assert_eq!(interval(45_000), Some(9_000));
++        assert_eq!(interval(8_000), Some(1_600));
++        assert_eq!(interval(3_000), None);
++        assert_eq!(interval(45_001), None);
++    }
++
++    #[test]
++    fn parses_only_successful_candidate_exports() {
++        let line = "[2026-11-26T12:43:58Z INFO  brush_process::train_stream] Export succeeded in 0.077s: iteration 8000, final.ply.tmp";
++        assert_eq!(export_succeeded_iteration(line), Some(8_000));
++        assert_eq!(
++            export_succeeded_iteration("Export started: iteration 8000, final.ply.tmp"),
++            None
++        );
++        assert_eq!(
++            export_succeeded_iteration("Export succeeded in 1s: iteration 9, eval.ply"),
++            None
++        );
++        assert_eq!(
++            export_succeeded_iteration("Export succeeded in 1s: iteration x9, final.ply.tmp"),
++            None
++        );
++    }
++
++    #[test]
++    fn ply_completeness_follows_the_header() {
++        let root = tempfile::tempdir().unwrap();
++        let path = root.path().join("a.ply");
++        ply(&path, 10, 0);
++        assert!(complete_ply(&path));
++        ply(&path, 10, 3);
++        assert!(!complete_ply(&path));
++        std::fs::write(
++            &path,
++            b"ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nend_header\n1\n",
++        )
++        .unwrap();
++        assert!(!complete_ply(&path));
++        assert!(!complete_ply(&root.path().join("missing.ply")));
++    }
++
++    #[test]
++    fn fingerprint_binds_arguments_and_dataset_but_not_dataset_location() {
++        let root = tempfile::tempdir().unwrap();
++        let data = dataset(root.path());
++        let args = |d: &Path| {
++            vec![
++                OsString::from("--total-train-iters"),
++                "8000".into(),
++                d.into(),
++            ]
++        };
++        let base = fingerprint(&args(&data), &data).unwrap();
++        let moved = root.path().join("moved");
++        std::fs::rename(&data, &moved).unwrap();
++        assert_eq!(fingerprint(&args(&moved), &moved).unwrap(), base);
++        let other = vec![
++            OsString::from("--total-train-iters"),
++            "9000".into(),
++            moved.clone().into(),
++        ];
++        assert_ne!(fingerprint(&other, &moved).unwrap(), base);
++        std::fs::write(moved.join("sparse/0/cameras.txt"), b"camerb").unwrap();
++        assert_ne!(fingerprint(&args(&moved), &moved).unwrap(), base);
++    }
++
++    #[test]
++    fn records_latest_checkpoint_and_resumes_only_the_same_plan() {
++        let root = tempfile::tempdir().unwrap();
++        let output = root.path().join("brush");
++        std::fs::create_dir_all(&output).unwrap();
++        ply(&output.join("final.ply.tmp"), 4, 0);
++        record(&output, "plan", 1_600, 8_000).unwrap();
++        ply(&output.join("final.ply.tmp"), 6, 0);
++        record(&output, "plan", 3_200, 8_000).unwrap();
++        let (iteration, path) = latest(&output, "plan", 8_000).unwrap();
++        assert_eq!(iteration, 3_200);
++        assert!(!output.join(DIRECTORY).join("step-1600.ply").exists());
++        assert!(complete_ply(&path));
++        assert_eq!(latest(&output, "other", 8_000), None);
++        assert_eq!(latest(&output, "plan", 9_000), None);
++        ply(&path, 6, 1);
++        assert_eq!(latest(&output, "plan", 8_000), None);
++    }
++
++    #[test]
++    fn incomplete_export_is_not_recorded() {
++        let root = tempfile::tempdir().unwrap();
++        ply(&root.path().join("final.ply.tmp"), 4, 2);
++        assert!(record(root.path(), "plan", 1_600, 8_000).is_err());
++        assert_eq!(latest(root.path(), "plan", 8_000), None);
++    }
++
++    #[test]
++    fn resume_dataset_mirrors_inputs_and_overrides_init() {
++        let root = tempfile::tempdir().unwrap();
++        let data = dataset(root.path());
++        std::fs::write(data.join("init.ply"), b"original").unwrap();
++        let output = root.path().join("brush");
++        std::fs::create_dir_all(&output).unwrap();
++        let checkpoint = output.join("cp.ply");
++        ply(&checkpoint, 3, 0);
++        let shadow = resume_dataset(&output, &data, &checkpoint).unwrap();
++        assert_eq!(
++            std::fs::read(shadow.join("images/a.png")).unwrap(),
++            b"image-a"
++        );
++        assert_eq!(
++            std::fs::read(shadow.join("sparse/0/cameras.txt")).unwrap(),
++            b"camera"
++        );
++        assert_eq!(
++            std::fs::read(shadow.join("init.ply")).unwrap(),
++            std::fs::read(&checkpoint).unwrap()
++        );
++        assert_eq!(std::fs::read(data.join("init.ply")).unwrap(), b"original");
++        // Rebuilding replaces a stale shadow instead of failing.
++        resume_dataset(&output, &data, &checkpoint).unwrap();
++        clear(&output);
++        assert!(!shadow.exists());
++        assert!(data.join("images/a.png").is_file());
++    }
++
++    #[test]
++    fn resume_args_prepend_start_and_swap_dataset() {
++        let mut args = vec![
++            OsString::from("--total-train-iters"),
++            "8000".into(),
++            "dataset".into(),
++        ];
++        resume_args(&mut args, 3_200, 8_000, Path::new("shadow"));
++        assert_eq!(&args[..2], &["--start-iter", "3200"].map(OsString::from));
++        assert_eq!(args.last(), Some(&OsString::from("shadow")));
++        assert_eq!(args.iter().filter(|a| *a == "--lr-mean").count(), 1);
++    }
++
++    #[test]
++    fn resumed_mean_learning_rate_continues_the_original_schedule() {
++        // Brush: lr(k) = start * d^(k-1), d = (end / start)^(1 / total), k from 1 per launch.
++        let brush = |start: f64, end: f64, total: usize, k: usize| {
++            start * (end / start).powf(1.0 / total as f64).powi(k as i32 - 1)
++        };
++        let total = 8_000;
++        for warm in [false, true] {
++            let mut args = vec![OsString::from("--total-train-iters"), "8000".into()];
++            let (lr, end) = if warm { (5e-6, 5e-8) } else { (2e-5, 2e-7) };
++            if warm {
++                args.splice(
++                    0..0,
++                    ["--lr-mean", "5e-6", "--lr-mean-end", "5e-8"].map(OsString::from),
++                );
++            }
++            args.push("dataset".into());
++            resume_args(&mut args, 3_200, total, Path::new("shadow"));
++            assert_eq!(args.iter().filter(|a| *a == "--lr-mean").count(), 1);
++            assert_eq!(args.iter().filter(|a| *a == "--lr-mean-end").count(), 1);
++            let (resumed, resumed_end) = (
++                arg_value(&args, "--lr-mean").unwrap(),
++                arg_value(&args, "--lr-mean-end").unwrap(),
++            );
++            for k in [1, 100, 4_800] {
++                let continued = brush(resumed, resumed_end, total, k);
++                let original = brush(lr, end, total, 3_200 + k);
++                assert!(
++                    (continued / original - 1.0).abs() < 1e-9,
++                    "k={k} warm={warm}"
++                );
++            }
++        }
++    }
++}
+diff --git a/src-tauri/src/engines/mod.rs b/src-tauri/src/engines/mod.rs
+index 4240b53..1bd432c 100644
+--- a/src-tauri/src/engines/mod.rs
++++ b/src-tauri/src/engines/mod.rs
+@@ -1,4 +1,5 @@
+ pub mod brush;
++pub(crate) mod brush_checkpoint;
+ pub mod colmap;
+ pub mod colmap_ba;
+ pub mod ffmpeg;

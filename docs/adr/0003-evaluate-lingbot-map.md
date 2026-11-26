@@ -2,6 +2,8 @@
 
 **Decision** Keep OOOSplat/COLMAP as the primary pipeline. Track LingBot-Map as an experimental backend and keep it outside the application and installer. Revisit a hybrid path after the acceptance gates below. [Standalone benchmark and reproduction](../LINGBOT-MAP-EVIDENCE.md)
 
+**Update 2026-11-26** [ADR 0008](0008-lingbot-map-optional-backend.md) adds LingBot-Map as an optional, user-installed experimental backend. It downloads from the publisher and is never bundled, so it is unaffected by the redistribution gate. All other gates below remain open.
+
 ## Options
 
 | Option | Advantages | Constraints and decision |

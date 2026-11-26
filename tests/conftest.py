@@ -4,6 +4,14 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def isolated_local_app_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Keep recent projects, timing history and work roots out of the real profile."""
+    path = tmp_path / "localappdata"
+    monkeypatch.setenv("LOCALAPPDATA", str(path))
+    return path
+
+
 @pytest.fixture
 def video(tmp_path: Path) -> Path:
     path = tmp_path / "sample with spaces.mp4"

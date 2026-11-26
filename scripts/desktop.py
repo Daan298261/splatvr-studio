@@ -1,10 +1,12 @@
 """Offline Windows case workspace for the existing SplatVR pipeline."""
 
 import argparse
+import contextlib
 import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -12,12 +14,14 @@ from collections.abc import Callable
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from tkinter import filedialog, messagebox, ttk
+from typing import Any, cast
 
-from reconstruct import RunInterrupted, engine_tools, reconstruct
+from reconstruct import ContinueCheck, RunInterrupted, continue_check, engine_tools, reconstruct
 
+from splatvr_studio import dnd, lingbot
 from splatvr_studio.checkpoints import RESUMABLE, attempts, set_aside_work
 from splatvr_studio.local_files import local_path
-from splatvr_studio.native_process import RunControl
+from splatvr_studio.native_process import NativeHung, NativeStopped, RunControl, run_supervised
 from splatvr_studio.progress import (
     EtaTracker,
     duration,
@@ -27,9 +31,11 @@ from splatvr_studio.progress import (
     tail,
     timing_history_path,
 )
-from splatvr_studio.reconstruction import project_sources, supports_erp
+from splatvr_studio.reconstruction import clips_support_erp, project_sources, supports_erp
+from splatvr_studio.resources import ResourceMonitor, Snapshot
 from splatvr_studio.scene_package import export_package
-from splatvr_studio.sources import import_collection
+from splatvr_studio.sources import import_collection, revise_sources, source_inventory
+from splatvr_studio.workspace import RunSummary, last_run, recent, remember
 
 NAVY = "#062745"
 BLUE = "#004682"
@@ -46,6 +52,27 @@ PROJECTIONS = {
     "360° (stitched ERP)": "equirectangular",
 }
 PRESETS = {"Quick": "fast", "Balanced": "balanced", "Quality": "high"}
+# Reconstruction backends; a non-empty reason means the backend can't be chosen yet (ADR 0003).
+# LingBot-Map is optional: available once installed (ADR 0008), otherwise it offers the install.
+LINGBOT = "LingBot-Map (experimental) \u00b7 learned poses + Brush"
+LINGBOT_NOTE = (
+    "LingBot-Map (experimental, ADR 0008): learned camera poses and a predicted point cloud,"
+    " then Brush splats. Perspective video or photos, one source. Its poses have no SfM"
+    " evidence, so inspect the scene; OOOSplat stays the reference pipeline."
+)
+LINGBOT_INSTALL = (
+    "LingBot-Map is not installed yet. Download it now? This is a one-time download of about"
+    " 9 GB (PyTorch CUDA plus the 4.6 GB Apache-2.0 checkpoint, pinned by SHA-256) into your"
+    " local app data. Afterwards it runs fully offline. Nothing is sent anywhere."
+)
+BACKENDS = {
+    "OOOSplat \u00b7 COLMAP + Brush": "",
+    LINGBOT: "",
+    "Hybrid LingBot poses + Brush \u00b7 unavailable": (
+        "Hybrid needs LingBot-Map first, plus validated pose alignment against COLMAP"
+        " (ADR 0003). Until then OOOSplat makes both the point cloud and the splats."
+    ),
+}
 STAGES = {
     "Created": "Preparing input",
     "ProbingVideo": "Reading source metadata",
@@ -81,12 +108,24 @@ def progress_tail(log: Path) -> tuple[float, str] | None:
 
 
 class CaseWorkspace:
-    def __init__(self, root: tk.Tk, upstream: str, *, installed: bool = False) -> None:
+    def __init__(
+        self,
+        root: tk.Tk,
+        upstream: str,
+        *,
+        installed: bool = False,
+        build: str = "development",
+        monitor: ResourceMonitor | None = None,
+    ) -> None:
         self.root = root
+        self.monitor = monitor if monitor is not None else ResourceMonitor()
+        self.monitor_done = threading.Event()
+        self.resources = tk.StringVar(value="Measuring resource usage\u2026")
         self.installed = installed
-        root.title("SplatVR Studio")
-        root.geometry("1180x754")
-        root.minsize(958, 730)
+        self.build = build
+        root.title(f"SplatVR Studio {build}")
+        root.geometry("1180x830")
+        root.minsize(958, 760)
         root.configure(bg=SURFACE)
         root.protocol("WM_DELETE_WINDOW", self.close)
         style = ttk.Style(root)
@@ -134,10 +173,16 @@ class CaseWorkspace:
         self.preview = tk.BooleanVar(value=True)
         self.want_cloud = tk.BooleanVar(value=True)
         self.want_splats = tk.BooleanVar(value=True)
-        self.metadata = tk.StringVar(value="Select video clips from the same static scene.")
+        self.backend = tk.StringVar(value=next(iter(BACKENDS)))
+        self.backend_note = tk.StringVar(value="")
+        self.metadata = tk.StringVar(
+            value="Select video clips or photos from the same static scene."
+        )
         self.activity = tk.StringVar(value="Ready")
         self.active = tk.StringVar(value="No project loaded")
-        self.detail = tk.StringVar(value="Choose clips or open an existing SplatVR project.")
+        self.detail = tk.StringVar(
+            value="Choose videos or photos, or open an existing SplatVR project."
+        )
         self.result_text = tk.StringVar(value="Artifacts appear after a successful run.")
         self.timing = tk.StringVar(value="")
         self.tracker: EtaTracker | None = None
@@ -156,11 +201,42 @@ class CaseWorkspace:
         self.closing = False
         self.events: SimpleQueue[tuple[str, object]] = SimpleQueue()
         self.inputs: list[ttk.Widget] = []
+        self.project_title = tk.StringVar(value="No project loaded")
+        self.project_state = tk.StringVar(
+            value="Open an existing project, or start a new one from videos and photos."
+        )
+        self.start_banner = tk.StringVar()
+        self.drop_hint = tk.StringVar()
+        self.drop_enabled = False
+        self.recent_empty = tk.StringVar()
+        self.recent_rows: list[tuple[Path, RunSummary | None]] = []
+        self.last_unfinished: Path | None = None
+        self.summary: RunSummary | None = None
+        self.continue_result: ContinueCheck | None = None
+        self.continue_problems: tuple[str, ...] = ()
+        self.continue_token: object | None = None
+        self.auto_continue = False
+        self.view = "start"
         self.layout()
         self.source.trace_add("write", lambda *_: self.refresh_controls())
         self.destination.trace_add("write", lambda *_: self.refresh_controls())
         self.refresh_controls()
+        self.show_start()
         self.root.after(250, self.poll)
+        root.bind(
+            "<Destroy>", lambda event: self.monitor_done.set() if event.widget is root else None
+        )
+        self.monitor_state: dict[str, object] = {"folder": Path.home(), "busy": False}
+        threading.Thread(
+            target=watch_resources,
+            args=(self.monitor, self.events, self.monitor_done, self.monitor_state),
+            daemon=True,
+        ).start()
+        # UX-03: drag-and-drop through the bundled tkdnd (ADR 0006); Browse stays available.
+        self.drop_enabled = dnd.enable(root)
+        if self.drop_enabled:
+            dnd.register(root, self.on_drop)
+            self.drop_hint.set("Tip: drop videos, photos or photo folders onto this window.")
 
     def field(
         self, parent: tk.Widget, label: str, value: tk.StringVar, browse: Callable[[], None]
@@ -180,16 +256,47 @@ class CaseWorkspace:
         tk.Label(header, text="SplatVR Studio", bg=NAVY, fg=PAPER, font=(FONT, 23, "bold")).pack(
             side="left", padx=26, pady=9
         )
+        badges = tk.Frame(header, bg=NAVY)
+        badges.pack(side="right", padx=26)
         tk.Label(
-            header, text="LOCAL PROCESSING", bg=NAVY, fg="#a9cce9", font=(FONT, 10, "bold")
-        ).pack(side="right", padx=26)
+            badges,
+            text=f"LOCAL PROCESSING  \u00b7  {self.build.upper()}",
+            bg=NAVY,
+            fg="#a9cce9",
+            font=(FONT, 10, "bold"),
+        ).pack(anchor="e")
+        self.resource_label = tk.Label(
+            badges, textvariable=self.resources, bg=NAVY, fg="#a9cce9", font=(FONT, 9)
+        )
+        self.resource_label.pack(anchor="e")
         tk.Frame(self.root, bg="#2b76aa", height=3).pack(fill="x")
         page = tk.Frame(self.root, bg=SURFACE)
         page.pack(fill="both", expand=True, padx=24, pady=14)
-        tk.Label(page, text="Case workspace", bg=SURFACE, fg=INK, font=(FONT, 22, "bold")).pack(
-            anchor="w"
-        )
-        body = tk.Frame(page, bg=SURFACE)
+        self.start_view = tk.Frame(page, bg=SURFACE)
+        self.layout_start(self.start_view)
+        self.work_view = tk.Frame(page, bg=SURFACE)
+        bar = tk.Frame(self.work_view, bg=SURFACE)
+        bar.pack(fill="x")
+        titles = tk.Frame(bar, bg=SURFACE)
+        titles.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            titles, textvariable=self.project_title, bg=SURFACE, fg=INK, font=(FONT, 20, "bold")
+        ).pack(anchor="w")
+        tk.Label(
+            titles,
+            textvariable=self.project_state,
+            bg=SURFACE,
+            fg=MUTED,
+            font=(FONT, 10),
+            justify="left",
+            wraplength=820,
+        ).pack(anchor="w")
+        self.switch_button = ttk.Button(bar, text="Projects\u2026", command=self.show_start)
+        self.switch_button.pack(side="right", anchor="n")
+        self.sources_button = ttk.Button(bar, text="Sources\u2026", command=self.show_sources)
+        self.sources_button.pack(side="right", anchor="n", padx=(0, 7))
+        self.sources_window: tk.Toplevel | None = None
+        body = tk.Frame(self.work_view, bg=SURFACE)
         body.pack(fill="both", expand=True, pady=(11, 0))
         body.columnconfigure(0, weight=3, uniform="workspace")
         body.columnconfigure(1, weight=2, uniform="workspace")
@@ -210,9 +317,6 @@ class CaseWorkspace:
         recursive.pack(side="left", padx=(10, 0))
         self.inputs.extend((folder_button, recursive))
         self.field(form, "Project folder", self.destination, self.choose_destination)
-        open_button = ttk.Button(form, text="Open existing project…", command=self.choose_project)
-        open_button.pack(side="left")
-        self.inputs.append(open_button)
         self.import_button = ttk.Button(form, text="Import sources", command=self.import_source)
         self.import_button.pack(side="right")
         tk.Label(
@@ -292,6 +396,28 @@ class CaseWorkspace:
             )
             option.pack(side="left", padx=(0, 12))
             self.inputs.append(option)
+        self.backend_box = ttk.Combobox(
+            export_choices,
+            textvariable=self.backend,
+            values=tuple(BACKENDS),
+            state="readonly",
+            width=34,
+        )
+        self.backend_box.pack(side="right")
+        self.backend_box.bind("<<ComboboxSelected>>", lambda _: self.choose_backend())
+        self.inputs.append(self.backend_box)
+        tk.Label(export_choices, text="Backend", bg=PAPER, fg=INK, font=(FONT, 10, "bold")).pack(
+            side="right", padx=(0, 6)
+        )
+        tk.Label(
+            fields,
+            textvariable=self.backend_note,
+            bg=PAPER,
+            fg=MUTED,
+            font=(FONT, 9),
+            justify="left",
+            wraplength=560,
+        ).pack(anchor="w", pady=(0, 6))
         self.preview_check = ttk.Checkbutton(
             fields, text="Include offline preview", variable=self.preview
         )
@@ -300,7 +426,7 @@ class CaseWorkspace:
             fields, text="Run reconstruction", style="Primary.TButton", command=self.run
         )
         self.run_button.pack(side="right")
-        self.resume_button = ttk.Button(fields, text="Resume", command=self.resume)
+        self.resume_button = ttk.Button(fields, text="Continue run", command=self.resume)
         self.resume_button.pack(side="right", padx=(0, 7))
 
         activity = section(right, "Run activity")
@@ -369,6 +495,267 @@ class CaseWorkspace:
         label.pack(fill="x", padx=20, pady=(0, 12))
         label.bind("<Configure>", lambda event: label.configure(wraplength=max(1, event.width - 4)))
 
+    def layout_start(self, view: tk.Frame) -> None:
+        tk.Label(view, text="Start", bg=SURFACE, fg=INK, font=(FONT, 22, "bold")).pack(anchor="w")
+        tk.Label(
+            view,
+            text="Open a project you already made, or create a new one from videos and photos.",
+            bg=SURFACE,
+            fg=MUTED,
+            font=(FONT, 10),
+        ).pack(anchor="w", pady=(2, 12))
+        self.continue_card = section(view, "Continue where you left off")
+        tk.Label(
+            self.continue_card,
+            textvariable=self.start_banner,
+            bg=PAPER,
+            fg=INK,
+            font=(FONT, 11),
+            justify="left",
+            wraplength=980,
+        ).pack(anchor="w", padx=20)
+        row = tk.Frame(self.continue_card, bg=PAPER)
+        row.pack(anchor="w", padx=20, pady=(8, 14))
+        self.start_continue_button = ttk.Button(
+            row, text="Continue run", style="Primary.TButton", command=self.continue_recent
+        )
+        self.start_continue_button.pack(side="left", padx=(0, 7))
+        self.start_open_last_button = ttk.Button(
+            row,
+            text="Open project",
+            command=self.open_last_unfinished,
+        )
+        self.start_open_last_button.pack(side="left")
+        self.projects_card = section(view, "Projects")
+        self.projects_card.pack(fill="both", expand=True)
+        choices = tk.Frame(self.projects_card, bg=PAPER)
+        choices.pack(anchor="w", padx=20, pady=(0, 12))
+        self.open_button = ttk.Button(
+            choices,
+            text="Open existing project\u2026",
+            style="Primary.TButton",
+            command=self.choose_project,
+        )
+        self.open_button.pack(side="left", padx=(0, 7))
+        self.new_button = ttk.Button(
+            choices, text="New project from sources\u2026", command=self.new_project
+        )
+        self.new_button.pack(side="left")
+        tk.Label(
+            self.projects_card, textvariable=self.drop_hint, bg=PAPER, fg=MUTED, font=(FONT, 9)
+        ).pack(anchor="w", padx=20)
+        tk.Label(
+            self.projects_card,
+            text="Recent projects",
+            bg=PAPER,
+            fg=INK,
+            font=(FONT, 10, "bold"),
+        ).pack(anchor="w", padx=20)
+        tk.Label(
+            self.projects_card, textvariable=self.recent_empty, bg=PAPER, fg=MUTED, font=(FONT, 10)
+        ).pack(anchor="w", padx=20)
+        columns = ("project", "run", "folder")
+        self.recent_table = ttk.Treeview(
+            self.projects_card, columns=columns, show="headings", height=8, selectmode="browse"
+        )
+        for column, title, width in zip(
+            columns, ("Project", "Last run", "Folder"), (200, 360, 420), strict=True
+        ):
+            self.recent_table.heading(column, text=title)
+            self.recent_table.column(column, width=width)
+        self.recent_table.pack(fill="both", expand=True, padx=20, pady=(4, 8))
+        self.recent_table.bind("<Double-1>", lambda _event: self.open_selected())
+        self.recent_table.bind("<Return>", lambda _event: self.open_selected())
+        self.open_selected_button = ttk.Button(
+            self.projects_card, text="Open selected", command=self.open_selected
+        )
+        self.open_selected_button.pack(anchor="e", padx=20, pady=(0, 12))
+
+    def show_start(self) -> None:
+        if self.busy:
+            return
+        self.refresh_start()
+        self.work_view.pack_forget()
+        self.start_view.pack(fill="both", expand=True)
+        self.view = "start"
+
+    def show_work(self) -> None:
+        self.start_view.pack_forget()
+        self.work_view.pack(fill="both", expand=True)
+        self.view = "work"
+
+    def refresh_start(self) -> None:
+        self.recent_table.delete(*self.recent_table.get_children())
+        self.recent_rows = []
+        for project in recent():
+            summary = last_run(project)
+            self.recent_table.insert(
+                "",
+                "end",
+                iid=str(len(self.recent_rows)),
+                values=(
+                    project.name,
+                    summary.describe() if summary else "No runs yet",
+                    str(project),
+                ),
+            )
+            self.recent_rows.append((project, summary))
+        self.recent_empty.set("" if self.recent_rows else "No recent projects yet.")
+        first = self.recent_rows[0] if self.recent_rows else None
+        self.last_unfinished = first[0] if first and first[1] and first[1].unfinished else None
+        if first is not None and self.last_unfinished is not None and first[1] is not None:
+            summary = first[1]
+            self.start_banner.set(
+                f"{first[0].name}: {summary.describe()}\n"
+                f"Original settings: {summary.settings_text()}\n"
+                "Continue run picks up from the last valid checkpoint."
+            )
+            self.continue_card.pack(fill="x", pady=(0, 12), before=self.projects_card)
+        else:
+            self.start_banner.set("")
+            self.continue_card.pack_forget()
+
+    def open_selected(self) -> None:
+        selected = self.recent_table.selection()
+        if selected:
+            self.open_project(self.recent_rows[int(selected[0])][0])
+
+    def open_last_unfinished(self) -> None:
+        if self.last_unfinished is not None:
+            self.open_project(self.last_unfinished)
+
+    def continue_recent(self) -> None:
+        if self.last_unfinished is not None:
+            self.open_project(self.last_unfinished, auto_continue=True)
+
+    def open_project(self, project: Path, *, auto_continue: bool = False) -> None:
+        if self.busy:
+            return
+        self.auto_continue = auto_continue
+        self.show_work()
+        self.start(
+            "Opening project",
+            "Verifying the imported source checksum.",
+            lambda: ("project", self.read_project(project)),
+        )
+
+    def new_project(self) -> None:
+        if self.busy:
+            return
+        self.project = None
+        self.imported_source = None
+        self.pending_clips = ()
+        self.source.set("")
+        self.destination.set("")
+        self.output = self.log = None
+        self.has_preview = self.has_pair = False
+        self.clip_alignment = []
+        self.summary = None
+        self.resumable = False
+        self.continue_result = None
+        self.continue_problems = ()
+        self.metadata.set("Select video clips or photos from the same static scene.")
+        self.stage.configure(fg=BLUE)
+        self.activity.set("Ready")
+        self.percent.set(0)
+        self.detail.set("Choose sources and a new project folder, then Import sources.")
+        self.result_text.set("Artifacts appear after a successful run.")
+        self.update_project_bar()
+        self.show_work()
+
+    def update_project_bar(self) -> None:
+        if self.project is None:
+            self.project_title.set("New project")
+            self.project_state.set("Choose videos or photos and a new project folder.")
+            return
+        self.project_title.set(f"Project: {self.project.name}")
+        run = f"Last run: {self.summary.describe()}" if self.summary else "No runs yet"
+        self.project_state.set(f"{self.project}\n{run}")
+
+    def check_continue(self) -> None:
+        """Validate the unfinished run off the UI thread (hashes sources and engine)."""
+        project, upstream = self.project, self.engine_root
+        self.continue_result = None
+        self.continue_problems = ()
+        self.continue_token = token = object()
+        if project is None or not self.resumable:
+            self.show_continue()
+            return
+        if upstream is None:
+            self.continue_problems = ("The reconstruction engine is unavailable.",)
+            self.show_continue()
+            return
+
+        events = self.events  # Not self: see start().
+
+        def work() -> None:
+            result: ContinueCheck | None = None
+            problems: tuple[str, ...] = ()
+            try:
+                result = continue_check(project, upstream)
+            except (OSError, ValueError, KeyError) as error:
+                problems = (str(error),)
+            events.put(("continue", (token, result, problems)))
+
+        threading.Thread(target=work, daemon=True).start()
+        self.show_continue()
+
+    def on_continue(self, value: object) -> None:
+        token, result, problems = cast(tuple[object, ContinueCheck | None, tuple[str, ...]], value)
+        if token is not self.continue_token or self.busy:
+            return
+        self.continue_result = result
+        self.continue_problems = tuple(problems) or (result.problems if result else ())
+        if result is None and not problems:
+            self.resumable = False
+        self.show_continue()
+        if self.auto_continue:
+            self.auto_continue = False
+            if result is not None and result.can_continue:
+                self.resume()
+
+    def show_continue(self) -> None:
+        summary = self.summary
+        if self.busy:
+            return
+        if not (self.resumable and summary is not None and summary.unfinished):
+            self.run_button.configure(text="Run reconstruction", style="Primary.TButton")
+            self.resume_button.configure(style="TButton")
+            return
+        # The way forward that keeps the work done so far is the prominent one.
+        blocked = bool(self.continue_problems)
+        self.run_button.configure(
+            text="Start new run", style="Primary.TButton" if blocked else "TButton"
+        )
+        self.resume_button.configure(style="TButton" if blocked else "Primary.TButton")
+        self.stage.configure(fg=RED if self.continue_problems else BLUE)
+        self.activity.set(f"Unfinished run \u00b7 {summary.status_label}")
+        if summary.percent is not None:
+            self.percent.set(summary.percent)
+        where = summary.stage or "unknown stage"
+        if summary.percent is not None:
+            where += f" ({summary.percent:.0f}%)"
+        lines = [f"Last stage: {where}", f"Original settings: {summary.settings_text()}"]
+        if summary.detail and summary.status in {"failed", "hung"}:
+            lines.append(f"Reason: {summary.detail}")
+        if self.continue_problems:
+            lines.append("This run can't continue: " + " ".join(self.continue_problems))
+            lines.append("Choose Start new run to reconstruct again with the settings shown.")
+        elif self.continue_result is None:
+            lines.append("Checking the saved checkpoint\u2026")
+        else:
+            lines.append(
+                "Continue run picks up from the last valid checkpoint with the original "
+                "settings. Start new run uses the settings shown here instead."
+            )
+            if self.continue_result.training_step is not None:
+                step, total = self.continue_result.training_step
+                lines.append(
+                    f"Splat training continues from step {step:,} of {total:,} "
+                    "instead of starting over."
+                )
+        self.detail.set("\n".join(lines))
+
     def choose_source(self) -> None:
         paths = filedialog.askopenfilenames(
             parent=self.root,
@@ -413,12 +800,7 @@ class CaseWorkspace:
             return
         path = filedialog.askdirectory(parent=self.root, title="Open a SplatVR project")
         if path:
-            project = Path(path)
-            self.start(
-                "Opening project",
-                "Verifying the imported source checksum.",
-                lambda: ("project", self.read_project(project)),
-            )
+            self.open_project(Path(path))
 
     @staticmethod
     def read_project(project: Path) -> tuple[Path, str, str, bool, int]:
@@ -451,11 +833,15 @@ class CaseWorkspace:
             detail += f" · {', '.join(sorted(sizes))}"
             return project, f"{len(sets)} verified source set(s)", detail, erp, len(sets)
         if len(sources) > 1:
+            manifest = json.loads(local_path(project / "project.json").read_text("utf-8"))
+            erp = clips_support_erp(
+                [source for source, _ in sources], list(manifest.get("captures", []))
+            )
             return (
                 project,
                 f"{len(sources)} verified clips",
-                "Static scene · Multiple clips",
-                False,
+                "Static scene · Multiple clips" + (" · all 2:1 panoramas" if erp else ""),
+                erp,
                 len(sources),
             )
         source, _ = sources[0]
@@ -472,7 +858,8 @@ class CaseWorkspace:
             return
         if not self.source.get().strip() or not self.destination.get().strip():
             messagebox.showerror(
-                "Import clips", "Choose one or more original clips and a new project folder."
+                "Import sources",
+                "Choose one or more original videos or photos and a new project folder.",
             )
             return
         source_text, project = self.source.get(), Path(self.destination.get())
@@ -507,7 +894,23 @@ class CaseWorkspace:
         if not (cloud or splats):
             return
         outputs = "both" if cloud and splats else "cloud" if cloud else "splat"
+        if self.backend.get() == LINGBOT:
+            self.run_lingbot(project, upstream, fps, quality, projection)
+            return
         preview = splats and self.preview.get()
+        if (
+            self.resumable
+            and self.summary is not None
+            and self.summary.unfinished
+            and not messagebox.askyesno(
+                "Start new run",
+                f"The unfinished run ({self.summary.describe()}) will no longer be offered "
+                "for Continue. Its checkpoints stay on disk; you can move them in Run "
+                "history. Start a new run with the settings shown?",
+                parent=self.root,
+            )
+        ):
+            return
         self.history_key = history_key(projection, quality)
 
         self.launch(
@@ -521,6 +924,39 @@ class CaseWorkspace:
                 projection=projection,
                 outputs=outputs,
                 preview=preview,
+                on_log=lambda path: self.events.put(("log", path)),
+                control=control,
+            ),
+        )
+
+    def run_lingbot(
+        self, project: Path, upstream: Path, fps: float, quality: str, projection: str
+    ) -> None:
+        problem = lingbot.status()
+        if problem:
+            self.backend.set(next(iter(BACKENDS)))
+            self.backend_note.set(problem)
+            return
+        try:
+            sources = project_sources(project)
+            lingbot.check_request(sources, projection, fps)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("LingBot-Map", str(error), parent=self.root)
+            return
+        scripts = Path(__file__).resolve().parent
+        package = Path(lingbot.__file__).resolve().parents[1]
+        self.launch(
+            "Preparing LingBot-Map",
+            "Starting the local LingBot-Map backend (offline).",
+            lambda control: lingbot.run(
+                project,
+                sources,
+                engine_tools(upstream),
+                fps,
+                quality,
+                projection=projection,
+                scripts=scripts,
+                package=package,
                 on_log=lambda path: self.events.put(("log", path)),
                 control=control,
             ),
@@ -550,7 +986,7 @@ class CaseWorkspace:
         def job() -> tuple[str, object]:
             try:
                 report = run(control)
-            except RunInterrupted as interrupted:
+            except (RunInterrupted, lingbot.LingBotInterrupted) as interrupted:
                 return "interrupted", (interrupted.status, str(interrupted))
             result = json.loads(report.read_text("utf-8"))
             exports = json.loads(report.with_name("exports.json").read_text("utf-8"))
@@ -580,9 +1016,15 @@ class CaseWorkspace:
         self.timing.set("")
         self.refresh_controls()
 
+        # The thread must not outlive its references to this window: if a Tk variable is
+        # finalised on a worker thread after the window closed, Tcl state breaks for the next
+        # window. So the job is dropped before its result is posted.
+        events, jobs = self.events, [work]
+
         def worker() -> None:
+            job = jobs.pop()
             try:
-                self.events.put(work())
+                result = job()
             except (
                 OSError,
                 ValueError,
@@ -591,7 +1033,9 @@ class CaseWorkspace:
                 AttributeError,
                 subprocess.SubprocessError,
             ) as error:
-                self.events.put(("error", str(error)))
+                result = ("error", str(error))
+            del job
+            events.put(result)
 
         threading.Thread(target=worker).start()
 
@@ -621,10 +1065,15 @@ class CaseWorkspace:
                 break
             if kind == "log":
                 self.log = value
+            elif kind == "continue":
+                self.on_continue(value)
+            elif kind == "resources":
+                self.show_resources(cast(Snapshot, value))
             else:
                 self.finish(kind, value)
         if self.busy and self.log is not None:
             self.show_progress(self.log)
+        self.monitor_state.update(folder=self.project or Path.home(), busy=self.busy)
         self.refresh_controls()
         self.root.after(250, self.poll)
 
@@ -670,6 +1119,19 @@ class CaseWorkspace:
         if self.closing:
             self.root.destroy()
             return
+        if kind == "lingbot":
+            self.backend.set(LINGBOT)
+            self.backend_note.set(LINGBOT_NOTE)
+            self.activity.set("LingBot-Map installed")
+            self.detail.set(f"Installed in {value}. It now runs offline.")
+            self.refresh_controls()
+            return
+        if kind == "sources":
+            self.open_sources_window(cast(list[dict[str, object]], value))
+            self.activity.set("Sources verified")
+            self.detail.set("Add or remove videos and photos in the Sources window.")
+            self.refresh_controls()
+            return
         if kind == "project":
             self.project, source, metadata, self.erp_available, clip_count = value
             self.imported_source = source
@@ -683,9 +1145,12 @@ class CaseWorkspace:
             self.projection.set(
                 "360° (stitched ERP)" if self.erp_available else next(iter(PROJECTIONS))
             )
-            if self.erp_available:
+            many_clips = clip_count > 1
+            if self.erp_available and many_clips:
+                hint = "Every clip is a stitched panorama; they share one 360° reconstruction."
+            elif self.erp_available:
                 hint = "Choose 360° only for a confirmed stitched panorama."
-            elif clip_count > 1:
+            elif many_clips:
                 hint = "Use overlapping views of the same static scene."
             else:
                 hint = "Perspective is selected for this video."
@@ -698,10 +1163,16 @@ class CaseWorkspace:
             self.activity.set("Source verified")
             self.detail.set("Choose Run reconstruction when ready.")
             self.refresh_resumable()
+            opened = self.project
+            with contextlib.suppress(OSError):  # The recent list is only a convenience.
+                if opened is not None:
+                    remember(opened)
         elif kind == "result":
-            self.output, report, exports = value
+            self.output, report, exports = cast(tuple[Path, dict[str, Any], dict[str, Any]], value)
             self.has_preview = report.get("preview") == "preview.html"
-            self.has_pair = "scene" in exports and "points" in exports
+            learned = report.get("backend") == "lingbot-map"
+            # Scene packages need the COLMAP-aligned pair; LingBot output has its own frame.
+            self.has_pair = "scene" in exports and "points" in exports and not learned
             self.clip_alignment = report.get("clipAlignment", [])
             self.percent.set(100)
             self.stage.configure(fg=GREEN)
@@ -719,11 +1190,21 @@ class CaseWorkspace:
                 else ""
             )
             self.detail.set(registered + warning + omitted)
+            if learned:
+                self.detail.set(
+                    f"LingBot-Map estimated {report['registeredViews']:,} camera poses. Learned"
+                    " poses have no SfM evidence; inspect the scene."
+                )
             lines = []
             if "scene" in exports:
                 lines.append(f"{exports['scene']['vertices']:,} Gaussian splats")
             if "points" in exports:
-                lines.append(f"{exports['points']['vertices']:,} sparse XYZ/RGB points")
+                kind_text = (
+                    "predicted XYZ/RGB points (LingBot-Map)"
+                    if learned
+                    else ("sparse XYZ/RGB points")
+                )
+                lines.append(f"{exports['points']['vertices']:,} {kind_text}")
             self.result_text.set("\n".join(lines))
         elif kind == "interrupted":
             status, message = value  # type: ignore[misc]
@@ -743,6 +1224,13 @@ class CaseWorkspace:
             self.stage.configure(fg=RED)
             self.activity.set("Action stopped")
             self.detail.set(str(value).splitlines()[0][:380] if value else "See the native log.")
+        self.update_project_bar()
+        if kind in {"project", "interrupted"}:
+            self.check_continue()
+        else:
+            self.continue_token = None
+            self.continue_problems = ()
+            self.run_button.configure(text="Run reconstruction")
 
     def refresh_controls(self) -> None:
         for widget in self.inputs:
@@ -762,17 +1250,27 @@ class CaseWorkspace:
             ["!disabled"] if not self.busy and self.want_splats.get() else ["disabled"]
         )
         self.run_button.state(["!disabled"] if available else ["disabled"])
-        can_resume = self.engine_root is not None and active and not self.busy and self.resumable
+        can_resume = (
+            self.engine_root is not None
+            and active
+            and not self.busy
+            and self.resumable
+            and not self.continue_problems
+        )
         self.resume_button.state(["!disabled"] if can_resume else ["disabled"])
         running = self.busy and self.control is not None
         self.pause_button.state(["!disabled"] if running else ["disabled"])
         self.stop_button.state(["!disabled"] if running else ["disabled"])
         self.history_button.state(["disabled"] if self.project is None else ["!disabled"])
+        self.sources_button.state(
+            ["disabled"] if self.project is None or self.busy else ["!disabled"]
+        )
+        self.switch_button.state(["disabled"] if self.busy else ["!disabled"])
         if self.project:
             self.active.set(
                 f"Active project  ·  {self.project.name}"
                 if active
-                else "Import the selected clips or reopen the active project."
+                else "Import the selected sources or reopen the active project."
             )
         self.log_button.state(["disabled"] if self.log is None else ["!disabled"])
         self.files_button.state(["disabled"] if self.output is None else ["!disabled"])
@@ -780,6 +1278,207 @@ class CaseWorkspace:
         self.package_button.state(["disabled"] if not self.has_pair or self.busy else ["!disabled"])
         self.preview_button.state(["!disabled"] if self.has_preview else ["disabled"])
         self.alignment_button.state(["!disabled"] if self.clip_alignment else ["disabled"])
+
+    def choose_backend(self) -> None:
+        if self.backend.get() == LINGBOT:
+            problem = lingbot.status()
+            if not problem:
+                self.backend_note.set(LINGBOT_NOTE)
+                return
+            self.backend.set(next(iter(BACKENDS)))
+            self.backend_note.set(problem)
+            if not self.busy and messagebox.askyesno(
+                "Install LingBot-Map", LINGBOT_INSTALL, parent=self.root
+            ):
+                self.install_lingbot()
+            return
+        reason = BACKENDS.get(self.backend.get(), "")
+        if reason:
+            self.backend.set(next(iter(BACKENDS)))
+        self.backend_note.set(reason)
+
+    def install_lingbot(self) -> None:
+        if self.busy:
+            return
+        root = lingbot.home()
+        script = Path(__file__).resolve().with_name("lingbot_install.py")
+        python = Path(sys.executable)
+        if python.name.lower() == "pythonw.exe" and python.with_name("python.exe").is_file():
+            python = python.with_name("python.exe")
+
+        events, control = self.events, RunControl()
+
+        def job() -> tuple[str, object]:
+            root.mkdir(parents=True, exist_ok=True)
+            log = root / "install.log"
+            log.write_text("", encoding="utf-8")
+            events.put(("log", log))
+            try:
+                report = run_supervised(
+                    [str(python), "-B", str(script), "--root", str(root)],
+                    cwd=root,
+                    env=lingbot.offline_env() | {"HF_HUB_OFFLINE": "0"},
+                    log=log,
+                    control=control,
+                    idle_limit_s=1800,
+                )
+            except (NativeStopped, NativeHung) as error:
+                return "interrupted", ("stopped", f"LingBot-Map install stopped: {error}")
+            problem = lingbot.status()
+            if report.outcome != "completed" or problem:
+                return "error", f"LingBot-Map install failed. See {log}"
+            return "lingbot", str(root)
+
+        self.log = None
+        self.control = control
+        self.start("Installing LingBot-Map", "Downloading once; this can take a while.", job)
+
+    def show_sources(self) -> None:
+        project = self.project
+        if self.busy or project is None:
+            return
+        self.start(
+            "Checking sources",
+            "Verifying the checksums of every source in this project.",
+            lambda: ("sources", source_inventory(project)),
+        )
+
+    def open_sources_window(self, rows: list[dict[str, object]]) -> None:
+        if self.sources_window is not None and self.sources_window.winfo_exists():
+            self.sources_window.destroy()
+        window = self.sources_window = tk.Toplevel(self.root)
+        if self.drop_enabled:
+            dnd.register(window, self.on_sources_drop)
+        window.title(f"Sources \u00b7 {self.project.name if self.project else ''}")
+        window.geometry("760x420")
+        window.configure(bg=PAPER)
+        tk.Label(
+            window,
+            text=(
+                "Every source was re-verified. Adding or removing sources re-imports the project's"
+                " sources; the previous ones are kept in the previous-sources folder. A run made"
+                " with other sources can't be continued afterwards."
+            ),
+            bg=PAPER,
+            fg=MUTED,
+            font=(FONT, 10),
+            justify="left",
+            wraplength=720,
+        ).pack(anchor="w", padx=16, pady=(12, 8))
+        columns = ("index", "kind", "name", "detail")
+        table = self.sources_table = ttk.Treeview(window, columns=columns, show="headings")
+        for column, title, width in zip(
+            columns, ("#", "Type", "Name", "Details"), (40, 80, 260, 340), strict=True
+        ):
+            table.heading(column, text=title)
+            table.column(column, width=width, anchor="w")
+        for row in rows:
+            table.insert(
+                "",
+                "end",
+                iid=str(row["index"]),
+                values=(row["index"], row["kind"], row["name"], row["detail"]),
+            )
+        table.pack(fill="both", expand=True, padx=16)
+        actions = tk.Frame(window, bg=PAPER)
+        actions.pack(fill="x", padx=16, pady=12)
+        ttk.Button(actions, text="Add videos or photos\u2026", command=self.add_source_files).pack(
+            side="left", padx=(0, 7)
+        )
+        ttk.Button(actions, text="Add image folder\u2026", command=self.add_source_folder).pack(
+            side="left", padx=(0, 7)
+        )
+        ttk.Button(actions, text="Remove selected", command=self.remove_selected_sources).pack(
+            side="left"
+        )
+        ttk.Button(actions, text="Close", command=window.destroy).pack(side="right")
+
+    def on_drop(self, paths: list[Path]) -> None:
+        """Dropped on the main window: sources for a new project, or added to the open one."""
+        if self.busy:
+            return
+        usable, refused = dnd.split_sources(paths)
+        if refused:
+            messagebox.showwarning("Drop sources", dnd.refusal_text(refused), parent=self.root)
+        if not usable:
+            return
+        project = self.project
+        if project is not None and self.view == "work":
+            if messagebox.askyesno(
+                "Add sources",
+                f"Add {len(usable)} dropped source(s) to the project {project.name}?",
+                parent=self.root,
+            ):
+                self.change_sources(add=tuple(usable))
+            return
+        if self.view != "work":
+            self.new_project()
+        self.set_pending(tuple(str(path) for path in usable))
+
+    def on_sources_drop(self, paths: list[Path]) -> None:
+        """Dropped on the Sources window: add them to the open project."""
+        usable, refused = dnd.split_sources(paths)
+        if refused:
+            messagebox.showwarning(
+                "Add sources", dnd.refusal_text(refused), parent=self.sources_window or self.root
+            )
+        if usable:
+            self.change_sources(add=tuple(usable))
+
+    def add_source_files(self) -> None:
+        paths = filedialog.askopenfilenames(
+            parent=self.sources_window or self.root,
+            title="Add videos or photos of the same scene",
+            filetypes=[("Videos and photos", "*.mp4 *.mov *.jpg *.jpeg *.png")],
+        )
+        if paths:
+            self.change_sources(add=tuple(Path(path) for path in paths))
+
+    def add_source_folder(self) -> None:
+        path = filedialog.askdirectory(
+            parent=self.sources_window or self.root, title="Add a folder of photos"
+        )
+        if path:
+            self.change_sources(add=(Path(path),))
+
+    def remove_selected_sources(self) -> None:
+        selected = {int(item) for item in self.sources_table.selection()}
+        if selected:
+            self.change_sources(remove=frozenset(selected))
+
+    def change_sources(
+        self, *, add: tuple[Path, ...] = (), remove: frozenset[int] = frozenset(), ask: bool = True
+    ) -> None:
+        project = self.project
+        if self.busy or project is None or not (add or remove):
+            return
+        summary = self.summary
+        if (
+            ask
+            and summary is not None
+            and summary.unfinished
+            and not messagebox.askyesno(
+                "Change sources",
+                "This project has an unfinished run. After changing its sources that run can't"
+                " be continued; you can start a new run. Change the sources?",
+                parent=self.sources_window or self.root,
+            )
+        ):
+            return
+        if self.sources_window is not None and self.sources_window.winfo_exists():
+            self.sources_window.destroy()
+        probe = str(local_path(Path(self.engine_probe))) if self.engine_probe else None
+        recursive = self.recursive.get()
+
+        def job() -> tuple[str, object]:
+            revise_sources(project, add=add, remove=remove, recursive=recursive, executable=probe)
+            return "project", self.read_project(project)
+
+        self.start(
+            "Updating sources",
+            "Copying and verifying sources. The previous sources are kept in previous-sources.",
+            job,
+        )
 
     def show_alignment(self) -> None:
         window = tk.Toplevel(self.root)
@@ -846,6 +1545,7 @@ class CaseWorkspace:
         except (OSError, ValueError):
             rows = []
         self.resumable = bool(rows) and rows[0].get("status") in RESUMABLE
+        self.summary = last_run(self.project) if self.project else None
 
     def show_history(self) -> None:
         project = self.project
@@ -899,11 +1599,17 @@ class CaseWorkspace:
                 return
             messagebox.showinfo("Cache moved", str(target), parent=window)
             self.refresh_resumable()
+            self.update_project_bar()
+            self.check_continue()
             window.destroy()
 
         ttk.Button(window, text="Move selected cache to 'delete this'", command=clear_cache).pack(
             anchor="e", padx=10, pady=8
         )
+
+    def show_resources(self, snapshot: Snapshot) -> None:
+        self.resources.set(snapshot.text())
+        self.resource_label.configure(fg="#ffb3b8" if snapshot.low_disk else "#a9cce9")
 
     def close(self) -> None:
         if not self.busy:
@@ -921,6 +1627,34 @@ class CaseWorkspace:
             )
 
 
+def watch_resources(
+    monitor: ResourceMonitor,
+    events: SimpleQueue[tuple[str, object]],
+    done: threading.Event,
+    state: dict[str, object],
+) -> None:
+    """Sample CPU, RAM, GPU and disk off the UI thread (nvidia-smi can take a moment).
+
+    Takes plain values instead of the window so no Tk object is ever released here.
+    """
+    while not done.is_set():
+        try:
+            snapshot = monitor.sample(cast(Path, state["folder"]))
+        except Exception:  # noqa: BLE001 - the monitor must never take the app down.
+            snapshot = Snapshot()
+        events.put(("resources", snapshot))
+        done.wait(2.0 if state["busy"] else 5.0)
+
+
+def build_label(script: Path, *, installed: bool) -> str:
+    """Visible build id: the installed folder's previewNN, or 'development'."""
+    if not installed:
+        return "development"
+    folder = script.resolve().parents[2].name
+    match = re.search(r"preview\d+", folder, re.IGNORECASE)
+    return match.group(0).lower() if match else folder
+
+
 def engine_root_for_launch(script: Path, development_root: str, *, installed: bool) -> str:
     if installed:
         return str(script.resolve().parents[2] / "backend")
@@ -934,7 +1668,8 @@ def main() -> None:
     args = parser.parse_args()
     root = tk.Tk()
     upstream = engine_root_for_launch(Path(__file__), args.upstream, installed=args.installed)
-    CaseWorkspace(root, upstream, installed=args.installed)
+    build = build_label(Path(__file__), installed=args.installed)
+    CaseWorkspace(root, upstream, installed=args.installed, build=build)
     root.mainloop()
 
 
