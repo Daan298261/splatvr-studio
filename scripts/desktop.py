@@ -50,6 +50,19 @@ PROJECTIONS = {
     "360° (stitched ERP)": "equirectangular",
 }
 PRESETS = {"Quick": "fast", "Balanced": "balanced", "Quality": "high"}
+# Reconstruction backends; a non-empty reason means the backend can't be chosen yet (ADR 0003).
+BACKENDS = {
+    "OOOSplat \u00b7 COLMAP + Brush": "",
+    "LingBot-Map (experimental) \u00b7 unavailable": (
+        "LingBot-Map is not included: its model checkpoint has no explicit redistribution"
+        " licence yet, and the offline-install, accuracy and 16 GB memory gates in ADR 0003"
+        " are still open."
+    ),
+    "Hybrid LingBot poses + Brush \u00b7 unavailable": (
+        "Hybrid needs LingBot-Map first, plus validated pose alignment against COLMAP"
+        " (ADR 0003). Until then OOOSplat makes both the point cloud and the splats."
+    ),
+}
 STAGES = {
     "Created": "Preparing input",
     "ProbingVideo": "Reading source metadata",
@@ -101,7 +114,7 @@ class CaseWorkspace:
         self.installed = installed
         self.build = build
         root.title(f"SplatVR Studio {build}")
-        root.geometry("1180x790")
+        root.geometry("1180x830")
         root.minsize(958, 760)
         root.configure(bg=SURFACE)
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -150,6 +163,8 @@ class CaseWorkspace:
         self.preview = tk.BooleanVar(value=True)
         self.want_cloud = tk.BooleanVar(value=True)
         self.want_splats = tk.BooleanVar(value=True)
+        self.backend = tk.StringVar(value=next(iter(BACKENDS)))
+        self.backend_note = tk.StringVar(value="")
         self.metadata = tk.StringVar(
             value="Select video clips or photos from the same static scene."
         )
@@ -364,6 +379,28 @@ class CaseWorkspace:
             )
             option.pack(side="left", padx=(0, 12))
             self.inputs.append(option)
+        self.backend_box = ttk.Combobox(
+            export_choices,
+            textvariable=self.backend,
+            values=tuple(BACKENDS),
+            state="readonly",
+            width=34,
+        )
+        self.backend_box.pack(side="right")
+        self.backend_box.bind("<<ComboboxSelected>>", lambda _: self.choose_backend())
+        self.inputs.append(self.backend_box)
+        tk.Label(export_choices, text="Backend", bg=PAPER, fg=INK, font=(FONT, 10, "bold")).pack(
+            side="right", padx=(0, 6)
+        )
+        tk.Label(
+            fields,
+            textvariable=self.backend_note,
+            bg=PAPER,
+            fg=MUTED,
+            font=(FONT, 9),
+            justify="left",
+            wraplength=560,
+        ).pack(anchor="w", pady=(0, 6))
         self.preview_check = ttk.Checkbutton(
             fields, text="Include offline preview", variable=self.preview
         )
@@ -1153,6 +1190,12 @@ class CaseWorkspace:
         self.package_button.state(["disabled"] if not self.has_pair or self.busy else ["!disabled"])
         self.preview_button.state(["!disabled"] if self.has_preview else ["disabled"])
         self.alignment_button.state(["!disabled"] if self.clip_alignment else ["disabled"])
+
+    def choose_backend(self) -> None:
+        reason = BACKENDS.get(self.backend.get(), "")
+        if reason:
+            self.backend.set(next(iter(BACKENDS)))
+        self.backend_note.set(reason)
 
     def show_sources(self) -> None:
         project = self.project

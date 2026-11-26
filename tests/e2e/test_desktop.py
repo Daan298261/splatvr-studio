@@ -328,3 +328,31 @@ def test_sources_window_lists_and_changes_the_project_sources(
         assert [row["name"] for row in rows] == [video.name]
     finally:
         root.destroy()
+
+
+def test_backend_selector_explains_unavailable_backends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scripts = Path(__file__).resolve().parents[2] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    desktop = importlib.import_module("desktop")
+    root = new_root()
+    root.withdraw()
+    try:
+        app = desktop.CaseWorkspace(root, upstream=str(tmp_path))
+        names = list(desktop.BACKENDS)
+        assert app.backend.get() == names[0] and app.backend_note.get() == ""
+        assert tuple(app.backend_box.cget("values")) == tuple(names)
+        assert all(name.endswith("unavailable") for name in names[1:])
+        for name in names[1:]:
+            app.backend.set(name)
+            app.backend_box.event_generate("<<ComboboxSelected>>")
+            root.update()
+            assert app.backend.get() == names[0]  # Never left on an unusable backend.
+            assert "ADR 0003" in app.backend_note.get()
+        assert "redistribution" in desktop.BACKENDS[names[1]]
+        app.backend.set(names[0])
+        app.choose_backend()
+        assert app.backend_note.get() == ""
+    finally:
+        root.destroy()
