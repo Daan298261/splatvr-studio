@@ -103,6 +103,11 @@ _TEMPLATES: tuple[tuple[str, str], ...] = (
     ("正在恢复结果发布", "Resuming result publication"),
     ("正在处理", "Processing"),
     ("外部进程执行失败：{}", "External process failed: {}"),
+    ("视频无效：{}", "Invalid input: {}"),
+    (
+        "图片序列分辨率不一致：{} 为 {}，预期 {}",
+        "Photos in one set have different resolutions: {} is {}, expected {}",
+    ),
 )
 
 
@@ -131,7 +136,8 @@ def translate(message: str) -> str:
     for pattern, target in _COMPILED:
         match = pattern.match(text)
         if match:
-            return target.format(*match.groups())
+            parts = [translate(part) if CJK.search(part) else part for part in match.groups()]
+            return target.format(*parts)
     return UNTRANSLATED
 
 

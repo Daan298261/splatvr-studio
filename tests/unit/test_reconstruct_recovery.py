@@ -1,3 +1,4 @@
+# ruff: noqa: RUF001 - fixtures reproduce the engine's full-width punctuation.
 import hashlib
 import importlib
 import json
@@ -165,3 +166,15 @@ def test_engine_failure_messages_are_actionable(recon: ModuleType, tmp_path: Pat
     assert "initial camera pair" in recon.native_failure_message(log)
     log.write_bytes(b"something else")
     assert recon.native_failure_message(log) is None
+
+
+def test_unknown_engine_failures_are_reported_in_english(recon: ModuleType, tmp_path: Path) -> None:
+    log = tmp_path / "native.log"
+    log.write_bytes(
+        "视频无效：图片序列分辨率不一致：P_001.png 为 1600×3460，预期 1080×2336\n".encode()
+    )
+    message = recon.native_failure_message(log)
+    assert message == (
+        "The engine stopped: Invalid input: Photos in one set have different resolutions: "
+        "P_001.png is 1600×3460, expected 1080×2336"
+    )

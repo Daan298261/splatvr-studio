@@ -135,3 +135,23 @@ def test_video_only_selection_keeps_the_preview18_format(tmp_path: Path) -> None
     finally:
         projects.import_videos = original
     assert calls == [[clip]]
+
+
+def test_mixed_resolutions_are_split_into_engine_compatible_sets(tmp_path: Path) -> None:
+    """Regression: the engine rejects one image set with two resolutions (proj-mixed run)."""
+    folder = tmp_path / "Mixed"
+    for index in range(3):
+        png(folder / f"big{index}.png", 16, 8, seed=index)
+    png(folder / "small0.png", 8, 4, seed=10)
+    png(folder / "small1.png", 8, 4, seed=11)
+    png(folder / "odd.png", 6, 6, seed=12)
+    created = import_sources([folder], tmp_path / "project")
+    manifest = json.loads(created.read_text("utf-8"))
+    assert [(row["label"], len(row["images"])) for row in manifest["sources"]] == [
+        ("Mixed-16x8", 3),
+        ("Mixed-8x4", 2),
+    ]
+    assert manifest["skippedImages"] == [
+        {"name": "odd.png", "reason": "only photo at 6x6 in Mixed"}
+    ]
+    assert len(project_sources(tmp_path / "project")) == 2

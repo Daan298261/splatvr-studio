@@ -11,6 +11,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -39,7 +40,14 @@ from splatvr_studio.native_process import (
     SupervisionReport,
     run_supervised,
 )
-from splatvr_studio.progress import history_key, record_history, timing_history_path
+from splatvr_studio.progress import (
+    CJK,
+    UNTRANSLATED,
+    history_key,
+    record_history,
+    timing_history_path,
+    translate,
+)
 from splatvr_studio.reconstruction import (
     COVERAGE_REVIEW_RATIO,
     file_sha256,
@@ -51,6 +59,7 @@ from splatvr_studio.sources import image_size
 from splatvr_studio.sparse_only import sparse_model_ready, sparse_result
 
 EXPORT_IDLE_LIMIT_S = 30 * 60.0
+LINE_PREFIX = re.compile(r"^\s*\d+(?:\.\d+)?% \w+:\s?")
 EXHAUSTIVE_PHOTO_LIMIT = 300  # all-pairs matching beyond this gets slow
 SMALL_PHOTO_SET = 30  # the engine asks for confirmation below this
 
@@ -86,6 +95,11 @@ def native_failure_message(log: Path) -> str | None:
             "The engine detected 360° metadata in this video but Perspective was selected. "
             "Choose 360° (stitched ERP) for a stitched panorama."
         )
+    lines = [line for line in tail[-8192:].decode("utf-8", "replace").splitlines() if line.strip()]
+    if lines and CJK.search(lines[-1]):
+        english = translate(LINE_PREFIX.sub("", lines[-1]))
+        if english != UNTRANSLATED:
+            return f"The engine stopped: {english}"
     return None
 
 

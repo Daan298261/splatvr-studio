@@ -127,6 +127,33 @@ def plan_sets(paths: list[Path], *, recursive: bool) -> list[tuple[str, str, lis
     return sets
 
 
+def split_by_resolution(
+    sets: list[tuple[str, str, list[Path]]],
+) -> tuple[list[tuple[str, str, list[Path]]], list[dict[str, str]]]:
+    """The engine needs one resolution per image set: split sets, set lone photos aside."""
+    result: list[tuple[str, str, list[Path]]] = []
+    skipped: list[dict[str, str]] = []
+    for kind, label, members in sets:
+        if kind != "images":
+            result.append((kind, label, members))
+            continue
+        groups: dict[tuple[int, int], list[Path]] = {}
+        for member in members:
+            groups.setdefault(image_size(member), []).append(member)
+        if len(groups) == 1:
+            result.append((kind, label, members))
+            continue
+        for (width, height), group in sorted(groups.items(), key=lambda row: -len(row[1])):
+            if len(group) < MIN_SET_IMAGES:
+                skipped.extend(
+                    {"name": path.name, "reason": f"only photo at {width}x{height} in {label}"}
+                    for path in group
+                )
+                continue
+            result.append((kind, f"{label}-{width}x{height}"[:48], group))
+    return result, skipped
+
+
 def import_sources(
     sources: list[Path], project: Path, *, recursive: bool = False, executable: str | None = None
 ) -> Path:
@@ -140,7 +167,7 @@ def import_sources(
         raise FileExistsError(f"Choose a new project directory. Already exists: {project}")
     if not project.parent.is_dir():
         raise FileNotFoundError(f"Project parent directory does not exist: {project.parent}")
-    sets = plan_sets(files, recursive=recursive)
+    sets, size_skipped = split_by_resolution(plan_sets(files, recursive=recursive))
     if not 1 <= len(sets) <= MAX_SETS:
         raise ValueError(f"Select 1 to {MAX_SETS} videos or image sets of the same scene.")
     if sum(len(members) for kind, _, members in sets if kind == "images") > MAX_IMAGES:
@@ -151,6 +178,7 @@ def import_sources(
         records: list[dict[str, object]] = []
         captures: list[dict[str, object]] = []
         skipped: list[dict[str, str]] = []
+        skipped_other: list[dict[str, str]] = size_skipped
         seen: dict[str, str] = {}
         versions: set[str] = set()
         for index, (kind, label, members) in enumerate(sets, 1):
@@ -241,6 +269,7 @@ def import_sources(
             "sources": records,
             "captures": captures,
             "skippedDuplicates": skipped,
+            "skippedImages": skipped_other,
             "preset": "balanced",
             "pipeline": {
                 "adapter": "ffprobe",
