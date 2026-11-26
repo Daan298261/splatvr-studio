@@ -38,3 +38,4 @@ cache/
 *.pem
 *.key
 .env.*
+!.env.example
