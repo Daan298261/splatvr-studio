@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import shutil
 import subprocess
 import sys
+import time
 import urllib.request
 import zipfile
 from datetime import UTC, datetime
@@ -42,13 +44,36 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+RETRIES = 6
+
+
 def download(url: str, target: Path, size: int | None, digest: str, label: str) -> None:
     if target.is_file() and (size is None or target.stat().st_size == size):
         if sha256(target) == digest:
             return
         target.unlink()
     part = target.with_name(target.name + ".part")
+    for attempt in range(1, RETRIES + 1):
+        try:
+            fetch(url, part, size, label)
+            break
+        except (OSError, http.client.HTTPException) as error:  # TLS resets, dropped links
+            if attempt == RETRIES:
+                raise SystemExit(
+                    f"{label} download failed after {RETRIES} attempts: {error}"
+                ) from error
+            print(f"  {label}: {error}; resuming (attempt {attempt + 1})", flush=True)
+            time.sleep(min(30, 2**attempt))
+    if sha256(part) != digest:
+        part.unlink()
+        raise SystemExit(f"{label} failed its SHA-256 check; nothing was installed.")
+    part.replace(target)
+
+
+def fetch(url: str, part: Path, size: int | None, label: str) -> None:
     have = part.stat().st_size if part.is_file() else 0
+    if size is not None and have == size:
+        return
     request = urllib.request.Request(url, headers={"Range": f"bytes={have}-"} if have else {})
     with urllib.request.urlopen(request, timeout=60) as response:
         if have and response.status != 206:
@@ -60,10 +85,6 @@ def download(url: str, target: Path, size: int | None, digest: str, label: str) 
                 done += len(block)
                 if size and done // (256 * 2**20) != (done - len(block)) // (256 * 2**20):
                     print(f"  {label}: {done / 2**30:.1f} of {size / 2**30:.1f} GiB", flush=True)
-    if sha256(part) != digest:
-        part.unlink()
-        raise SystemExit(f"{label} failed its SHA-256 check; nothing was installed.")
-    part.replace(target)
 
 
 def base_python(explicit: str | None) -> list[str]:

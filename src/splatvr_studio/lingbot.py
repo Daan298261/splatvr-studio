@@ -35,7 +35,8 @@ CHECKPOINT_BYTES = 4_632_303_465
 CHECKPOINT_SHA256 = "ee665103348e07e6b826d529b8e61de8f413d5432a4f2e84970d6c8fd2e1cd72"
 TORCH_INDEX = "https://download.pytorch.org/whl/cu128"
 # The measured LING-01 environment (docs/LINGBOT-MAP-EVIDENCE.md); no viewer, sky masking or
-# FlashInfer (ADR 0003 offline gates).
+# FlashInfer (ADR 0003 offline gates). OpenCV is only used by the upstream viewer code, and its
+# 4.12 wheel conflicts with numpy 2.4, so it is not installed.
 REQUIREMENTS = (
     "torch==2.11.0+cu128",
     "torchvision==0.26.0+cu128",
@@ -45,7 +46,6 @@ REQUIREMENTS = (
     "safetensors==0.8.0",
     "scipy==1.17.1",
     "tqdm==4.70.0",
-    "opencv-python-headless==4.12.0.88",
     "huggingface-hub==0.36.2",
 )
 MARKER_SCHEMA = 1

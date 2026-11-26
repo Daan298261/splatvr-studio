@@ -246,3 +246,31 @@ def test_install_download_verifies_the_pinned_hash(tmp_path: Path) -> None:
     with pytest.raises(SystemExit, match="SHA-256"):
         module.download(payload.as_uri(), other, None, "0" * 64, "test")
     assert not other.exists() and not other.with_name("other.pt.part").exists()
+
+
+def test_install_download_resumes_after_a_dropped_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = importlib.util.spec_from_file_location(
+        "lingbot_install_retry", REPO / "scripts/lingbot_install.py"
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    payload = tmp_path / "remote.bin"
+    payload.write_bytes(b"0123456789" * 1000)
+    digest = hashlib.sha256(payload.read_bytes()).hexdigest()
+    real = module.urllib.request.urlopen
+    calls: list[int] = []
+
+    def flaky(request: Any, timeout: float) -> Any:
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("decryption failed or bad record mac")
+        return real(request, timeout=timeout)
+
+    monkeypatch.setattr(module.urllib.request, "urlopen", flaky)
+    monkeypatch.setattr(module.time, "sleep", lambda _: None)
+    target = tmp_path / "weights.pt"
+    module.download(payload.as_uri(), target, 10_000, digest, "test")
+    assert target.read_bytes() == payload.read_bytes() and len(calls) == 2
