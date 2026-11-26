@@ -628,9 +628,15 @@ class CaseWorkspace:
         if self.busy:
             return
         if not (self.resumable and summary is not None and summary.unfinished):
-            self.run_button.configure(text="Run reconstruction")
+            self.run_button.configure(text="Run reconstruction", style="Primary.TButton")
+            self.resume_button.configure(style="TButton")
             return
-        self.run_button.configure(text="Start new run")
+        # The way forward that keeps the work done so far is the prominent one.
+        blocked = bool(self.continue_problems)
+        self.run_button.configure(
+            text="Start new run", style="Primary.TButton" if blocked else "TButton"
+        )
+        self.resume_button.configure(style="TButton" if blocked else "Primary.TButton")
         self.stage.configure(fg=RED if self.continue_problems else BLUE)
         self.activity.set(f"Unfinished run \u00b7 {summary.status_label}")
         if summary.percent is not None:

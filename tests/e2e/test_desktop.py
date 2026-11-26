@@ -182,6 +182,8 @@ def test_start_view_lists_recent_projects_and_continues_the_unfinished_run(
         assert "Original settings: High" in app.detail.get()
         assert app.run_button.cget("text") == "Start new run"
         assert app.resume_button.instate(["!disabled"])
+        assert app.resume_button.cget("style") == "Primary.TButton"
+        assert app.run_button.cget("style") == "TButton"
     finally:
         root.destroy()
 
@@ -211,6 +213,7 @@ def test_open_existing_project_explains_when_the_run_cannot_continue(
         assert "can't continue" in app.detail.get() and reason in app.detail.get()
         assert "Start new run" in app.detail.get()
         assert app.resume_button.instate(["disabled"])
+        assert app.run_button.cget("style") == "Primary.TButton"
         assert app.run_button.cget("text") == "Start new run"
         assert resumed == []
         app.show_start()
