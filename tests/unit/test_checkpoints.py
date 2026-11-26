@@ -176,3 +176,13 @@ def test_clearing_a_cache_moves_it_and_never_deletes(tmp_path: Path) -> None:
     assert resume_candidate(project, sources=SOURCES, engines=ENGINES) is None
     with pytest.raises(ValueError, match="Unknown run"):
         set_aside_work(project, "nope")
+
+
+def test_crashed_owner_without_task_id_adopts_the_single_native_task(tmp_path: Path) -> None:
+    """Regression: real run ecdd71aea9ab was killed before its task id was recorded."""
+    project, work = tmp_path / "p", tmp_path / "w"
+    native_record(work, "task-9")
+    save_attempt(project, attempt(work, status="interrupted", nativeTaskId=None))
+    candidate = resume_candidate(project, sources=SOURCES, engines=ENGINES)
+    assert candidate is not None and candidate.compatible
+    assert candidate.attempt["nativeTaskId"] == "task-9"

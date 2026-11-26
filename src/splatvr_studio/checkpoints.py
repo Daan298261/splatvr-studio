@@ -168,6 +168,15 @@ def native_task(work_root: Path) -> dict[str, Any] | None:
     return newest
 
 
+def native_task_count(work_root: Path) -> int:
+    registry = local_path(work_root / "native" / ".cli-task-records" / "tasks.json")
+    try:
+        tasks = json.loads(registry.read_text("utf-8")).get("tasks", {})
+    except (OSError, ValueError, AttributeError):
+        return 0
+    return len(tasks) if isinstance(tasks, dict | list) else 0
+
+
 @dataclass(frozen=True)
 class ResumeCandidate:
     attempt: dict[str, Any]
@@ -202,6 +211,9 @@ def resume_candidate(
         work = Path(str(row.get("workRoot", "")))
         task_id = row.get("nativeTaskId")
         task = native_task(work) if work.is_absolute() else None
+        if not task_id and task is not None and native_task_count(work) == 1:
+            # The owner crashed before recording the task id; this per-run root holds one task.
+            task_id = row["nativeTaskId"] = task.get("task_id")
         if not task_id or task is None or task.get("task_id") != task_id:
             problems.append("The native checkpoint record is missing.")
         elif not Path(str(task.get("project_path") or "")).is_dir():

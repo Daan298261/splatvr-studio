@@ -106,6 +106,11 @@ _TEMPLATES: tuple[tuple[str, str], ...] = (
 )
 
 
+UNTRANSLATED = "Engine status (details in the native log)"
+_SLOW_SUFFIX = "。此步骤可能耗时较长，请耐心等待"
+_SLOW_ENGLISH = " (this can take a while)"
+
+
 def _compile(template: str) -> re.Pattern[str]:
     parts = [re.escape(part) for part in template.split("{}")]
     return re.compile("^" + "(.+?)".join(parts) + "$")
@@ -119,11 +124,15 @@ def translate(message: str) -> str:
     text = message.strip()
     if not CJK.search(text):
         return text
+    if text.endswith(_SLOW_SUFFIX) and text != _SLOW_SUFFIX:
+        stem = translate(text[: -len(_SLOW_SUFFIX)])
+        if stem != UNTRANSLATED and not stem.endswith(_SLOW_ENGLISH):
+            return stem + _SLOW_ENGLISH
     for pattern, target in _COMPILED:
         match = pattern.match(text)
         if match:
             return target.format(*match.groups())
-    return "Engine status (details in the native log)"
+    return UNTRANSLATED
 
 
 @dataclass(frozen=True)
@@ -144,13 +153,11 @@ def latest(text: str) -> Progress | None:
     counter = (int(counters[-1][0]), int(counters[-1][1])) if counters else None
     if counter and (counter[1] <= 0 or counter[0] > counter[1]):
         counter = None
-    return Progress(
-        min(float(percent), 99.9),
-        stage,
-        STAGES.get(stage, "Processing"),
-        translate(message),
-        counter,
+    english = translate(message)
+    label = next(
+        (step for step in SUB_STEPS if english.startswith(step)), STAGES.get(stage, "Processing")
     )
+    return Progress(min(float(percent), 99.9), stage, label, english, counter)
 
 
 def tail(log: Path, limit: int = 16384) -> str:
@@ -172,6 +179,9 @@ def duration(seconds: float) -> str:
 
 
 MIN_EVIDENCE_S = 20.0
+MIN_OVERALL_EVIDENCE_S = 120.0
+# Sub-steps inside one native stage that have their own rate (and their own ETA).
+SUB_STEPS = ("Panorama conversion", "Gaussian training")
 
 
 @dataclass
@@ -181,9 +191,11 @@ class _Rate:
     last_t: float
     last_v: float
 
-    def remaining(self, target: float, now: float) -> float | None:
+    def remaining(
+        self, target: float, now: float, evidence: float = MIN_EVIDENCE_S
+    ) -> float | None:
         span, done = self.last_t - self.start_t, self.last_v - self.start_v
-        if span < MIN_EVIDENCE_S or done <= 0:
+        if span < evidence or done <= 0:
             return None
         return max(0.0, (target - self.last_v) * span / done - (now - self.last_t))
 
@@ -233,6 +245,7 @@ class EtaTracker:
     completed: dict[str, float] = field(default_factory=dict)
     last_change: float = 0.0
     last_key: tuple[float, str, str] | None = None
+    step_label: str = ""
 
     def update(self, progress: Progress, now: float) -> Estimate:
         if self.clock_start is None:
@@ -240,10 +253,12 @@ class EtaTracker:
         key = (progress.percent, progress.stage, progress.message)
         if key != self.last_key:
             self.last_change, self.last_key = now, key
-        if progress.stage != self.stage:
+        step = f"{progress.stage}/{progress.label}"
+        if step != self.stage:
             if self.stage is not None:
-                self.completed[self.stage] = now - self.stage_start
-            self.stage, self.stage_start, self.counter_rate = progress.stage, now, None
+                self.completed[self.step_label] = now - self.stage_start
+            self.stage, self.stage_start, self.counter_rate = step, now, None
+            self.step_label = progress.label
         if progress.counter:
             value, total = progress.counter
             rate = self.counter_rate
@@ -254,17 +269,21 @@ class EtaTracker:
             stage_remaining = self.counter_rate.remaining(total, now) if self.counter_rate else None
         else:
             stage_remaining = None
-            hist = self.history.get(progress.stage)
+            hist = (
+                self.history.get(progress.stage)
+                if progress.label == STAGES.get(progress.stage)
+                else None
+            )
             if hist:
                 stage_remaining = max(0.0, hist - (now - self.stage_start)) or None
         if self.percent_rate is None or progress.percent < self.percent_rate.last_v:
             self.percent_rate = _Rate(now, progress.percent, now, progress.percent)
         elif progress.percent > self.percent_rate.last_v:
             self.percent_rate.last_t, self.percent_rate.last_v = now, progress.percent
-        total_remaining = self._history_total(progress.stage, stage_remaining)
+        total_remaining = self._history_total(progress, stage_remaining)
         uncertain = total_remaining is None
         if total_remaining is None:
-            total_remaining = self.percent_rate.remaining(100.0, now)
+            total_remaining = self.percent_rate.remaining(100.0, now, MIN_OVERALL_EVIDENCE_S)
         return Estimate(
             progress.stage,
             progress.label,
@@ -279,9 +298,15 @@ class EtaTracker:
             now - self.last_change,
         )
 
-    def _history_total(self, stage: str, stage_remaining: float | None) -> float | None:
-        order = list(STAGES)
-        if not self.history or stage not in order or stage_remaining is None:
+    def _history_total(self, progress: Progress, stage_remaining: float | None) -> float | None:
+        order, stage = list(STAGES), progress.stage
+        if (
+            not self.history
+            or stage not in order
+            or stage_remaining is None
+            # The last sub-step of a stage ends with the stage; earlier ones do not.
+            or progress.label not in (STAGES[stage], SUB_STEPS[-1])
+        ):
             return None
         later = order[order.index(stage) + 1 :]
         if any(name not in self.history for name in later):

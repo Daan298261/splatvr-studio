@@ -23,6 +23,10 @@ OBSERVED = {
         "Panorama conversion · panoramas 182/448, cube-face images 1095/2688"
     ),
     "已注册 39 张图像": "Registered 39 images",
+    "正在检查可复用结果。此步骤可能耗时较长，请耐心等待": (
+        "Checking reusable results (this can take a while)"
+    ),
+    "正在校验训练图片和相机数据：141/448": "Validating training images and cameras 141/448",
     "正在分析画面（3/90）": "Analysing images (3/90)",
     "正在保存生成检查点": "Saving checkpoint",
     "正在保存生成检查点。此步骤可能耗时较长，请耐心等待": "Saving checkpoint (this can take a while)",  # noqa: E501
@@ -92,13 +96,15 @@ def test_completed_stage_durations_and_history_total() -> None:
     done = tracker.update(
         latest(line(95, "Exporting", "正在校验并发布 final.ply")) or pytest.fail(), 120.0
     )
-    assert done.completed == {"TrainingSplats": 120.0}
+    assert done.completed == {"Gaussian training": 120.0}
 
 
 def test_overall_eta_without_history_is_an_explicit_range() -> None:
     tracker = EtaTracker()
     tracker.update(latest(line(10, "Matching", "正在匹配图像")) or pytest.fail(), 0.0)
-    estimate = tracker.update(latest(line(20, "Matching", "正在匹配图像")) or pytest.fail(), 100.0)
+    early = tracker.update(latest(line(12, "Matching", "正在匹配图像")) or pytest.fail(), 60.0)
+    assert early.total_remaining_s is None  # not enough evidence for an overall rate yet
+    estimate = tracker.update(latest(line(20, "Matching", "正在匹配图像")) or pytest.fail(), 200.0)
     assert estimate.total_uncertain
     assert "roughly" in estimate.lines()[1]
 
@@ -140,3 +146,19 @@ def test_stage_timeline_records_first_seen_offsets_from_complete_lines(tmp_path:
         stream.write(b"ing: y\n 33.00% Matching: z\n")
     timeline.feed(130.0)
     assert timeline.stages == {"ExtractingFrames": 5.0, "Matching": 30.0}
+
+
+def test_panorama_conversion_and_training_are_separate_steps() -> None:
+    tracker = EtaTracker()
+    conv = latest(
+        line(60.5, "TrainingSplats", "正在准备训练图片：全景帧 39/448，六面图片 239/2688")
+    )
+    assert conv is not None
+    assert conv.label == "Panorama conversion"
+    tracker.update(conv, 0.0)
+    train = latest(line(70, "TrainingSplats", "Brush 训练 · 10/30000 步"))
+    assert train is not None
+    assert train.label == "Gaussian training"
+    estimate = tracker.update(train, 1800.0)
+    assert estimate.completed == {"Panorama conversion": 1800.0}
+    assert estimate.stage_elapsed_s == 0.0
