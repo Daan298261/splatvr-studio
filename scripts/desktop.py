@@ -1,6 +1,7 @@
 """Offline Windows case workspace for the existing SplatVR pipeline."""
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -12,8 +13,9 @@ from collections.abc import Callable
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from tkinter import filedialog, messagebox, ttk
+from typing import cast
 
-from reconstruct import RunInterrupted, engine_tools, reconstruct
+from reconstruct import ContinueCheck, RunInterrupted, continue_check, engine_tools, reconstruct
 
 from splatvr_studio.checkpoints import RESUMABLE, attempts, set_aside_work
 from splatvr_studio.local_files import local_path
@@ -30,6 +32,7 @@ from splatvr_studio.progress import (
 from splatvr_studio.reconstruction import project_sources, supports_erp
 from splatvr_studio.scene_package import export_package
 from splatvr_studio.sources import import_collection
+from splatvr_studio.workspace import RunSummary, last_run, recent, remember
 
 NAVY = "#062745"
 BLUE = "#004682"
@@ -81,12 +84,15 @@ def progress_tail(log: Path) -> tuple[float, str] | None:
 
 
 class CaseWorkspace:
-    def __init__(self, root: tk.Tk, upstream: str, *, installed: bool = False) -> None:
+    def __init__(
+        self, root: tk.Tk, upstream: str, *, installed: bool = False, build: str = "development"
+    ) -> None:
         self.root = root
         self.installed = installed
-        root.title("SplatVR Studio")
-        root.geometry("1180x754")
-        root.minsize(958, 730)
+        self.build = build
+        root.title(f"SplatVR Studio {build}")
+        root.geometry("1180x790")
+        root.minsize(958, 760)
         root.configure(bg=SURFACE)
         root.protocol("WM_DELETE_WINDOW", self.close)
         style = ttk.Style(root)
@@ -156,10 +162,25 @@ class CaseWorkspace:
         self.closing = False
         self.events: SimpleQueue[tuple[str, object]] = SimpleQueue()
         self.inputs: list[ttk.Widget] = []
+        self.project_title = tk.StringVar(value="No project loaded")
+        self.project_state = tk.StringVar(
+            value="Open an existing project, or start a new one from videos and photos."
+        )
+        self.start_banner = tk.StringVar()
+        self.recent_empty = tk.StringVar()
+        self.recent_rows: list[tuple[Path, RunSummary | None]] = []
+        self.last_unfinished: Path | None = None
+        self.summary: RunSummary | None = None
+        self.continue_result: ContinueCheck | None = None
+        self.continue_problems: tuple[str, ...] = ()
+        self.continue_token: object | None = None
+        self.auto_continue = False
+        self.view = "start"
         self.layout()
         self.source.trace_add("write", lambda *_: self.refresh_controls())
         self.destination.trace_add("write", lambda *_: self.refresh_controls())
         self.refresh_controls()
+        self.show_start()
         self.root.after(250, self.poll)
 
     def field(
@@ -181,15 +202,37 @@ class CaseWorkspace:
             side="left", padx=26, pady=9
         )
         tk.Label(
-            header, text="LOCAL PROCESSING", bg=NAVY, fg="#a9cce9", font=(FONT, 10, "bold")
+            header,
+            text=f"LOCAL PROCESSING  \u00b7  {self.build.upper()}",
+            bg=NAVY,
+            fg="#a9cce9",
+            font=(FONT, 10, "bold"),
         ).pack(side="right", padx=26)
         tk.Frame(self.root, bg="#2b76aa", height=3).pack(fill="x")
         page = tk.Frame(self.root, bg=SURFACE)
         page.pack(fill="both", expand=True, padx=24, pady=14)
-        tk.Label(page, text="Case workspace", bg=SURFACE, fg=INK, font=(FONT, 22, "bold")).pack(
-            anchor="w"
-        )
-        body = tk.Frame(page, bg=SURFACE)
+        self.start_view = tk.Frame(page, bg=SURFACE)
+        self.layout_start(self.start_view)
+        self.work_view = tk.Frame(page, bg=SURFACE)
+        bar = tk.Frame(self.work_view, bg=SURFACE)
+        bar.pack(fill="x")
+        titles = tk.Frame(bar, bg=SURFACE)
+        titles.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            titles, textvariable=self.project_title, bg=SURFACE, fg=INK, font=(FONT, 20, "bold")
+        ).pack(anchor="w")
+        tk.Label(
+            titles,
+            textvariable=self.project_state,
+            bg=SURFACE,
+            fg=MUTED,
+            font=(FONT, 10),
+            justify="left",
+            wraplength=820,
+        ).pack(anchor="w")
+        self.switch_button = ttk.Button(bar, text="Projects\u2026", command=self.show_start)
+        self.switch_button.pack(side="right", anchor="n")
+        body = tk.Frame(self.work_view, bg=SURFACE)
         body.pack(fill="both", expand=True, pady=(11, 0))
         body.columnconfigure(0, weight=3, uniform="workspace")
         body.columnconfigure(1, weight=2, uniform="workspace")
@@ -210,9 +253,6 @@ class CaseWorkspace:
         recursive.pack(side="left", padx=(10, 0))
         self.inputs.extend((folder_button, recursive))
         self.field(form, "Project folder", self.destination, self.choose_destination)
-        open_button = ttk.Button(form, text="Open existing project…", command=self.choose_project)
-        open_button.pack(side="left")
-        self.inputs.append(open_button)
         self.import_button = ttk.Button(form, text="Import sources", command=self.import_source)
         self.import_button.pack(side="right")
         tk.Label(
@@ -300,7 +340,7 @@ class CaseWorkspace:
             fields, text="Run reconstruction", style="Primary.TButton", command=self.run
         )
         self.run_button.pack(side="right")
-        self.resume_button = ttk.Button(fields, text="Resume", command=self.resume)
+        self.resume_button = ttk.Button(fields, text="Continue run", command=self.resume)
         self.resume_button.pack(side="right", padx=(0, 7))
 
         activity = section(right, "Run activity")
@@ -369,6 +409,250 @@ class CaseWorkspace:
         label.pack(fill="x", padx=20, pady=(0, 12))
         label.bind("<Configure>", lambda event: label.configure(wraplength=max(1, event.width - 4)))
 
+    def layout_start(self, view: tk.Frame) -> None:
+        tk.Label(view, text="Start", bg=SURFACE, fg=INK, font=(FONT, 22, "bold")).pack(anchor="w")
+        tk.Label(
+            view,
+            text="Open a project you already made, or create a new one from videos and photos.",
+            bg=SURFACE,
+            fg=MUTED,
+            font=(FONT, 10),
+        ).pack(anchor="w", pady=(2, 12))
+        self.continue_card = section(view, "Continue where you left off")
+        tk.Label(
+            self.continue_card,
+            textvariable=self.start_banner,
+            bg=PAPER,
+            fg=INK,
+            font=(FONT, 11),
+            justify="left",
+            wraplength=980,
+        ).pack(anchor="w", padx=20)
+        row = tk.Frame(self.continue_card, bg=PAPER)
+        row.pack(anchor="w", padx=20, pady=(8, 14))
+        self.start_continue_button = ttk.Button(
+            row, text="Continue run", style="Primary.TButton", command=self.continue_recent
+        )
+        self.start_continue_button.pack(side="left", padx=(0, 7))
+        self.start_open_last_button = ttk.Button(
+            row,
+            text="Open project",
+            command=self.open_last_unfinished,
+        )
+        self.start_open_last_button.pack(side="left")
+        self.projects_card = section(view, "Projects")
+        self.projects_card.pack(fill="both", expand=True)
+        choices = tk.Frame(self.projects_card, bg=PAPER)
+        choices.pack(anchor="w", padx=20, pady=(0, 12))
+        self.open_button = ttk.Button(
+            choices,
+            text="Open existing project\u2026",
+            style="Primary.TButton",
+            command=self.choose_project,
+        )
+        self.open_button.pack(side="left", padx=(0, 7))
+        self.new_button = ttk.Button(
+            choices, text="New project from sources\u2026", command=self.new_project
+        )
+        self.new_button.pack(side="left")
+        tk.Label(
+            self.projects_card,
+            text="Recent projects",
+            bg=PAPER,
+            fg=INK,
+            font=(FONT, 10, "bold"),
+        ).pack(anchor="w", padx=20)
+        tk.Label(
+            self.projects_card, textvariable=self.recent_empty, bg=PAPER, fg=MUTED, font=(FONT, 10)
+        ).pack(anchor="w", padx=20)
+        columns = ("project", "run", "folder")
+        self.recent_table = ttk.Treeview(
+            self.projects_card, columns=columns, show="headings", height=8, selectmode="browse"
+        )
+        for column, title, width in zip(
+            columns, ("Project", "Last run", "Folder"), (200, 360, 420), strict=True
+        ):
+            self.recent_table.heading(column, text=title)
+            self.recent_table.column(column, width=width)
+        self.recent_table.pack(fill="both", expand=True, padx=20, pady=(4, 8))
+        self.recent_table.bind("<Double-1>", lambda _event: self.open_selected())
+        self.recent_table.bind("<Return>", lambda _event: self.open_selected())
+        self.open_selected_button = ttk.Button(
+            self.projects_card, text="Open selected", command=self.open_selected
+        )
+        self.open_selected_button.pack(anchor="e", padx=20, pady=(0, 12))
+
+    def show_start(self) -> None:
+        if self.busy:
+            return
+        self.refresh_start()
+        self.work_view.pack_forget()
+        self.start_view.pack(fill="both", expand=True)
+        self.view = "start"
+
+    def show_work(self) -> None:
+        self.start_view.pack_forget()
+        self.work_view.pack(fill="both", expand=True)
+        self.view = "work"
+
+    def refresh_start(self) -> None:
+        self.recent_table.delete(*self.recent_table.get_children())
+        self.recent_rows = []
+        for project in recent():
+            summary = last_run(project)
+            self.recent_table.insert(
+                "",
+                "end",
+                iid=str(len(self.recent_rows)),
+                values=(
+                    project.name,
+                    summary.describe() if summary else "No runs yet",
+                    str(project),
+                ),
+            )
+            self.recent_rows.append((project, summary))
+        self.recent_empty.set("" if self.recent_rows else "No recent projects yet.")
+        first = self.recent_rows[0] if self.recent_rows else None
+        self.last_unfinished = first[0] if first and first[1] and first[1].unfinished else None
+        if first is not None and self.last_unfinished is not None and first[1] is not None:
+            summary = first[1]
+            self.start_banner.set(
+                f"{first[0].name}: {summary.describe()}\n"
+                f"Original settings: {summary.settings_text()}\n"
+                "Continue run picks up from the last valid checkpoint."
+            )
+            self.continue_card.pack(fill="x", pady=(0, 12), before=self.projects_card)
+        else:
+            self.start_banner.set("")
+            self.continue_card.pack_forget()
+
+    def open_selected(self) -> None:
+        selected = self.recent_table.selection()
+        if selected:
+            self.open_project(self.recent_rows[int(selected[0])][0])
+
+    def open_last_unfinished(self) -> None:
+        if self.last_unfinished is not None:
+            self.open_project(self.last_unfinished)
+
+    def continue_recent(self) -> None:
+        if self.last_unfinished is not None:
+            self.open_project(self.last_unfinished, auto_continue=True)
+
+    def open_project(self, project: Path, *, auto_continue: bool = False) -> None:
+        if self.busy:
+            return
+        self.auto_continue = auto_continue
+        self.show_work()
+        self.start(
+            "Opening project",
+            "Verifying the imported source checksum.",
+            lambda: ("project", self.read_project(project)),
+        )
+
+    def new_project(self) -> None:
+        if self.busy:
+            return
+        self.project = None
+        self.imported_source = None
+        self.pending_clips = ()
+        self.source.set("")
+        self.destination.set("")
+        self.output = self.log = None
+        self.has_preview = self.has_pair = False
+        self.clip_alignment = []
+        self.summary = None
+        self.resumable = False
+        self.continue_result = None
+        self.continue_problems = ()
+        self.metadata.set("Select video clips or photos from the same static scene.")
+        self.stage.configure(fg=BLUE)
+        self.activity.set("Ready")
+        self.percent.set(0)
+        self.detail.set("Choose sources and a new project folder, then Import sources.")
+        self.result_text.set("Artifacts appear after a successful run.")
+        self.update_project_bar()
+        self.show_work()
+
+    def update_project_bar(self) -> None:
+        if self.project is None:
+            self.project_title.set("New project")
+            self.project_state.set("Choose videos or photos and a new project folder.")
+            return
+        self.project_title.set(f"Project: {self.project.name}")
+        run = f"Last run: {self.summary.describe()}" if self.summary else "No runs yet"
+        self.project_state.set(f"{self.project}\n{run}")
+
+    def check_continue(self) -> None:
+        """Validate the unfinished run off the UI thread (hashes sources and engine)."""
+        project, upstream = self.project, self.engine_root
+        self.continue_result = None
+        self.continue_problems = ()
+        self.continue_token = token = object()
+        if project is None or not self.resumable:
+            self.show_continue()
+            return
+        if upstream is None:
+            self.continue_problems = ("The reconstruction engine is unavailable.",)
+            self.show_continue()
+            return
+
+        def work() -> None:
+            result: ContinueCheck | None = None
+            problems: tuple[str, ...] = ()
+            try:
+                result = continue_check(project, upstream)
+            except (OSError, ValueError, KeyError) as error:
+                problems = (str(error),)
+            self.events.put(("continue", (token, result, problems)))
+
+        threading.Thread(target=work, daemon=True).start()
+        self.show_continue()
+
+    def on_continue(self, value: object) -> None:
+        token, result, problems = cast(tuple[object, ContinueCheck | None, tuple[str, ...]], value)
+        if token is not self.continue_token or self.busy:
+            return
+        self.continue_result = result
+        self.continue_problems = tuple(problems) or (result.problems if result else ())
+        if result is None and not problems:
+            self.resumable = False
+        self.show_continue()
+        if self.auto_continue:
+            self.auto_continue = False
+            if result is not None and result.can_continue:
+                self.resume()
+
+    def show_continue(self) -> None:
+        summary = self.summary
+        if self.busy:
+            return
+        if not (self.resumable and summary is not None and summary.unfinished):
+            self.run_button.configure(text="Run reconstruction")
+            return
+        self.run_button.configure(text="Start new run")
+        self.stage.configure(fg=RED if self.continue_problems else BLUE)
+        self.activity.set(f"Unfinished run \u00b7 {summary.status_label}")
+        if summary.percent is not None:
+            self.percent.set(summary.percent)
+        where = summary.stage or "unknown stage"
+        if summary.percent is not None:
+            where += f" ({summary.percent:.0f}%)"
+        lines = [f"Last stage: {where}", f"Original settings: {summary.settings_text()}"]
+        if summary.detail and summary.status in {"failed", "hung"}:
+            lines.append(f"Reason: {summary.detail}")
+        if self.continue_problems:
+            lines.append("This run can't continue: " + " ".join(self.continue_problems))
+            lines.append("Choose Start new run to reconstruct again with the settings shown.")
+        elif self.continue_result is None:
+            lines.append("Checking the saved checkpoint\u2026")
+        else:
+            lines.append(
+                "Continue run picks up from the last valid checkpoint with the original "
+                "settings. Start new run uses the settings shown here instead."
+            )
+        self.detail.set("\n".join(lines))
+
     def choose_source(self) -> None:
         paths = filedialog.askopenfilenames(
             parent=self.root,
@@ -413,12 +697,7 @@ class CaseWorkspace:
             return
         path = filedialog.askdirectory(parent=self.root, title="Open a SplatVR project")
         if path:
-            project = Path(path)
-            self.start(
-                "Opening project",
-                "Verifying the imported source checksum.",
-                lambda: ("project", self.read_project(project)),
-            )
+            self.open_project(Path(path))
 
     @staticmethod
     def read_project(project: Path) -> tuple[Path, str, str, bool, int]:
@@ -508,6 +787,19 @@ class CaseWorkspace:
             return
         outputs = "both" if cloud and splats else "cloud" if cloud else "splat"
         preview = splats and self.preview.get()
+        if (
+            self.resumable
+            and self.summary is not None
+            and self.summary.unfinished
+            and not messagebox.askyesno(
+                "Start new run",
+                f"The unfinished run ({self.summary.describe()}) will no longer be offered "
+                "for Continue. Its checkpoints stay on disk; you can move them in Run "
+                "history. Start a new run with the settings shown?",
+                parent=self.root,
+            )
+        ):
+            return
         self.history_key = history_key(projection, quality)
 
         self.launch(
@@ -621,6 +913,8 @@ class CaseWorkspace:
                 break
             if kind == "log":
                 self.log = value
+            elif kind == "continue":
+                self.on_continue(value)
             else:
                 self.finish(kind, value)
         if self.busy and self.log is not None:
@@ -698,6 +992,10 @@ class CaseWorkspace:
             self.activity.set("Source verified")
             self.detail.set("Choose Run reconstruction when ready.")
             self.refresh_resumable()
+            opened = self.project
+            with contextlib.suppress(OSError):  # The recent list is only a convenience.
+                if opened is not None:
+                    remember(opened)
         elif kind == "result":
             self.output, report, exports = value
             self.has_preview = report.get("preview") == "preview.html"
@@ -743,6 +1041,13 @@ class CaseWorkspace:
             self.stage.configure(fg=RED)
             self.activity.set("Action stopped")
             self.detail.set(str(value).splitlines()[0][:380] if value else "See the native log.")
+        self.update_project_bar()
+        if kind in {"project", "interrupted"}:
+            self.check_continue()
+        else:
+            self.continue_token = None
+            self.continue_problems = ()
+            self.run_button.configure(text="Run reconstruction")
 
     def refresh_controls(self) -> None:
         for widget in self.inputs:
@@ -762,12 +1067,19 @@ class CaseWorkspace:
             ["!disabled"] if not self.busy and self.want_splats.get() else ["disabled"]
         )
         self.run_button.state(["!disabled"] if available else ["disabled"])
-        can_resume = self.engine_root is not None and active and not self.busy and self.resumable
+        can_resume = (
+            self.engine_root is not None
+            and active
+            and not self.busy
+            and self.resumable
+            and not self.continue_problems
+        )
         self.resume_button.state(["!disabled"] if can_resume else ["disabled"])
         running = self.busy and self.control is not None
         self.pause_button.state(["!disabled"] if running else ["disabled"])
         self.stop_button.state(["!disabled"] if running else ["disabled"])
         self.history_button.state(["disabled"] if self.project is None else ["!disabled"])
+        self.switch_button.state(["disabled"] if self.busy else ["!disabled"])
         if self.project:
             self.active.set(
                 f"Active project  ·  {self.project.name}"
@@ -846,6 +1158,7 @@ class CaseWorkspace:
         except (OSError, ValueError):
             rows = []
         self.resumable = bool(rows) and rows[0].get("status") in RESUMABLE
+        self.summary = last_run(self.project) if self.project else None
 
     def show_history(self) -> None:
         project = self.project
@@ -899,6 +1212,8 @@ class CaseWorkspace:
                 return
             messagebox.showinfo("Cache moved", str(target), parent=window)
             self.refresh_resumable()
+            self.update_project_bar()
+            self.check_continue()
             window.destroy()
 
         ttk.Button(window, text="Move selected cache to 'delete this'", command=clear_cache).pack(
@@ -921,6 +1236,15 @@ class CaseWorkspace:
             )
 
 
+def build_label(script: Path, *, installed: bool) -> str:
+    """Visible build id: the installed folder's previewNN, or 'development'."""
+    if not installed:
+        return "development"
+    folder = script.resolve().parents[2].name
+    match = re.search(r"preview\d+", folder, re.IGNORECASE)
+    return match.group(0).lower() if match else folder
+
+
 def engine_root_for_launch(script: Path, development_root: str, *, installed: bool) -> str:
     if installed:
         return str(script.resolve().parents[2] / "backend")
@@ -934,7 +1258,8 @@ def main() -> None:
     args = parser.parse_args()
     root = tk.Tk()
     upstream = engine_root_for_launch(Path(__file__), args.upstream, installed=args.installed)
-    CaseWorkspace(root, upstream, installed=args.installed)
+    build = build_label(Path(__file__), installed=args.installed)
+    CaseWorkspace(root, upstream, installed=args.installed, build=build)
     root.mainloop()
 
 

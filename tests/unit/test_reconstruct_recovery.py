@@ -178,3 +178,28 @@ def test_unknown_engine_failures_are_reported_in_english(recon: ModuleType, tmp_
         "The engine stopped: Invalid input: Photos in one set have different resolutions: "
         "P_001.png is 1600×3460, expected 1080×2336"
     )
+
+
+def test_continue_check_matches_resume_rules(
+    recon: ModuleType, case: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, upstream = case
+    assert recon.continue_check(project, upstream) is None  # No runs yet.
+    monkeypatch.setattr(recon, "run_native", fake_engine([], NativeStopped("paused")))
+    with pytest.raises(recon.RunInterrupted):
+        recon.reconstruct(project, upstream, 3.0, "fast")
+    monkeypatch.setattr(recon, "engine_supports_resume", lambda _: True)
+    check = recon.continue_check(project, upstream)
+    assert check is not None and check.can_continue
+    assert check.attempt["status"] == "paused"
+    monkeypatch.setattr(recon, "engine_supports_resume", lambda _: False)
+    blocked = recon.continue_check(project, upstream)
+    assert blocked is not None and blocked.problems == (recon.ENGINE_CANNOT_RESUME,)
+    monkeypatch.setattr(recon, "engine_supports_resume", lambda _: True)
+    brush = upstream / "engines/brush/brush_app.exe"
+    brush.write_bytes(b"a different engine build")
+    changed = recon.continue_check(project, upstream)
+    assert changed is not None and not changed.can_continue
+    assert any("engine changed" in problem for problem in changed.problems)
+    with pytest.raises(ValueError, match=r"cannot be resumed: .*engine changed"):
+        recon.reconstruct(project, upstream, 3.0, "fast", resume=True)

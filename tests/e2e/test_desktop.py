@@ -93,3 +93,140 @@ finally:
         check=True,
         timeout=20,
     )
+
+
+def pump(root: object, done: object, timeout_ms: int = 15_000) -> None:
+    """Run the Tk loop until done() is true (or the timeout passes)."""
+
+    def check() -> None:
+        if done():  # type: ignore[operator]
+            root.quit()  # type: ignore[attr-defined]
+        else:
+            root.after(20, check)  # type: ignore[attr-defined]
+
+    root.after(20, check)  # type: ignore[attr-defined]
+    timeout = root.after(timeout_ms, root.quit)  # type: ignore[attr-defined]
+    root.mainloop()  # type: ignore[attr-defined]
+    root.after_cancel(timeout)  # type: ignore[attr-defined]
+
+
+def imported_project(
+    desktop: object, tmp_path: Path, video: Path, *, remembered: bool = True
+) -> Path:
+    # One Tk root per test: build the project with the same import call the button uses.
+    project = tmp_path / "Garden"
+    desktop.import_collection([video], project, recursive=False, executable=None)  # type: ignore[attr-defined]
+    if remembered:
+        desktop.remember(project)  # type: ignore[attr-defined]
+    from splatvr_studio.checkpoints import save_attempt
+
+    save_attempt(
+        project,
+        {
+            "schemaVersion": 1,
+            "runId": "paused1",
+            "status": "paused",
+            "startedAt": "2026-11-26T12:54:00+00:00",
+            "settings": {
+                "quality": "high",
+                "projection": "perspective",
+                "samplingFps": 3.0,
+                "requestedOutputs": "both",
+            },
+            "nativeLog": "runs/paused1/native.log",
+        },
+    )
+    log = project / "runs" / "paused1" / "native.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(" 41.00% Reconstructing: Registering image pair\n", encoding="utf-8")
+    return project
+
+
+def test_start_view_lists_recent_projects_and_continues_the_unfinished_run(
+    tmp_path: Path, video: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scripts = Path(__file__).resolve().parents[2] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    desktop = importlib.import_module("desktop")
+    project = imported_project(desktop, tmp_path, video)  # Importing remembers the project.
+    checks: list[Path] = []
+
+    def compatible(folder: Path, upstream: str) -> object:
+        checks.append(folder)
+        return desktop.ContinueCheck({"runId": "paused1"}, ())
+
+    monkeypatch.setattr(desktop, "continue_check", compatible)
+    root = desktop.tk.Tk()
+    root.withdraw()
+    try:
+        app = desktop.CaseWorkspace(root, upstream=str(tmp_path))
+        assert app.view == "start"
+        rows = [app.recent_table.item(i, "values") for i in app.recent_table.get_children()]
+        assert [row[0] for row in rows] == ["Garden"]
+        assert rows[0][1].startswith("Paused at 41%")
+        assert app.last_unfinished == project
+        assert "Garden: Paused at 41%" in app.start_banner.get()
+        assert "Continue run picks up from the last valid checkpoint" in app.start_banner.get()
+
+        resumed: list[bool] = []
+        app.engine_root = str(tmp_path)
+        app.resume = lambda: resumed.append(True)
+        app.start_continue_button.invoke()
+        pump(root, lambda: bool(resumed))
+        assert resumed == [True] and checks == [project]
+        assert app.view == "work"
+        assert app.project_title.get() == "Project: Garden"
+        assert "Last run: Paused at 41%" in app.project_state.get()
+        assert app.activity.get() == "Unfinished run \u00b7 Paused"
+        assert "Last stage: Camera reconstruction (41%)" in app.detail.get()
+        assert "Original settings: High" in app.detail.get()
+        assert app.run_button.cget("text") == "Start new run"
+        assert app.resume_button.instate(["!disabled"])
+    finally:
+        root.destroy()
+
+
+def test_open_existing_project_explains_when_the_run_cannot_continue(
+    tmp_path: Path, video: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scripts = Path(__file__).resolve().parents[2] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    desktop = importlib.import_module("desktop")
+    project = imported_project(desktop, tmp_path, video, remembered=False)
+    reason = "The selected sources changed since this run."
+    monkeypatch.setattr(
+        desktop, "continue_check", lambda *_: desktop.ContinueCheck({"runId": "x"}, (reason,))
+    )
+    root = desktop.tk.Tk()
+    root.withdraw()
+    try:
+        app = desktop.CaseWorkspace(root, upstream=str(tmp_path))
+        app.engine_root = str(tmp_path)
+        resumed: list[bool] = []
+        app.resume = lambda: resumed.append(True)
+        app.open_project(project)
+        pump(root, lambda: app.continue_result is not None)
+        assert app.continue_problems == (reason,)
+        assert desktop.recent() == [project]  # Opening a project records it as recent.
+        assert "can't continue" in app.detail.get() and reason in app.detail.get()
+        assert "Start new run" in app.detail.get()
+        assert app.resume_button.instate(["disabled"])
+        assert app.run_button.cget("text") == "Start new run"
+        assert resumed == []
+        app.show_start()
+        assert app.view == "start"
+    finally:
+        root.destroy()
+
+
+def test_build_label_names_the_installed_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scripts = Path(__file__).resolve().parents[2] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    desktop = importlib.import_module("desktop")
+    launcher = tmp_path / "SplatVR Studio preview20" / "app" / "scripts" / "desktop.py"
+    assert desktop.build_label(launcher, installed=True) == "preview20"
+    assert desktop.build_label(launcher, installed=False) == "development"
+    other = tmp_path / "SplatVR Studio" / "app" / "scripts" / "desktop.py"
+    assert desktop.build_label(other, installed=True) == "SplatVR Studio"

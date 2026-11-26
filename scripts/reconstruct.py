@@ -16,9 +16,11 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 from uuid import uuid4
 
 from splatvr_studio.checkpoints import (
@@ -145,6 +147,45 @@ def engine_supports_resume(cli: Path) -> bool:
     return any(line.strip().startswith("resume ") for line in help_text.splitlines())
 
 
+ENGINE_CANNOT_RESUME = "This reconstruction engine cannot resume."
+
+
+@dataclass(frozen=True)
+class ContinueCheck:
+    """Whether the newest unfinished run can continue, with every reason it cannot."""
+
+    attempt: dict[str, Any]
+    problems: tuple[str, ...]
+
+    @property
+    def can_continue(self) -> bool:
+        return not self.problems
+
+
+def _continue_check(
+    project: Path, source_rows: list[list[str]], binaries: dict[str, str], cli: Path
+) -> ContinueCheck | None:
+    candidate = resume_candidate(
+        project, sources=[(a, b) for a, b in source_rows], engines=binaries
+    )
+    if candidate is None:
+        return None
+    problems = candidate.problems
+    if not problems and not engine_supports_resume(cli):
+        problems = (ENGINE_CANNOT_RESUME,)
+    return ContinueCheck(candidate.attempt, problems)
+
+
+def continue_check(project: Path, upstream: Path) -> ContinueCheck | None:
+    """The same compatibility check ``reconstruct(resume=True)`` applies, for the UI."""
+    project, upstream = local_path(project), local_path(upstream)
+    sources = project_sources(project)
+    tools = engine_tools(upstream)
+    binaries = {name: file_sha256(path) for name, path in tools.items()}
+    rows = [[source.name, digest] for source, digest in sources]
+    return _continue_check(project, rows, binaries, tools["ooosplatCli"])
+
+
 def engine_tools(upstream: Path) -> dict[str, Path]:
     engines = upstream / "engines"
     tools = {
@@ -254,18 +295,14 @@ def reconstruct(
     source_rows = [[source.name, digest] for source, digest in sources]
     resumed_from = None
     if resume:
-        candidate = resume_candidate(
-            project, sources=[(a, b) for a, b in source_rows], engines=binaries
-        )
-        if candidate is None:
+        check = _continue_check(project, source_rows, binaries, cli)
+        if check is None:
             raise ValueError("This project has no stopped, paused or failed run to resume.")
-        if not candidate.compatible:
-            raise ValueError(
-                "The saved checkpoint cannot be resumed: " + " ".join(candidate.problems)
-            )
-        if not engine_supports_resume(cli):
-            raise ValueError("This reconstruction engine cannot resume. Start a new run.")
-        saved = candidate.attempt["settings"]
+        if check.problems == (ENGINE_CANNOT_RESUME,):
+            raise ValueError(f"{ENGINE_CANNOT_RESUME} Start a new run.")
+        if not check.can_continue:
+            raise ValueError("The saved checkpoint cannot be resumed: " + " ".join(check.problems))
+        saved = check.attempt["settings"]
         fps, quality = float(saved["samplingFps"]), str(saved["quality"])
         projection, outputs, preview = (
             str(saved["projection"]),
@@ -273,7 +310,7 @@ def reconstruct(
             bool(saved["preview"]),
         )
         image_order = str(saved.get("imageOrder", "auto"))
-        resumed_from = candidate.attempt
+        resumed_from = check.attempt
     if not math.isfinite(fps) or not 0.1 <= fps <= 30:
         raise ValueError("Choose a frame sampling rate from 0.1 to 30 FPS.")
     if outputs not in {"cloud", "splat", "both"} or (preview and outputs == "cloud"):
