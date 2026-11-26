@@ -30,5 +30,5 @@ Carry a third reviewed patch, `upstream-patches/ooosplat/0003-brush-training-che
 
 ## Evidence
 - 9 new unit tests in `engines::brush_checkpoint` (interval rule, log parsing, PLY completeness, fingerprint binding, record/latest/prune, incomplete export rejected, shadow dataset, resume args, and the continued learning-rate schedule checked against Brush's formula for default and warm-start rates).
-- Full library suite `cargo test --locked --lib`: 1,150 passed, 0 failed, 49 ignored (pre-existing operator-only tests). `cargo clippy --locked --all-targets`: no warnings in the crate.
+- Full library suite `cargo test --locked --lib`: 1,151 passed, 0 failed, 49 ignored (pre-existing operator-only tests). `cargo clippy --locked --all-targets`: no warnings in the crate.
 - 0001 → 0002 → 0003 apply cleanly to a pristine `git archive d6ae37b`.
