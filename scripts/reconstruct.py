@@ -57,6 +57,7 @@ from splatvr_studio.reconstruction import (
     file_sha256,
     project_sources,
     read_native_result,
+    validate_clip_projection,
     validate_erp_video,
 )
 from splatvr_studio.sources import image_size
@@ -318,8 +319,7 @@ def reconstruct(
         raise ValueError("Choose a frame sampling rate from 0.1 to 30 FPS.")
     if outputs not in {"cloud", "splat", "both"} or (preview and outputs == "cloud"):
         raise ValueError("Choose an output. The HTML preview requires Gaussian splats.")
-    if len(sources) > 1 and projection != "perspective":
-        raise ValueError("Multi-clip projects currently use Perspective for static scenes.")
+    validate_clip_projection(len(sources), projection)
     if preview and not local_path(upstream / ".cache/html-viewer/runtime.js").is_file():
         raise FileNotFoundError("Build the offline viewer with npm run build:html-viewer.")
     settings = {

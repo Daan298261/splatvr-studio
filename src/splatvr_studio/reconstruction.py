@@ -6,7 +6,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .local_files import local_path
 
@@ -121,6 +121,35 @@ def supports_erp(source: Path, width: int, height: int, rotation: int) -> bool:
         and width == 2 * height
         and rotation % 180 == 0
     )
+
+
+def clips_support_erp(sources: list[Path], captures: list[dict[str, Any]]) -> bool:
+    """True when every clip of a multi-clip project is a stitched 2:1 panorama."""
+    return (
+        len(sources) > 1
+        and len(captures) == len(sources)
+        and all(
+            supports_erp(
+                source,
+                int(capture["width"]),
+                int(capture["height"]),
+                int(capture.get("rotationDegrees") or 0),
+            )
+            for source, capture in zip(sources, captures, strict=True)
+        )
+    )
+
+
+def validate_clip_projection(clip_count: int, projection: str) -> None:
+    """Multi-clip projects share one reconstruction: Perspective, or 360° for panoramas.
+
+    Each 360° clip is still validated as a stitched 2:1 MP4 when it is staged.
+    """
+    if clip_count > 1 and projection not in {"perspective", "equirectangular"}:
+        raise ValueError(
+            "Multi-clip projects use Perspective, or 360° when every clip is a stitched "
+            "2:1 panorama."
+        )
 
 
 def validate_erp_video(source: Path, metadata: VideoMetadata) -> None:

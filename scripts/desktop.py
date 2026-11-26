@@ -29,7 +29,7 @@ from splatvr_studio.progress import (
     tail,
     timing_history_path,
 )
-from splatvr_studio.reconstruction import project_sources, supports_erp
+from splatvr_studio.reconstruction import clips_support_erp, project_sources, supports_erp
 from splatvr_studio.resources import ResourceMonitor, Snapshot
 from splatvr_studio.scene_package import export_package
 from splatvr_studio.sources import import_collection, revise_sources, source_inventory
@@ -813,11 +813,15 @@ class CaseWorkspace:
             detail += f" · {', '.join(sorted(sizes))}"
             return project, f"{len(sets)} verified source set(s)", detail, erp, len(sets)
         if len(sources) > 1:
+            manifest = json.loads(local_path(project / "project.json").read_text("utf-8"))
+            erp = clips_support_erp(
+                [source for source, _ in sources], list(manifest.get("captures", []))
+            )
             return (
                 project,
                 f"{len(sources)} verified clips",
-                "Static scene · Multiple clips",
-                False,
+                "Static scene · Multiple clips" + (" · all 2:1 panoramas" if erp else ""),
+                erp,
                 len(sources),
             )
         source, _ = sources[0]
@@ -1078,9 +1082,12 @@ class CaseWorkspace:
             self.projection.set(
                 "360° (stitched ERP)" if self.erp_available else next(iter(PROJECTIONS))
             )
-            if self.erp_available:
+            many_clips = clip_count > 1
+            if self.erp_available and many_clips:
+                hint = "Every clip is a stitched panorama; they share one 360° reconstruction."
+            elif self.erp_available:
                 hint = "Choose 360° only for a confirmed stitched panorama."
-            elif clip_count > 1:
+            elif many_clips:
                 hint = "Use overlapping views of the same static scene."
             else:
                 hint = "Perspective is selected for this video."
