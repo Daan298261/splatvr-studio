@@ -287,3 +287,44 @@ def test_header_shows_live_resource_usage_and_warns_about_low_disk(
     finally:
         root.destroy()
     assert app.monitor_done.is_set()
+
+
+def test_sources_window_lists_and_changes_the_project_sources(
+    tmp_path: Path, video: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scripts = Path(__file__).resolve().parents[2] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    desktop = importlib.import_module("desktop")
+    from tests.unit.test_sources import png
+
+    project = tmp_path / "Garden"
+    desktop.import_collection([video], project, recursive=False, executable=None)
+    photos = tmp_path / "shed"
+    photos.mkdir()
+    for index in range(3):
+        png(photos / f"shed-{index}.png", seed=index)
+    root = new_root()
+    root.withdraw()
+    try:
+        app = desktop.CaseWorkspace(root, upstream=str(tmp_path))
+        app.open_project(project)
+        pump(root, lambda: not app.busy)
+        assert app.sources_button.instate(["!disabled"])
+        app.sources_button.invoke()
+        pump(root, lambda: not app.busy and app.sources_window is not None)
+        table = app.sources_table
+        assert [table.item(i, "values")[1:3] for i in table.get_children()] == [
+            ("Video", video.name)
+        ]
+        app.change_sources(add=(photos,))
+        pump(root, lambda: not app.busy)
+        assert app.activity.get() == "Source verified", app.detail.get()
+        assert "3 photos in 1 set(s)" in app.metadata.get()
+        assert not app.sources_window.winfo_exists()
+        assert len(list((project / "previous-sources").iterdir())) == 1
+        app.change_sources(remove=frozenset({2}))
+        pump(root, lambda: not app.busy)
+        rows = desktop.source_inventory(project)
+        assert [row["name"] for row in rows] == [video.name]
+    finally:
+        root.destroy()

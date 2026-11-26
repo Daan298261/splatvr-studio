@@ -32,7 +32,7 @@ from splatvr_studio.progress import (
 from splatvr_studio.reconstruction import project_sources, supports_erp
 from splatvr_studio.resources import ResourceMonitor, Snapshot
 from splatvr_studio.scene_package import export_package
-from splatvr_studio.sources import import_collection
+from splatvr_studio.sources import import_collection, revise_sources, source_inventory
 from splatvr_studio.workspace import RunSummary, last_run, recent, remember
 
 NAVY = "#062745"
@@ -261,6 +261,9 @@ class CaseWorkspace:
         ).pack(anchor="w")
         self.switch_button = ttk.Button(bar, text="Projects\u2026", command=self.show_start)
         self.switch_button.pack(side="right", anchor="n")
+        self.sources_button = ttk.Button(bar, text="Sources\u2026", command=self.show_sources)
+        self.sources_button.pack(side="right", anchor="n", padx=(0, 7))
+        self.sources_window: tk.Toplevel | None = None
         body = tk.Frame(self.work_view, bg=SURFACE)
         body.pack(fill="both", expand=True, pady=(11, 0))
         body.columnconfigure(0, weight=3, uniform="workspace")
@@ -1013,6 +1016,12 @@ class CaseWorkspace:
         if self.closing:
             self.root.destroy()
             return
+        if kind == "sources":
+            self.open_sources_window(cast(list[dict[str, object]], value))
+            self.activity.set("Sources verified")
+            self.detail.set("Add or remove videos and photos in the Sources window.")
+            self.refresh_controls()
+            return
         if kind == "project":
             self.project, source, metadata, self.erp_available, clip_count = value
             self.imported_source = source
@@ -1128,6 +1137,9 @@ class CaseWorkspace:
         self.pause_button.state(["!disabled"] if running else ["disabled"])
         self.stop_button.state(["!disabled"] if running else ["disabled"])
         self.history_button.state(["disabled"] if self.project is None else ["!disabled"])
+        self.sources_button.state(
+            ["disabled"] if self.project is None or self.busy else ["!disabled"]
+        )
         self.switch_button.state(["disabled"] if self.busy else ["!disabled"])
         if self.project:
             self.active.set(
@@ -1141,6 +1153,119 @@ class CaseWorkspace:
         self.package_button.state(["disabled"] if not self.has_pair or self.busy else ["!disabled"])
         self.preview_button.state(["!disabled"] if self.has_preview else ["disabled"])
         self.alignment_button.state(["!disabled"] if self.clip_alignment else ["disabled"])
+
+    def show_sources(self) -> None:
+        project = self.project
+        if self.busy or project is None:
+            return
+        self.start(
+            "Checking sources",
+            "Verifying the checksums of every source in this project.",
+            lambda: ("sources", source_inventory(project)),
+        )
+
+    def open_sources_window(self, rows: list[dict[str, object]]) -> None:
+        if self.sources_window is not None and self.sources_window.winfo_exists():
+            self.sources_window.destroy()
+        window = self.sources_window = tk.Toplevel(self.root)
+        window.title(f"Sources \u00b7 {self.project.name if self.project else ''}")
+        window.geometry("760x420")
+        window.configure(bg=PAPER)
+        tk.Label(
+            window,
+            text=(
+                "Every source was re-verified. Adding or removing sources re-imports the project's"
+                " sources; the previous ones are kept in the previous-sources folder. A run made"
+                " with other sources can't be continued afterwards."
+            ),
+            bg=PAPER,
+            fg=MUTED,
+            font=(FONT, 10),
+            justify="left",
+            wraplength=720,
+        ).pack(anchor="w", padx=16, pady=(12, 8))
+        columns = ("index", "kind", "name", "detail")
+        table = self.sources_table = ttk.Treeview(window, columns=columns, show="headings")
+        for column, title, width in zip(
+            columns, ("#", "Type", "Name", "Details"), (40, 80, 260, 340), strict=True
+        ):
+            table.heading(column, text=title)
+            table.column(column, width=width, anchor="w")
+        for row in rows:
+            table.insert(
+                "",
+                "end",
+                iid=str(row["index"]),
+                values=(row["index"], row["kind"], row["name"], row["detail"]),
+            )
+        table.pack(fill="both", expand=True, padx=16)
+        actions = tk.Frame(window, bg=PAPER)
+        actions.pack(fill="x", padx=16, pady=12)
+        ttk.Button(actions, text="Add videos or photos\u2026", command=self.add_source_files).pack(
+            side="left", padx=(0, 7)
+        )
+        ttk.Button(actions, text="Add image folder\u2026", command=self.add_source_folder).pack(
+            side="left", padx=(0, 7)
+        )
+        ttk.Button(actions, text="Remove selected", command=self.remove_selected_sources).pack(
+            side="left"
+        )
+        ttk.Button(actions, text="Close", command=window.destroy).pack(side="right")
+
+    def add_source_files(self) -> None:
+        paths = filedialog.askopenfilenames(
+            parent=self.sources_window or self.root,
+            title="Add videos or photos of the same scene",
+            filetypes=[("Videos and photos", "*.mp4 *.mov *.jpg *.jpeg *.png")],
+        )
+        if paths:
+            self.change_sources(add=tuple(Path(path) for path in paths))
+
+    def add_source_folder(self) -> None:
+        path = filedialog.askdirectory(
+            parent=self.sources_window or self.root, title="Add a folder of photos"
+        )
+        if path:
+            self.change_sources(add=(Path(path),))
+
+    def remove_selected_sources(self) -> None:
+        selected = {int(item) for item in self.sources_table.selection()}
+        if selected:
+            self.change_sources(remove=frozenset(selected))
+
+    def change_sources(
+        self, *, add: tuple[Path, ...] = (), remove: frozenset[int] = frozenset(), ask: bool = True
+    ) -> None:
+        project = self.project
+        if self.busy or project is None or not (add or remove):
+            return
+        summary = self.summary
+        if (
+            ask
+            and summary is not None
+            and summary.unfinished
+            and not messagebox.askyesno(
+                "Change sources",
+                "This project has an unfinished run. After changing its sources that run can't"
+                " be continued; you can start a new run. Change the sources?",
+                parent=self.sources_window or self.root,
+            )
+        ):
+            return
+        if self.sources_window is not None and self.sources_window.winfo_exists():
+            self.sources_window.destroy()
+        probe = str(local_path(Path(self.engine_probe))) if self.engine_probe else None
+        recursive = self.recursive.get()
+
+        def job() -> tuple[str, object]:
+            revise_sources(project, add=add, remove=remove, recursive=recursive, executable=probe)
+            return "project", self.read_project(project)
+
+        self.start(
+            "Updating sources",
+            "Copying and verifying sources. The previous sources are kept in previous-sources.",
+            job,
+        )
 
     def show_alignment(self) -> None:
         window = tk.Toplevel(self.root)
