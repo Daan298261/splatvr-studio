@@ -142,3 +142,31 @@ def test_multi_clip_projects_allow_360_only_for_all_panorama_clips() -> None:
     validate_clip_projection(1, "auto")
     with pytest.raises(ValueError, match="Multi-clip projects use Perspective, or 360"):
         validate_clip_projection(2, "auto")
+
+
+def test_file_sha256_caches_and_invalidates_on_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    from splatvr_studio.reconstruction import clear_sha256_cache, file_sha256
+
+    clear_sha256_cache()
+    target = tmp_path / "sample.bin"
+    target.write_bytes(b"first-payload")
+    calls = 0
+    real_digest = hashlib.file_digest
+
+    def counted_digest(*args: object, **kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        return real_digest(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(hashlib, "file_digest", counted_digest)
+    first = file_sha256(target)
+    second = file_sha256(target)
+    assert first == second and calls == 1
+
+    target.write_bytes(b"changed-payload-longer")
+    third = file_sha256(target)
+    assert third != first and calls == 2

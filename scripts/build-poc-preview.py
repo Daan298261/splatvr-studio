@@ -25,22 +25,33 @@ def main() -> None:
     parser.add_argument(
         "--panorama-front", action="store_true", help="Use the first ERP front face"
     )
+    parser.add_argument(
+        "--splat-count",
+        type=int,
+        help="Pre-validated vertex count from collect-poc-exports (skips re-validating scene.ply)",
+    )
     args = parser.parse_args()
     if args.panorama_front and not args.colmap_text:
         parser.error("--panorama-front requires --colmap-text")
+    if args.splat_count is not None and args.splat_count <= 0:
+        parser.error("--splat-count must be a positive integer")
     upstream, scene, view, output = map(
         local_path, (args.upstream, args.scene, args.view, args.output)
     )
     if output.exists():
         raise FileExistsError(output)
-    info = validate_ply(scene, "gaussian")
+    splat_count = (
+        args.splat_count
+        if args.splat_count is not None
+        else validate_ply(scene, "gaussian").vertices
+    )
     camera = (
         camera_view(view, panorama=args.panorama_front)
         if args.colmap_text
         else json.loads(view.read_text("utf-8"))
     )
     settings = json.dumps(
-        {"locale": "en", "splatCount": info.vertices, "view": camera},
+        {"locale": "en", "splatCount": splat_count, "view": camera},
         allow_nan=False,
     ).replace("<", "\\u003c")
     style = local_path(upstream / "html-viewer/style.css").read_text("utf-8")

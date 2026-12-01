@@ -67,3 +67,32 @@ def test_real_windows_counters_are_plausible(tmp_path: Path) -> None:
     assert snap.ram_total_gb is not None and snap.ram_used_gb is not None
     assert 0 < snap.ram_used_gb < snap.ram_total_gb
     assert snap.disk_free_gb is not None and snap.disk_free_gb > 0
+
+
+def test_vram_preflight_warns_on_low_free_vram_or_competing_apps() -> None:
+    from splatvr_studio.resources import (
+        competing_gpu_processes,
+        free_vram_mib,
+        vram_preflight_warning,
+    )
+
+    def healthy(command: list[str]) -> str:
+        if "memory.free" in command[1]:
+            return "13000, 16303\n"
+        return "9999, small.exe, 512\n"
+
+    assert free_vram_mib("nvidia-smi", healthy) == 13000
+    assert competing_gpu_processes("nvidia-smi", healthy) == []
+    assert vram_preflight_warning("nvidia-smi", healthy) is None
+
+    def crowded(command: list[str]) -> str:
+        if "memory.free" in command[1]:
+            return "4200, 16303\n"
+        return "42, C:\\Apps\\strata-poly.exe, 11800\n99, self.exe, 4096\n"
+
+    competitors = competing_gpu_processes("nvidia-smi", crowded, exclude_pid=99)
+    assert competitors == [(42, "strata-poly.exe", 11800)]
+    warning = vram_preflight_warning("nvidia-smi", crowded, exclude_pid=99)
+    assert warning is not None
+    assert "4.1/15.9 GiB" in warning
+    assert "strata-poly.exe (11.5 GiB)" in warning

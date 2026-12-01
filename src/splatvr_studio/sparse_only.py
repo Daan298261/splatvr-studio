@@ -49,15 +49,25 @@ def authoritative_model(project: Path) -> Path:
 def sparse_model_ready(native_root: Path, log: Path, offset: int) -> Callable[[], bool]:
     """A poll predicate: training preparation started and the sparse model is stable."""
     seen: list[tuple[int, ...]] = []
+    cursor = offset
+    training_started = False
+    overlap = len(TRAINING_STAGE) - 1
 
     def ready() -> bool:
-        try:
-            with log.open("rb") as stream:
-                stream.seek(offset)
-                if TRAINING_STAGE not in stream.read():
-                    return False
-        except OSError:
-            return False
+        nonlocal cursor, training_started
+        if not training_started:
+            try:
+                with log.open("rb") as stream:
+                    stream.seek(cursor)
+                    chunk = stream.read()
+            except OSError:
+                return False
+            if TRAINING_STAGE in chunk:
+                training_started = True
+            elif len(chunk) > overlap:
+                cursor += len(chunk) - overlap
+            if not training_started:
+                return False
         project = native_project(native_root)
         if project is None:
             return False

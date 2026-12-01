@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -15,6 +16,9 @@ if TYPE_CHECKING:
 
 _NATIVE_SUMMARY_LIMIT = 256 * 1024
 COVERAGE_REVIEW_RATIO = 0.8
+_SHA256_CACHE_LIMIT = 2048
+_SHA256_CACHE_LOCK = threading.Lock()
+_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
 
 
 @dataclass(frozen=True)
@@ -35,9 +39,26 @@ class NativeResult:
         return self.registered_ratio < COVERAGE_REVIEW_RATIO
 
 
+def clear_sha256_cache() -> None:
+    with _SHA256_CACHE_LOCK:
+        _SHA256_CACHE.clear()
+
+
 def file_sha256(path: Path) -> str:
-    with path.open("rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest()
+    resolved = local_path(path)
+    stat_info = resolved.stat()
+    key = (str(resolved), stat_info.st_size, stat_info.st_mtime_ns)
+    with _SHA256_CACHE_LOCK:
+        cached = _SHA256_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with resolved.open("rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    with _SHA256_CACHE_LOCK:
+        if len(_SHA256_CACHE) >= _SHA256_CACHE_LIMIT:
+            _SHA256_CACHE.clear()
+        _SHA256_CACHE[key] = digest
+    return digest
 
 
 def project_source(project: Path) -> tuple[Path, str]:

@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import socket
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 CONFIDENCE = 1.5
 STRIDE = 10
+MAX_SEED_POINTS = 50_000
 SCALE_FRAMES, WINDOW, KEYFRAME_INTERVAL = 2, 12, 4  # bounded cache measured in LING-01
 
 
@@ -49,7 +52,10 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     for name in ("source", "package", "checkpoint", "frames", "dataset"):
         parser.add_argument(f"--{name}", required=True, type=Path)
+    parser.add_argument("--max-points", type=int, default=MAX_SEED_POINTS)
     args = parser.parse_args()
+    if args.max_points < 1:
+        parser.error("--max-points must be >= 1")
     sys.path[:0] = [str(args.source), str(args.package)]
     refuse_network()
 
@@ -66,6 +72,9 @@ def main() -> int:
     if not torch.cuda.is_available():
         sys.stderr.write("LingBot-Map needs a CUDA GPU; none is available.\n")
         return 2
+    if torch.cuda.get_device_capability()[0] >= 8:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     paths = sorted(str(path) for path in args.frames.iterdir())
     started = time.monotonic()
     images = load_and_preprocess_images(paths, mode="crop", image_size=518, patch_size=14)
@@ -82,15 +91,16 @@ def main() -> int:
         use_sdpa=True,
         camera_num_iterations=4,
     )
-    state = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    state = torch.load(args.checkpoint, map_location="cpu", weights_only=True, mmap=True)
     model.load_state_dict(state.get("model", state), strict=True)
+    del state
     device = torch.device("cuda")
     model = model.to(device).eval()
     dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
     model.aggregator = model.aggregator.to(dtype=dtype)
     print(f"Model ready in {time.monotonic() - started:.1f}s", flush=True)
     inferred = time.monotonic()
-    with torch.no_grad(), torch.amp.autocast("cuda", dtype=dtype):
+    with torch.inference_mode(), torch.amp.autocast("cuda", dtype=dtype):
         predictions = model.inference_streaming(
             images.to(device),
             num_scale_frames=SCALE_FRAMES,
@@ -115,11 +125,19 @@ def main() -> int:
     target = args.dataset / "images"
     target.mkdir(parents=True)
     names = [f"{index:06d}.png" for index in range(len(paths))]
+
+    def save_image(item: tuple[int, str]) -> None:
+        index, name = item
+        Image.fromarray(pixels[index]).save(target / name, format="PNG", compress_level=1)
+
+    workers = min(8, max(1, os.cpu_count() or 1), len(names))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(save_image, enumerate(names)))
+
     height, width = depth.shape[1:]
     vs, us = np.mgrid[0:height:STRIDE, 0:width:STRIDE]
     xyz_all, rgb_all = [], []
-    for index, name in enumerate(names):
-        Image.fromarray(pixels[index]).save(target / name)
+    for index in range(len(names)):
         d, c = depth[index][vs, us], conf[index][vs, us]
         keep = np.isfinite(d) & (d > 0) & (c >= CONFIDENCE)
         u, v, z = us[keep], vs[keep], d[keep]
@@ -129,8 +147,13 @@ def main() -> int:
         xyz_all.append((cam - translation) @ rotation)  # Rᵀ(x - t)
         rgb_all.append(pixels[index][v, u])
     xyz = np.concatenate(xyz_all)
+    rgb = np.concatenate(rgb_all)
     finite = np.isfinite(xyz).all(axis=1)
-    count = write_points(args.dataset / "points.ply", xyz[finite], np.concatenate(rgb_all)[finite])
+    xyz, rgb = xyz[finite], rgb[finite]
+    if len(xyz) > args.max_points:
+        pick = np.linspace(0, len(xyz) - 1, args.max_points, dtype=np.int64)
+        xyz, rgb = xyz[pick], rgb[pick]
+    count = write_points(args.dataset / "points.ply", xyz, rgb)
     if count == 0:
         sys.stderr.write("LingBot-Map produced no confident depth points.\n")
         return 3

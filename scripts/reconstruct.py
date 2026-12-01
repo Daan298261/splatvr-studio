@@ -60,6 +60,7 @@ from splatvr_studio.reconstruction import (
     validate_clip_projection,
     validate_erp_video,
 )
+from splatvr_studio.resources import vram_preflight_warning
 from splatvr_studio.sources import image_size
 from splatvr_studio.sparse_only import sparse_model_ready, sparse_result
 
@@ -204,10 +205,29 @@ def engine_tools(upstream: Path) -> dict[str, Path]:
     return tools
 
 
+def _stage_file(source: Path, target: Path, expected_sha256: str) -> None:
+    """Hardlink a verified immutable source on the same volume, falling back to verified copy."""
+    if target.is_file():
+        with contextlib.suppress(OSError):
+            if os.path.samefile(source, target):
+                return
+        if file_sha256(target) == expected_sha256:
+            return
+    partial = target.with_name(f".{target.name}.partial")
+    with contextlib.suppress(FileNotFoundError):
+        partial.unlink()
+    try:
+        os.link(source, partial)
+    except OSError:
+        shutil.copyfile(source, partial)
+        check_source_snapshot(partial, expected_sha256)
+    os.replace(partial, target)
+
+
 def stage_sources(
     sources: list[tuple[Path, str]], work: Path, ffprobe: Path, projection: str
 ) -> list[str]:
-    """Snapshot imported sources into the durable work root, reusing verified copies."""
+    """Snapshot imported sources into the durable work root, reusing verified hardlinks/copies."""
     folder = work / "sources"
     folder.mkdir(parents=True, exist_ok=True)
     staged = []
@@ -226,11 +246,7 @@ def stage_sources(
         target = folder / (
             source.name if len(sources) == 1 else f"{index:04d}{source.suffix.lower()}"
         )
-        if not target.is_file() or file_sha256(target) != digest:
-            partial = target.with_name(f".{target.name}.partial")
-            shutil.copyfile(source, partial)
-            check_source_snapshot(partial, digest)
-            os.replace(partial, target)
+        _stage_file(source, target, digest)
         metadata = probe_video(target, executable=str(ffprobe))
         if projection == "equirectangular":
             validate_erp_video(target, metadata)
@@ -239,7 +255,7 @@ def stage_sources(
 
 
 def stage_image_set(source: Path, target: Path) -> Path:
-    """Copy a verified project image set into the work root, reusing identical files."""
+    """Hardlink or copy a verified project image set into the work root."""
     target.mkdir(parents=True, exist_ok=True)
     wanted = {path.name for path in source.iterdir() if path.is_file()}
     extra = sorted(path.name for path in target.iterdir() if path.name not in wanted)
@@ -248,13 +264,13 @@ def stage_image_set(source: Path, target: Path) -> Path:
     for image in sorted(source.iterdir()):
         if not image.is_file():
             continue
-        digest = file_sha256(image)
         copied = target / image.name
-        if not copied.is_file() or file_sha256(copied) != digest:
-            partial = target.with_name(f".{target.name}.{image.name}.partial")
-            shutil.copyfile(image, partial)
-            check_source_snapshot(partial, digest)
-            os.replace(partial, copied)
+        if copied.is_file():
+            with contextlib.suppress(OSError):
+                if os.path.samefile(image, copied):
+                    continue
+        digest = file_sha256(image)
+        _stage_file(image, copied, digest)
     return target
 
 
@@ -342,6 +358,13 @@ def reconstruct(
     else:
         sys.stderr.write(f"Reconstructing locally. Progress log: {log}\n")
         sys.stderr.flush()
+    vram_warning = vram_preflight_warning()
+    if vram_warning:
+        with log.open("a", encoding="utf-8") as stream:
+            stream.write(f"Preflight warning: {vram_warning}\n")
+        if on_log is None:
+            sys.stderr.write(f"{vram_warning}\n")
+            sys.stderr.flush()
     work = Path(resumed_from["workRoot"]) if resumed_from else durable_work_root(project) / job.name
     native = work / "native"
     attempt: dict[str, object] = {

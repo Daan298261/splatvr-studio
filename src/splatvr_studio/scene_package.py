@@ -1,5 +1,6 @@
 """Portable, inert interchange for a validated SplatVR scene and sparse cloud."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -11,7 +12,7 @@ from typing import Any, BinaryIO
 from zipfile import ZIP_STORED, BadZipFile, ZipFile
 
 from .local_files import local_path
-from .ply import PlyKind, validate_ply
+from .ply import PlyKind, validate_ply, validate_ply_header
 
 MANIFEST = "scene-package.json"
 ASSETS: tuple[tuple[str, str, PlyKind], ...] = (
@@ -94,7 +95,14 @@ def check_archive_directory(stream: BinaryIO) -> None:
         raise ValueError("Unexpected archive entries or directory extent.")
 
 
-def verify_assets(directory: Path, entries: object) -> dict[str, object]:
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def verify_assets(
+    directory: Path, entries: object, *, trusted_manifest: bool = False
+) -> dict[str, object]:
     if not isinstance(entries, dict):
         raise TypeError("Package assets are missing.")
     verified: dict[str, object] = {}
@@ -105,14 +113,19 @@ def verify_assets(directory: Path, entries: object) -> dict[str, object]:
         path = local_path(directory / name)
         if path.stat().st_size > MAX_ASSET:
             raise ValueError(f"{name} exceeds the 8 GiB package limit.")
-        info = validate_ply(path, kind)
+        if trusted_manifest:
+            vertices = validate_ply_header(path, kind)
+            sha = _file_sha256(path)
+        else:
+            info = validate_ply(path, kind)
+            vertices, sha = info.vertices, info.sha256
         if (
-            entry.get("sha256") != info.sha256
+            entry.get("sha256") != sha
             or type(entry.get("vertices")) is not int
-            or entry["vertices"] != info.vertices
+            or entry["vertices"] != vertices
         ):
             raise ValueError(f"{name} checksum or vertex count differs.")
-        verified[role] = {"path": name, "sha256": info.sha256, "vertices": info.vertices}
+        verified[role] = {"path": name, "sha256": sha, "vertices": vertices}
     return verified
 
 
@@ -124,24 +137,18 @@ def export_package(result: Path, output: Path) -> Path:
         manifest = read_manifest(stream.read(MAX_MANIFEST + 1))
     if manifest.get("coordinateFrame", COORDINATES) != COORDINATES:
         raise ValueError("Unsupported source coordinate frame.")
+    receipt = {
+        "schemaVersion": 1,
+        "target": "colmap-aligned-gaussian-ply",
+        "coordinateFrame": COORDINATES,
+        "assets": verify_assets(result, manifest, trusted_manifest=True),
+    }
     with TemporaryDirectory(prefix=".scene-package-", dir=output.parent) as directory:
-        stage = Path(directory)
-        for _, name, _ in ASSETS:
-            source = local_path(result / name)
-            if source.stat().st_size > MAX_ASSET:
-                raise ValueError(f"{name} exceeds the 8 GiB package limit.")
-            shutil.copyfile(source, stage / name)
-        receipt = {
-            "schemaVersion": 1,
-            "target": "colmap-aligned-gaussian-ply",
-            "coordinateFrame": COORDINATES,
-            "assets": verify_assets(stage, manifest),
-        }
-        archive = stage / "output.zip"
+        archive = Path(directory) / "output.zip"
         with ZipFile(archive, "x", compression=ZIP_STORED) as package:
             package.writestr(MANIFEST, json.dumps(receipt, indent=2) + "\n")
             for _, name, _ in ASSETS:
-                package.write(stage / name, name)
+                package.write(local_path(result / name), name)
         if os.name == "nt":
             archive.rename(output)
         else:

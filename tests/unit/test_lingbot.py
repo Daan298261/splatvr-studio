@@ -128,7 +128,21 @@ def test_commands_are_offline_and_use_the_native_brush_presets(tmp_path: Path) -
     brush = lingbot.brush_command(Path("brush.exe"), Path("d"), Path("o"), "balanced")
     assert brush[brush.index("--total-train-iters") + 1] == "15000"
     assert brush[brush.index("--max-resolution") + 1] == "1600"
+    assert brush[brush.index("--max-splats") + 1] == "1500000"
+    assert brush[brush.index("--refine-every") + 1] == "200"
+    assert brush[brush.index("--growth-grad-threshold") + 1] == "0.002"
+    assert brush[brush.index("--growth-select-fraction") + 1] == "0.12"
+    assert brush[brush.index("--growth-stop-iter") + 1] == "11250"
+    assert brush[brush.index("--max-scene-batch-cache-size") + 1] == "2GiB"
     assert brush[-1] == "d"
+    tight = lingbot.brush_command(
+        Path("brush.exe"), Path("d"), Path("o"), "high", available_vram_mib=5000
+    )
+    assert tight[tight.index("--max-splats") + 1] == "750000"
+    medium = lingbot.brush_command(
+        Path("brush.exe"), Path("d"), Path("o"), "high", available_vram_mib=9000
+    )
+    assert medium[medium.index("--max-splats") + 1] == "1250000"
     env = lingbot.offline_env()
     assert env["HF_HUB_OFFLINE"] == "1" and env["PYTHONNOUSERSITE"] == "1"
     assert env["RUST_LOG"] == "info"  # Preview22 GPU run: Brush logged nothing otherwise

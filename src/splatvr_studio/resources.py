@@ -12,7 +12,11 @@ from pathlib import Path
 
 GIB = 1024**3
 LOW_DISK_GB = 20.0
+LOW_FREE_VRAM_MIB = 8192
+COMPETING_VRAM_MIB = 2048
 GPU_QUERY = "--query-gpu=utilization.gpu,memory.used,memory.total"
+VRAM_FREE_QUERY = "--query-gpu=memory.free,memory.total"
+COMPUTE_APPS_QUERY = "--query-compute-apps=pid,process_name,used_gpu_memory"
 CREATE_NO_WINDOW = 0x08000000
 
 
@@ -116,6 +120,100 @@ def gpu(smi: str | None, runner: Runner = run_smi) -> tuple[float, float, float]
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
         return None
     return percent, used / 1024, total / 1024  # nvidia-smi reports MiB.
+
+
+def gpu_memory_mib(
+    smi: str | None = None, runner: Runner = run_smi
+) -> tuple[int, int] | None:
+    """(free MiB, total MiB) of the first NVIDIA GPU, or None."""
+    executable = smi if smi is not None else shutil.which("nvidia-smi")
+    if not executable:
+        return None
+    try:
+        line = (
+            runner([executable, VRAM_FREE_QUERY, "--format=csv,noheader,nounits"])
+            .strip()
+            .splitlines()[0]
+        )
+        free_mib, total_mib = (int(float(value.strip())) for value in line.split(","))
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+    if total_mib <= 0 or free_mib < 0:
+        return None
+    return free_mib, total_mib
+
+
+def free_vram_mib(smi: str | None = None, runner: Runner = run_smi) -> int | None:
+    """Free GPU memory in MiB on the first NVIDIA GPU, or None."""
+    memory_info = gpu_memory_mib(smi, runner)
+    return memory_info[0] if memory_info is not None else None
+
+
+def competing_gpu_processes(
+    smi: str | None = None,
+    runner: Runner = run_smi,
+    *,
+    min_mib: int = COMPETING_VRAM_MIB,
+    exclude_pid: int | None = None,
+) -> list[tuple[int, str, int]]:
+    """Return (pid, process_name, used_mib) for other CUDA processes >= min_mib."""
+    executable = smi if smi is not None else shutil.which("nvidia-smi")
+    if not executable:
+        return []
+    ignored = os.getpid() if exclude_pid is None else exclude_pid
+    try:
+        output = runner([executable, COMPUTE_APPS_QUERY, "--format=csv,noheader,nounits"])
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found: list[tuple[int, str, int]] = []
+    for raw in output.splitlines():
+        parts = [part.strip() for part in raw.split(",")]
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+            used_mib = int(float(parts[-1]))
+        except ValueError:
+            continue
+        if pid == ignored or used_mib < min_mib:
+            continue
+        name = Path(",".join(parts[1:-1])).name or parts[1]
+        found.append((pid, name, used_mib))
+    found.sort(key=lambda row: row[2], reverse=True)
+    return found
+
+
+def vram_preflight_warning(
+    smi: str | None = None,
+    runner: Runner = run_smi,
+    *,
+    low_free_mib: int = LOW_FREE_VRAM_MIB,
+    competitor_mib: int = COMPETING_VRAM_MIB,
+    exclude_pid: int | None = None,
+) -> str | None:
+    """Return an actionable warning when free VRAM is tight or another CUDA app holds >2 GiB."""
+    executable = smi if smi is not None else shutil.which("nvidia-smi")
+    if not executable:
+        return None
+    memory_info = gpu_memory_mib(executable, runner)
+    competitors = competing_gpu_processes(
+        executable, runner, min_mib=competitor_mib, exclude_pid=exclude_pid
+    )
+    low_free = memory_info is not None and memory_info[0] < low_free_mib
+    if not low_free and not competitors:
+        return None
+    details: list[str] = []
+    if memory_info is not None:
+        free_gib, total_gib = memory_info[0] / 1024, memory_info[1] / 1024
+        details.append(f"{free_gib:.1f}/{total_gib:.1f} GiB GPU memory free")
+    if competitors:
+        names = ", ".join(f"{name} ({used / 1024:.1f} GiB)" for _, name, used in competitors[:3])
+        details.append(f"other GPU apps using VRAM: {names}")
+    return (
+        "GPU memory warning: "
+        + "; ".join(details)
+        + ". Close competing GPU apps to avoid WDDM VRAM spilling and severe slowdowns."
+    )
 
 
 class ResourceMonitor:

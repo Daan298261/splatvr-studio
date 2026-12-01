@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,13 @@ from tempfile import TemporaryDirectory
 from splatvr_studio.clip_alignment import alignment_report
 from splatvr_studio.local_files import local_path
 from splatvr_studio.ply import validate_ply
+
+
+def _link_or_copy(source: Path, target: Path) -> None:
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copyfile(source, target)
 
 
 def sha256(path: Path) -> str:
@@ -39,7 +47,14 @@ def convert_model(colmap: Path, model: Path, output: Path, format_name: str) -> 
 
 
 def build_preview(
-    upstream: Path, colmap: Path, model: Path, workspace: Path, scene: Path, *, panorama: bool
+    upstream: Path,
+    colmap: Path,
+    model: Path,
+    workspace: Path,
+    scene: Path,
+    *,
+    panorama: bool,
+    splat_count: int | None = None,
 ) -> dict[str, str]:
     text_model = workspace / "camera-model"
     text_model.mkdir()
@@ -57,6 +72,7 @@ def build_preview(
             str(preview),
             "--colmap-text",
             *(["--panorama-front"] if panorama else []),
+            *(["--splat-count", str(splat_count)] if splat_count is not None else []),
         ],
         check=True,
         timeout=90,
@@ -120,8 +136,9 @@ def main() -> None:
                 "pointsToScene": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
             },
         }
+        gaussian_info = None
         if args.outputs != "cloud":
-            shutil.copyfile(source, scene)
+            _link_or_copy(source, scene)
             gaussian_info = validate_ply(scene, "gaussian")
             manifest["scene"] = {
                 "path": scene.name,
@@ -156,6 +173,7 @@ def main() -> None:
                 Path(work),
                 scene,
                 panorama=panorama,
+                splat_count=gaussian_info.vertices if gaussian_info is not None else None,
             )
         (staged / "exports.json").write_text(
             json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8"

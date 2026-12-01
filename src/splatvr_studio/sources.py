@@ -79,6 +79,15 @@ def sha256(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _copy_and_sha256(source: Path, target: Path) -> str:
+    hasher = hashlib.sha256()
+    with source.open("rb") as src, target.open("wb") as dst:
+        while chunk := src.read(1024 * 1024):
+            hasher.update(chunk)
+            dst.write(chunk)
+    return hasher.hexdigest()
+
+
 def set_digest(images: list[dict[str, object]]) -> str:
     """Identity of an image set: its ordered names and content hashes."""
     text = "\n".join(f"{row['name']}\t{row['sha256']}" for row in images)
@@ -187,9 +196,8 @@ def import_sources(
                 source = members[0]
                 copied = folder / source.name
                 copied.parent.mkdir(parents=True)
-                shutil.copyfile(source, copied)
+                digest = _copy_and_sha256(source, copied)
                 metadata = probe_video(copied, executable=executable)
-                digest = sha256(copied)
                 if digest in seen:
                     raise ValueError(f"{source.name} has identical bytes to {seen[digest]}.")
                 seen[digest] = source.name
@@ -219,20 +227,18 @@ def import_sources(
             names: set[str] = set()
             dims: set[tuple[int, int]] = set()
             for member in members:
-                digest = sha256(member)
-                if digest in seen:
-                    skipped.append({"name": member.name, "duplicateOf": seen[digest]})
-                    continue
                 width, height = image_size(member)
-                dims.add((width, height))
                 name = member.name
                 if name.lower() in names:
                     name = f"{len(images) + 1:05d}_{name}"
-                names.add(name.lower())
                 copied = target / name
-                shutil.copyfile(member, copied)
-                if sha256(copied) != digest:
-                    raise ValueError(f"Copy of {member.name} does not match the original bytes.")
+                digest = _copy_and_sha256(member, copied)
+                if digest in seen:
+                    copied.unlink()
+                    skipped.append({"name": member.name, "duplicateOf": seen[digest]})
+                    continue
+                dims.add((width, height))
+                names.add(name.lower())
                 seen[digest] = f"{label}/{name}"
                 images.append(
                     {

@@ -937,18 +937,13 @@ class CaseWorkspace:
             self.backend.set(next(iter(BACKENDS)))
             self.backend_note.set(problem)
             return
-        try:
-            sources = project_sources(project)
-            lingbot.check_request(sources, projection, fps)
-        except (OSError, ValueError) as error:
-            messagebox.showerror("LingBot-Map", str(error), parent=self.root)
-            return
         scripts = Path(__file__).resolve().parent
         package = Path(lingbot.__file__).resolve().parents[1]
-        self.launch(
-            "Preparing LingBot-Map",
-            "Starting the local LingBot-Map backend (offline).",
-            lambda control: lingbot.run(
+
+        def work(control: RunControl) -> Path:
+            sources = project_sources(project)
+            lingbot.check_request(sources, projection, fps)
+            return lingbot.run(
                 project,
                 sources,
                 engine_tools(upstream),
@@ -959,7 +954,12 @@ class CaseWorkspace:
                 package=package,
                 on_log=lambda path: self.events.put(("log", path)),
                 control=control,
-            ),
+            )
+
+        self.launch(
+            "Preparing LingBot-Map",
+            "Verifying sources and starting the local LingBot-Map backend (offline).",
+            work,
         )
 
     def resume(self) -> None:

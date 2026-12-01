@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 from .local_files import local_path
 from .native_process import NativeHung, NativeStopped, RunControl, run_supervised
 from .ply import PlyInfo, validate_ply
+from .resources import free_vram_mib, vram_preflight_warning
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -51,6 +52,26 @@ REQUIREMENTS = (
 MARKER_SCHEMA = 1
 # Brush steps and maximum resolution per preset, as in the native OOOSplat recipe.
 QUALITY = {"fast": (8000, 1200), "balanced": (15000, 1600), "high": (30000, 2000)}
+
+
+@dataclass(frozen=True)
+class BrushPreset:
+    total_steps: int
+    max_resolution: int
+    max_splats: int
+    refine_every: int
+    growth_grad_threshold: float
+    growth_select_fraction: float
+    growth_stop_iter: int
+
+
+QUALITY_PRESETS: dict[str, BrushPreset] = {
+    "fast": BrushPreset(8000, 1200, 750_000, 200, 0.0025, 0.10, 6000),
+    "balanced": BrushPreset(15000, 1600, 1_500_000, 200, 0.0020, 0.12, 11250),
+    "high": BrushPreset(30000, 2000, 2_500_000, 200, 0.0015, 0.18, 22500),
+}
+BATCH_CACHE_SIZE = "2GiB"
+MIN_RECOMMENDED_VRAM_MIB = 6144
 # Bounded streaming cache that stayed within the 16 GB card in LING-01.
 MAX_FRAMES = 400
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png")
@@ -214,16 +235,52 @@ def infer_command(
     ]
 
 
-def brush_command(brush: Path, dataset: Path, output: Path, quality: str) -> list[str]:
-    steps, resolution = QUALITY[quality]
+def vram_max_splats(quality: str, available_vram_mib: int | None) -> int:
+    """Cap LingBot-Map Brush splat budget using preset defaults and free VRAM headroom."""
+    preset = QUALITY_PRESETS[quality]
+    if available_vram_mib is None:
+        return preset.max_splats
+    if available_vram_mib < 6144:
+        vram_cap = 750_000
+    elif available_vram_mib < 10240:
+        vram_cap = 1_250_000
+    elif available_vram_mib < 14336:
+        vram_cap = 2_000_000
+    else:
+        vram_cap = preset.max_splats
+    return min(preset.max_splats, vram_cap)
+
+
+def brush_command(
+    brush: Path,
+    dataset: Path,
+    output: Path,
+    quality: str,
+    *,
+    available_vram_mib: int | None = None,
+) -> list[str]:
+    preset = QUALITY_PRESETS[quality]
+    max_splats = vram_max_splats(quality, available_vram_mib)
     return [
         str(brush),
         "--total-train-iters",
-        str(steps),
+        str(preset.total_steps),
         "--max-resolution",
-        str(resolution),
+        str(preset.max_resolution),
+        "--max-splats",
+        str(max_splats),
+        "--refine-every",
+        str(preset.refine_every),
+        "--growth-grad-threshold",
+        str(preset.growth_grad_threshold),
+        "--growth-select-fraction",
+        str(preset.growth_select_fraction),
+        "--growth-stop-iter",
+        str(preset.growth_stop_iter),
+        "--max-scene-batch-cache-size",
+        BATCH_CACHE_SIZE,
         "--export-every",
-        str(steps),
+        str(preset.total_steps),
         "--export-path",
         str(output),
         "--export-name",
@@ -268,6 +325,13 @@ def stage_frames(
     return names
 
 
+def _link_or_copy(source: Path, target: Path) -> None:
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copyfile(source, target)
+
+
 def run(
     project: Path,
     sources: Sequence[tuple[Path, str]],
@@ -282,6 +346,8 @@ def run(
     on_log: Callable[[Path], None] | None = None,
     control: RunControl | None = None,
     supervise: Callable[..., object] = run_supervised,
+    vram_mib_probe: Callable[[], int | None] = free_vram_mib,
+    vram_warning_probe: Callable[[], str | None] | None = None,
 ) -> Path:
     """Run LingBot-Map then Brush into runs/<id>/result; returns its result.json."""
     inst = installation or Installation(home())
@@ -333,17 +399,26 @@ def run(
 
     started = datetime.now(UTC)
     work.mkdir(parents=True, exist_ok=True)
+    warning = (
+        vram_warning_probe()
+        if vram_warning_probe is not None
+        else vram_preflight_warning(low_free_mib=MIN_RECOMMENDED_VRAM_MIB)
+    )
+    if warning:
+        with log.open("a", encoding="utf-8") as stream:
+            stream.write(f"Preflight warning: {warning}\n")
     source = local_path(sources[0][0])
     note(2, "ExtractingFrames", "Extracting frames for LingBot-Map")
     names = stage_frames(source, work / "frames", fps, tools["ffmpeg"], step)
     note(15, "Reconstructing", f"LingBot-Map is estimating {len(names)} camera poses")
     step(infer_command(inst, scripts / "lingbot_infer.py", package, work / "frames", dataset))
     summary = json.loads((work / "lingbot.json").read_text("utf-8"))
+    available_vram = vram_mib_probe()
     note(35, "TrainingSplats", "Training Gaussian splats with Brush from LingBot-Map poses")
-    step(brush_command(tools["brush"], dataset, staged, quality))
+    step(brush_command(tools["brush"], dataset, staged, quality, available_vram_mib=available_vram))
     note(97, "Exporting", "Validating exports")
     scene_info = validate_ply(staged / "scene.ply", "gaussian")
-    shutil.copyfile(dataset / "points.ply", staged / "points_predicted.ply")
+    _link_or_copy(dataset / "points.ply", staged / "points_predicted.ply")
     points_info = validate_ply(staged / "points_predicted.ply", "sparse")
 
     def entry(path: str, kind: str, info: PlyInfo) -> dict[str, object]:
