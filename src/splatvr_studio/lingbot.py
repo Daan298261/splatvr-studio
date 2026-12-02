@@ -6,10 +6,12 @@ fully offline afterwards. See ADR 0008; the evaluation gates in ADR 0003 still a
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import shutil
+import sys
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -332,6 +334,11 @@ def _link_or_copy(source: Path, target: Path) -> None:
         shutil.copyfile(source, target)
 
 
+def _file_sha256(path: Path) -> str:
+    with local_path(path).open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
 def run(
     project: Path,
     sources: Sequence[tuple[Path, str]],
@@ -340,6 +347,8 @@ def run(
     quality: str,
     *,
     projection: str = "perspective",
+    preview: bool = False,
+    upstream: Path | None = None,
     scripts: Path,
     package: Path,
     installation: Installation | None = None,
@@ -357,6 +366,13 @@ def run(
     check_request(sources, projection, fps)
     if quality not in QUALITY:
         raise ValueError("Choose the Quick, Balanced or Quality preset.")
+    preview_upstream: Path | None = None
+    if preview:
+        if upstream is None:
+            raise ValueError("Building an offline preview requires a verified OOOSplat checkout.")
+        preview_upstream = local_path(upstream)
+        if not local_path(preview_upstream / ".cache/html-viewer/runtime.js").is_file():
+            raise FileNotFoundError("Build the offline viewer with npm run build:html-viewer.")
     control = control or RunControl()
     project = local_path(project)
     job = project / "runs" / f"lingbot-{uuid.uuid4().hex[:12]}"
@@ -431,14 +447,39 @@ def run(
             "maximum": list(info.maximum),
         }
 
-    exports = {
+    exports: dict[str, object] = {
         "schemaVersion": 1,
         "backend": "lingbot-map",
         "coordinateFrame": {"world": COORDINATES, "scale": "arbitrary"},
         "scene": entry("scene.ply", "gaussian-ply", scene_info),
         "points": entry("points_predicted.ply", "lingbot-predicted-rgb-ply", points_info),
     }
-    report = {
+    if preview_upstream is not None:
+        note(98, "Exporting", "Building offline HTML preview with LingBot-Map minimap")
+        python = Path(sys.executable)
+        if python.name.lower() == "pythonw.exe":
+            python = python.with_name("python.exe")
+        preview_path = staged / "preview.html"
+        step(
+            [
+                str(python),
+                "-B",
+                str(scripts / "build-poc-preview.py"),
+                str(preview_upstream),
+                str(staged / "scene.ply"),
+                str(dataset),
+                str(preview_path),
+                "--lingbot-dataset",
+                "--splat-count",
+                str(scene_info.vertices),
+            ]
+        )
+        exports["preview"] = {
+            "path": preview_path.name,
+            "format": "offline-html",
+            "sha256": _file_sha256(preview_path),
+        }
+    report: dict[str, object] = {
         "schemaVersion": 1,
         "backend": "lingbot-map",
         "completedAt": datetime.now(UTC).isoformat(),
@@ -462,6 +503,8 @@ def run(
         "nativeLog": "../native.log",
         "supervision": {"elapsedSeconds": round((datetime.now(UTC) - started).total_seconds(), 1)},
     }
+    if "preview" in exports:
+        report["preview"] = "preview.html"
     (staged / "exports.json").write_text(json.dumps(exports, indent=2) + "\n", encoding="utf-8")
     (staged / "result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     staged.rename(job / "result")

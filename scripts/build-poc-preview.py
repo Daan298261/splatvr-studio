@@ -9,7 +9,8 @@ from tempfile import TemporaryDirectory
 
 from splatvr_studio.local_files import local_path
 from splatvr_studio.ply import validate_ply
-from splatvr_studio.preview_camera import camera_view
+from splatvr_studio.preview_camera import camera_view, lingbot_camera_view
+from splatvr_studio.preview_minimap import minimap_from_colmap, minimap_from_lingbot
 
 
 def main() -> None:
@@ -17,13 +18,34 @@ def main() -> None:
     parser.add_argument("upstream", type=Path, help="Trusted pinned OOOSplat checkout")
     parser.add_argument("scene", type=Path)
     parser.add_argument(
-        "view", type=Path, help="View JSON, or a COLMAP text model with --colmap-text"
+        "view",
+        type=Path,
+        help=(
+            "View JSON, COLMAP text model with --colmap-text, "
+            "or LingBot-Map dataset with --lingbot-dataset"
+        ),
     )
     parser.add_argument("output", type=Path)
     parser.add_argument("--runtime", type=Path, help="Locally built offline viewer runtime")
-    parser.add_argument("--colmap-text", action="store_true")
+    source_mode = parser.add_mutually_exclusive_group()
+    source_mode.add_argument("--colmap-text", action="store_true")
+    source_mode.add_argument(
+        "--lingbot-dataset",
+        action="store_true",
+        help="Derive camera and top-down minimap from a LingBot-Map dataset directory",
+    )
     parser.add_argument(
         "--panorama-front", action="store_true", help="Use the first ERP front face"
+    )
+    parser.add_argument(
+        "--minimap-lingbot",
+        type=Path,
+        help="Optional LingBot-Map dataset directory for the top-left minimap",
+    )
+    parser.add_argument(
+        "--no-minimap",
+        action="store_true",
+        help="Omit the top-left minimap from the generated HTML preview",
     )
     parser.add_argument(
         "--splat-count",
@@ -33,6 +55,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.panorama_front and not args.colmap_text:
         parser.error("--panorama-front requires --colmap-text")
+    if args.minimap_lingbot is not None and args.no_minimap:
+        parser.error("--minimap-lingbot cannot be combined with --no-minimap")
     if args.splat_count is not None and args.splat_count <= 0:
         parser.error("--splat-count must be a positive integer")
     upstream, scene, view, output = map(
@@ -45,15 +69,30 @@ def main() -> None:
         if args.splat_count is not None
         else validate_ply(scene, "gaussian").vertices
     )
-    camera = (
-        camera_view(view, panorama=args.panorama_front)
-        if args.colmap_text
-        else json.loads(view.read_text("utf-8"))
-    )
-    settings = json.dumps(
-        {"locale": "en", "splatCount": splat_count, "view": camera},
-        allow_nan=False,
-    ).replace("<", "\\u003c")
+    if args.colmap_text:
+        camera = camera_view(view, panorama=args.panorama_front)
+    elif args.lingbot_dataset:
+        camera = lingbot_camera_view(view)
+    else:
+        camera = json.loads(view.read_text("utf-8"))
+
+    minimap: dict[str, object] | None = None
+    if not args.no_minimap:
+        if args.minimap_lingbot is not None:
+            minimap = minimap_from_lingbot(local_path(args.minimap_lingbot))
+        elif args.lingbot_dataset:
+            minimap = minimap_from_lingbot(view)
+        elif args.colmap_text:
+            minimap = minimap_from_colmap(view)
+
+    config_payload: dict[str, object] = {
+        "locale": "en",
+        "splatCount": splat_count,
+        "view": camera,
+    }
+    if minimap is not None:
+        config_payload["minimap"] = minimap
+    settings = json.dumps(config_payload, allow_nan=False).replace("<", "\\u003c")
     style = local_path(upstream / "html-viewer/style.css").read_text("utf-8")
     body = local_path(upstream / "html-viewer/body.html").read_text("utf-8")
     runtime_path = local_path(args.runtime or upstream / ".cache/html-viewer/runtime.js")

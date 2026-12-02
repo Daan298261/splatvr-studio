@@ -168,6 +168,9 @@ class FakeEngines:
             out = Path(command[command.index("--export-path") + 1])
             ply(out / "scene.ply", [f"property float {name}" for name in GAUSSIAN],
                 struct.pack("<14f", *range(14)))  # fmt: skip
+        elif any(str(part).endswith("build-poc-preview.py") for part in command):
+            preview_index = command.index("--lingbot-dataset") - 1
+            Path(command[preview_index]).write_text("<html>preview</html>", encoding="utf-8")
         return SupervisionReport(0, "completed", 1.0, 0.0, 1)
 
 
@@ -206,6 +209,55 @@ def test_run_publishes_a_learned_result(tmp_path: Path, monkeypatch: pytest.Monk
     assert engines.commands[1][engines.commands[1].index("--total-train-iters") + 1] == "8000"
     log = logs[0].read_text("utf-8")
     assert "Reconstructing:" in log and "TrainingSplats:" in log
+
+
+def test_run_with_preview_builds_lingbot_html_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inst = installed(tmp_path / "lb", monkeypatch)
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    for index in range(2):
+        (photos / f"IMG {index}.JPG").write_bytes(b"jpeg")
+    upstream = tmp_path / "upstream"
+    (upstream / ".cache/html-viewer").mkdir(parents=True)
+    (upstream / ".cache/html-viewer/runtime.js").write_text("rt", encoding="utf-8")
+    engines = FakeEngines()
+    report_path = lingbot.run(
+        tmp_path / "project",
+        [(photos, "a" * 64)],
+        {"ffmpeg": Path("ffmpeg.exe"), "brush": Path("brush_app.exe")},
+        2.0,
+        "fast",
+        preview=True,
+        upstream=upstream,
+        scripts=REPO / "scripts",
+        package=REPO / "src",
+        installation=inst,
+        supervise=engines,
+    )
+    report = json.loads(report_path.read_text("utf-8"))
+    exports = json.loads(report_path.with_name("exports.json").read_text("utf-8"))
+    assert report["preview"] == "preview.html"
+    assert exports["preview"]["path"] == "preview.html"
+    assert exports["preview"]["format"] == "offline-html"
+    preview_file = report_path.with_name("preview.html")
+    assert exports["preview"]["sha256"] == hashlib.sha256(preview_file.read_bytes()).hexdigest()
+    assert len(engines.commands) == 3
+    assert "--lingbot-dataset" in engines.commands[2]
+    with pytest.raises(ValueError, match="OOOSplat checkout"):
+        lingbot.run(
+            tmp_path / "project2",
+            [(photos, "a" * 64)],
+            {"ffmpeg": Path("ffmpeg.exe"), "brush": Path("brush_app.exe")},
+            2.0,
+            "fast",
+            preview=True,
+            scripts=REPO / "scripts",
+            package=REPO / "src",
+            installation=inst,
+            supervise=engines,
+        )
 
 
 def test_run_refuses_without_installation_and_reports_stops(

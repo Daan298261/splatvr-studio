@@ -895,7 +895,8 @@ class CaseWorkspace:
             return
         outputs = "both" if cloud and splats else "cloud" if cloud else "splat"
         if self.backend.get() == LINGBOT:
-            self.run_lingbot(project, upstream, fps, quality, projection)
+            preview = splats and self.preview.get()
+            self.run_lingbot(project, upstream, fps, quality, projection, preview=preview)
             return
         preview = splats and self.preview.get()
         if (
@@ -930,7 +931,14 @@ class CaseWorkspace:
         )
 
     def run_lingbot(
-        self, project: Path, upstream: Path, fps: float, quality: str, projection: str
+        self,
+        project: Path,
+        upstream: Path,
+        fps: float,
+        quality: str,
+        projection: str,
+        *,
+        preview: bool = False,
     ) -> None:
         problem = lingbot.status()
         if problem:
@@ -950,6 +958,8 @@ class CaseWorkspace:
                 fps,
                 quality,
                 projection=projection,
+                preview=preview,
+                upstream=upstream if preview else None,
                 scripts=scripts,
                 package=package,
                 on_log=lambda path: self.events.put(("log", path)),
