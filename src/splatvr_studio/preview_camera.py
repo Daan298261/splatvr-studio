@@ -247,15 +247,16 @@ def camera_view(model: Path, *, panorama: bool = False) -> dict[str, object]:
         if len(pose) >= 10
     )
     if panorama:
+        front_suffixes = ("/front.png", "/front.jpg")
         candidates = sorted(
             (pose for pose, _ in views),
             key=lambda pose: (
                 pose[9].partition("/")[0],
-                not pose[9].endswith("/front.png"),
+                not pose[9].endswith(front_suffixes),
                 pose[9],
             ),
         )
-        if not any(pose[9].endswith("/front.png") for pose in candidates):
+        if not any(pose[9].endswith(front_suffixes) for pose in candidates):
             raise ValueError("No registered front cube face for preview.")
     else:
         view, tracks = max(

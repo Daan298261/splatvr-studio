@@ -74,6 +74,17 @@ def test_panorama_preview_uses_front_face_without_training_tracks(tmp_path: Path
         camera_view(tmp_path)
 
 
+def test_panorama_preview_accepts_jpeg_front_face(tmp_path: Path) -> None:
+    (tmp_path / "cameras.txt").write_text("2 PINHOLE 512 512 256 256 256 256\n", encoding="utf-8")
+    (tmp_path / "images.txt").write_text(
+        "1 0 0 1 0 0 0 0 2 erp/frame_0000000000/back.jpg\n\n"
+        "2 1 0 0 0 1 0 0 2 erp/frame_0000000000/front.jpg\n\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "points3D.txt").write_text("1 0 0 4 0 0 0 0\n", encoding="utf-8")
+    assert camera_view(tmp_path, panorama=True)["target"] == [1, 0, 4]
+
+
 def test_panorama_preview_uses_another_face_if_front_has_no_visible_points(tmp_path: Path) -> None:
     (tmp_path / "cameras.txt").write_text("2 PINHOLE 512 512 256 256 256 256\n", encoding="utf-8")
     (tmp_path / "images.txt").write_text(

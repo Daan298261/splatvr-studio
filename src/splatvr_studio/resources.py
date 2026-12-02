@@ -122,9 +122,7 @@ def gpu(smi: str | None, runner: Runner = run_smi) -> tuple[float, float, float]
     return percent, used / 1024, total / 1024  # nvidia-smi reports MiB.
 
 
-def gpu_memory_mib(
-    smi: str | None = None, runner: Runner = run_smi
-) -> tuple[int, int] | None:
+def gpu_memory_mib(smi: str | None = None, runner: Runner = run_smi) -> tuple[int, int] | None:
     """(free MiB, total MiB) of the first NVIDIA GPU, or None."""
     executable = smi if smi is not None else shutil.which("nvidia-smi")
     if not executable:
