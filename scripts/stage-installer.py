@@ -50,7 +50,7 @@ UPSTREAM_PATCHES = {
         "2f5ad0f9959ac733a7a0b4bfe18e3821980b45fe145cc034137543b82ab3bc30"
     ),
     "upstream-patches/ooosplat/0010-wave6b-bicubic-erp-lut.patch": (
-        "42b8bedf3265d213644c60503c075025c2a97a30"
+        "86418d82a667f7271ab6a98401fb4667658eaf8efaf9ea3131b3639cf0248dbc"
     ),
 }
 PINNED = {

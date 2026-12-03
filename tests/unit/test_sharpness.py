@@ -23,9 +23,7 @@ def test_sharpness_prefers_crisp_frame(tmp_path: Path) -> None:
     blurry = tmp_path / "blur.jpg"
     _write_noise(sharp, 1, scale=1.0)
     _write_noise(blurry, 2, scale=0.15)
-    assert sharpness_score(sharp, center_weight=0.55) > sharpness_score(
-        blurry, center_weight=0.55
-    )
+    assert sharpness_score(sharp, center_weight=0.55) > sharpness_score(blurry, center_weight=0.55)
     assert pick_sharpest_burst([blurry, sharp]) == sharp
 
 

@@ -21,8 +21,14 @@ from reconstruct import ContinueCheck, RunInterrupted, continue_check, engine_to
 from splatvr_studio import dnd, lingbot
 from splatvr_studio.checkpoints import RESUMABLE, attempts, set_aside_work
 from splatvr_studio.frame_budget import ClipSpec, allocate_frame_budget, parse_frame_rate
-from splatvr_studio.masking import DESKTOP_MASK_CHOICES, DESKTOP_VALUES, MaskMode, parse_mask_settings, preview_overlay
 from splatvr_studio.local_files import local_path
+from splatvr_studio.masking import (
+    DESKTOP_MASK_CHOICES,
+    DESKTOP_VALUES,
+    MaskMode,
+    parse_mask_settings,
+    preview_overlay,
+)
 from splatvr_studio.native_process import NativeHung, NativeStopped, RunControl, run_supervised
 from splatvr_studio.progress import (
     EtaTracker,
@@ -449,7 +455,9 @@ class CaseWorkspace:
             mask_row, from_=10, to=45, textvariable=self.nadir_angle, width=5, justify="center"
         )
         self.nadir_spin.pack(side="left", padx=(12, 0))
-        tk.Label(mask_row, text="nadir °", bg=PAPER, fg=MUTED, font=(FONT, 9)).pack(side="left", padx=(4, 0))
+        tk.Label(mask_row, text="nadir °", bg=PAPER, fg=MUTED, font=(FONT, 9)).pack(
+            side="left", padx=(4, 0)
+        )
         self.mask_preview = ttk.Button(
             mask_row, text="Preview sample mask", command=self.preview_mask_sample
         )
@@ -897,12 +905,13 @@ class CaseWorkspace:
 
     def refresh_mask_controls(self) -> None:
         mode = DESKTOP_VALUES.get(self.mask_mode.get(), MaskMode.OFF.value)
-        needs_nadir = mode in {"filmer-cone", "filmer", "both"} and PROJECTIONS[self.projection.get()] == "equirectangular"
+        needs_nadir = (
+            mode in {"filmer-cone", "filmer", "both"}
+            and PROJECTIONS[self.projection.get()] == "equirectangular"
+        )
         state = "normal" if needs_nadir else "disabled"
         self.nadir_spin.configure(state=state)
-        self.mask_preview.configure(
-            state="normal" if mode != MaskMode.OFF.value else "disabled"
-        )
+        self.mask_preview.configure(state="normal" if mode != MaskMode.OFF.value else "disabled")
 
     def preview_mask_sample(self) -> None:
         if self.project is None:
@@ -911,18 +920,26 @@ class CaseWorkspace:
         try:
             settings = self.mask_settings_for_ui()
             if not settings.mode.active:
-                messagebox.showinfo("Preview sample mask", "Choose an auto-mask mode first.", parent=self.root)
+                messagebox.showinfo(
+                    "Preview sample mask", "Choose an auto-mask mode first.", parent=self.root
+                )
                 return
             sources = project_sources(self.project)
             sample = next((path for path, _ in sources if path.is_file()), None)
             if sample is None:
                 for path, _ in sources:
                     if path.is_dir():
-                        images = sorted(p for p in path.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png"})
+                        images = sorted(
+                            p
+                            for p in path.iterdir()
+                            if p.suffix.lower() in {".jpg", ".jpeg", ".png"}
+                        )
                         sample = images[len(images) // 2] if images else None
                         break
             if sample is None:
-                raise ValueError("No still frame or photo is available for a mask preview yet.")
+                raise ValueError(  # noqa: TRY301 - UI preview path; keep error beside sample lookup
+                    "No still frame or photo is available for a mask preview yet."
+                )
             projection = PROJECTIONS[self.projection.get()]
             temp = Path(os.environ.get("TEMP", ".")) / "splatvr-mask-preview.png"
             preview_overlay(sample, settings, projection, temp)

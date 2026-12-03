@@ -34,7 +34,6 @@ from splatvr_studio.checkpoints import (
     utc_now,
     write_json_atomic,
 )
-from splatvr_studio.sharpness import append_detail_cli, mode_from_quality, native_quality
 from splatvr_studio.frame_budget import (
     ClipSpec,
     FrameBudgetPlan,
@@ -43,8 +42,8 @@ from splatvr_studio.frame_budget import (
     build_ooosplat_input_manifest,
     parse_frame_rate,
 )
-from splatvr_studio.masking import MaskSettings, parse_mask_settings, prepare_sources_for_masking
 from splatvr_studio.local_files import local_path
+from splatvr_studio.masking import MaskSettings, parse_mask_settings, prepare_sources_for_masking
 from splatvr_studio.media import probe_video
 from splatvr_studio.native_process import (
     DEFAULT_IDLE_LIMIT_S,
@@ -71,6 +70,7 @@ from splatvr_studio.reconstruction import (
     validate_erp_video,
 )
 from splatvr_studio.resources import vram_preflight_warning
+from splatvr_studio.sharpness import append_detail_cli, mode_from_quality, native_quality
 from splatvr_studio.sources import image_size
 from splatvr_studio.sparse_only import sparse_model_ready, sparse_result
 

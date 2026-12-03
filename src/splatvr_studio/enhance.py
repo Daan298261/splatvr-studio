@@ -30,19 +30,20 @@ def spandrel_importable(python: Path | None = None) -> bool:
     """Return whether ``spandrel`` imports in the LingBot venv (no network)."""
     if python is None:
         python = _lingbot_python()
-    if python is None:
+    if python is None or not python.is_file():
         return False
     import subprocess
 
     script = "import spandrel"
-    return (
-        subprocess.run(  # noqa: S603
+    try:
+        completed = subprocess.run(  # noqa: S603
             [str(python), "-c", script],
             capture_output=True,
             check=False,
-        ).returncode
-        == 0
-    )
+        )
+    except OSError:
+        return False
+    return completed.returncode == 0
 
 
 def _lingbot_python() -> Path | None:
