@@ -345,6 +345,7 @@ def reconstruct(
     auto_budget: bool = True,
     max_total_frames: int | None = None,
     mask_settings: MaskSettings | None = None,
+    enhance_frames: str = "off",
 ) -> Path:
     project, upstream = local_path(project), local_path(upstream)
     sources = project_sources(project)
@@ -402,6 +403,7 @@ def reconstruct(
         "maskModel": mask_settings.model,
         "nadirAngle": mask_settings.nadir_degrees,
         "maskDilation": mask_settings.dilation_px,
+        "enhanceFrames": enhance_frames,
         **({"maxTotalFrames": max_total_frames} if max_total_frames is not None else {}),
     }
     jobs = local_path(project / "runs")
@@ -857,6 +859,12 @@ def main() -> int:
     parser.add_argument("--nadir-angle", type=float, default=22.0)
     parser.add_argument("--mask-model", choices=("fast", "accurate"), default="fast")
     parser.add_argument("--mask-dilation", type=int, default=16)
+    parser.add_argument(
+        "--enhance-frames",
+        default="off",
+        choices=("off", "deblur", "sr2x", "both", "intrinsics-only"),
+        help="Optional post-SfM enhance (Wave 6B; requires LingBot venv + local weights)",
+    )
     requests = parser.add_mutually_exclusive_group()
     requests.add_argument(
         "--pause",
@@ -915,6 +923,7 @@ def main() -> int:
             control=control,
             auto_budget=not args.fixed_fps,
             max_total_frames=args.max_total_frames,
+            enhance_frames=args.enhance_frames,
             mask_settings=parse_mask_settings(
                 mode=args.mask_people,
                 nadir_angle=args.nadir_angle,

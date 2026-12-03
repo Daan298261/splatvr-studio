@@ -1,0 +1,456 @@
+diff --git a/src-tauri/src/video/panorama.rs b/src-tauri/src/video/panorama.rs
+index fd41b1a..677cc64 100644
+--- a/src-tauri/src/video/panorama.rs
++++ b/src-tauri/src/video/panorama.rs
+@@ -684,6 +684,50 @@ const BILINEAR_WEIGHT_HALF: u32 = 1 << (BILINEAR_WEIGHT_SHIFT - 1);
+ const BILINEAR_SUBPIXEL_SCALE: f64 = 256.0;
+ const BILINEAR_SUBPIXEL_HALF: u16 = 128;
+ 
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum LutResample {
++    Bilinear,
++    Bicubic,
++}
++
++fn lut_resample_mode() -> LutResample {
++    if detail_sharpness::erp_bicubic_resample() {
++        LutResample::Bicubic
++    } else {
++        LutResample::Bilinear
++    }
++}
++
++/// Uniform Catmull-Rom spline weights for `t in [0, 1]` between the middle two samples.
++fn catmull_rom_1d(t: f64) -> [f64; 4] {
++    let t2 = t * t;
++    let t3 = t2 * t;
++    [
++        -0.5 * t + t2 - 0.5 * t3,
++        1.0 - 2.5 * t2 + 1.5 * t3,
++        0.5 * t + 2.0 * t2 - 1.5 * t3,
++        -0.5 * t2 + 0.5 * t3,
++    ]
++}
++
++fn quantize_bicubic_kernel(wx: [f64; 4], wy: [f64; 4]) -> [u32; 16] {
++    let mut raw = [0.0f64; 16];
++    for (row, &wy) in wy.iter().enumerate() {
++        for (col, &wx) in wx.iter().enumerate() {
++            raw[row * 4 + col] = wx * wy;
++        }
++    }
++    let sum: f64 = raw.iter().sum::<f64>().max(1e-12);
++    let mut out = [0u32; 16];
++    let mut acc = 0u32;
++    for (value, weight) in out.iter_mut().zip(raw.iter()).take(15) {
++        *value = ((weight / sum) * 65536.0).round() as u32;
++        acc += *value;
++    }
++    out[15] = 65536u32.saturating_sub(acc);
++    out
++}
++
+ #[derive(Clone, Copy)]
+ struct BilinearTap {
+     p00: u32,
+@@ -694,17 +738,37 @@ struct BilinearTap {
+     fy_q: u16,
+ }
+ 
++#[derive(Clone, Copy)]
++struct BicubicTap {
++    idx: [u32; 16],
++    w: [u32; 16],
++    nearest: u32,
++}
++
+ struct FaceLut {
+     size: u32,
+     src_w: u32,
+     src_h: u32,
+-    taps: Vec<BilinearTap>,
++    resample: LutResample,
++    bilinear: Vec<BilinearTap>,
++    bicubic: Vec<BicubicTap>,
+ }
+ 
+ impl FaceLut {
+     fn new(q: M3, size: u32, width: u32, height: u32) -> Self {
+         let count = (size as usize).saturating_mul(size as usize);
+-        let mut taps = Vec::with_capacity(count);
++        let resample = lut_resample_mode();
++        let use_bicubic = resample == LutResample::Bicubic;
++        let mut bilinear = if use_bicubic {
++            Vec::new()
++        } else {
++            Vec::with_capacity(count)
++        };
++        let mut bicubic = if use_bicubic {
++            Vec::with_capacity(count)
++        } else {
++            Vec::new()
++        };
+         let center = size as f64 / 2.0;
+         let f = focal(size);
+         let qt = transpose(q);
+@@ -713,6 +777,7 @@ impl FaceLut {
+         let max_v = hf - 1.0;
+         let w = width as usize;
+         let h = height as usize;
++        let wi = width as i32;
+         for y in 0..size {
+             let ry = (y as f64 + 0.5 - center) / f;
+             for x in 0..size {
+@@ -723,31 +788,58 @@ impl FaceLut {
+                 let v = ((ray[1].atan2(ray[0].hypot(ray[2])) / std::f64::consts::PI + 0.5) * hf
+                     - 0.5)
+                     .clamp(0.0, max_v);
+-                let u_floor = u.floor();
+-                let v_floor = v.floor();
+-                let x0 = u_floor as usize;
+-                let y0 = v_floor as usize;
+-                let x1 = if x0 + 1 < w { x0 + 1 } else { 0 };
+-                let y1 = if y0 + 1 < h { y0 + 1 } else { h - 1 };
+-                let fx_q = ((u - u_floor) * BILINEAR_SUBPIXEL_SCALE).round() as u16;
+-                let fy_q = ((v - v_floor) * BILINEAR_SUBPIXEL_SCALE).round() as u16;
+-                let row0 = y0 * w;
+-                let row1 = y1 * w;
+-                taps.push(BilinearTap {
+-                    p00: (row0 + x0) as u32,
+-                    p10: (row0 + x1) as u32,
+-                    p01: (row1 + x0) as u32,
+-                    p11: (row1 + x1) as u32,
+-                    fx_q,
+-                    fy_q,
+-                });
++                if use_bicubic {
++                    let ui = u.floor() as i32;
++                    let vi = v.floor() as i32;
++                    let tu = u - ui as f64;
++                    let tv = v - vi as f64;
++                    let wx = catmull_rom_1d(tu);
++                    let wy = catmull_rom_1d(tv);
++                    let weights = quantize_bicubic_kernel(wx, wy);
++                    let mut idx = [0u32; 16];
++                    for (offset, &dy) in [-1i32, 0, 1, 2].iter().enumerate() {
++                        let yy = (vi + dy).clamp(0, h as i32 - 1) as usize;
++                        for (col, &dx) in [-1i32, 0, 1, 2].iter().enumerate() {
++                            let xx = ((ui + dx) % wi + wi) % wi;
++                            idx[offset * 4 + col] = (yy * w + xx as usize) as u32;
++                        }
++                    }
++                    let nearest_u = (u + 0.5).floor().rem_euclid(wf) as usize;
++                    let nearest_v = (v + 0.5).floor().clamp(0.0, max_v) as usize;
++                    bicubic.push(BicubicTap {
++                        idx,
++                        w: weights,
++                        nearest: (nearest_v * w + nearest_u) as u32,
++                    });
++                } else {
++                    let u_floor = u.floor();
++                    let v_floor = v.floor();
++                    let x0 = u_floor as usize;
++                    let y0 = v_floor as usize;
++                    let x1 = if x0 + 1 < w { x0 + 1 } else { 0 };
++                    let y1 = if y0 + 1 < h { y0 + 1 } else { h - 1 };
++                    let fx_q = ((u - u_floor) * BILINEAR_SUBPIXEL_SCALE).round() as u16;
++                    let fy_q = ((v - v_floor) * BILINEAR_SUBPIXEL_SCALE).round() as u16;
++                    let row0 = y0 * w;
++                    let row1 = y1 * w;
++                    bilinear.push(BilinearTap {
++                        p00: (row0 + x0) as u32,
++                        p10: (row0 + x1) as u32,
++                        p01: (row1 + x0) as u32,
++                        p11: (row1 + x1) as u32,
++                        fx_q,
++                        fy_q,
++                    });
++                }
+             }
+         }
+         Self {
+             size,
+             src_w: width,
+             src_h: height,
+-            taps,
++            resample,
++            bilinear,
++            bicubic,
+         }
+     }
+ }
+@@ -786,43 +878,61 @@ fn render_face_rgb_with_lut_into(
+         if cancel.is_cancelled() {
+             return Err(SplatError::Cancelled);
+         }
+-        let row_taps = &lut.taps[y * size..(y + 1) * size];
+         let (row_out, _) = out[y * row_bytes..(y + 1) * row_bytes].as_chunks_mut::<3>();
+-        for (tap, dst) in row_taps.iter().zip(row_out.iter_mut()) {
+-            let i00 = tap.p00 as usize * 3;
+-            let i10 = tap.p10 as usize * 3;
+-            let i01 = tap.p01 as usize * 3;
+-            let i11 = tap.p11 as usize * 3;
+-            let fx = tap.fx_q as u32;
+-            let fy = tap.fy_q as u32;
+-            let one_fx = 256 - fx;
+-            let one_fy = 256 - fy;
+-            let w00 = one_fx * one_fy;
+-            let w10 = fx * one_fy;
+-            let w01 = one_fx * fy;
+-            let w11 = fx * fy;
+-            let p00 = &src[i00..i00 + 3];
+-            let p10 = &src[i10..i10 + 3];
+-            let p01 = &src[i01..i01 + 3];
+-            let p11 = &src[i11..i11 + 3];
+-            dst[0] = ((p00[0] as u32 * w00
+-                + p10[0] as u32 * w10
+-                + p01[0] as u32 * w01
+-                + p11[0] as u32 * w11
+-                + BILINEAR_WEIGHT_HALF)
+-                >> BILINEAR_WEIGHT_SHIFT) as u8;
+-            dst[1] = ((p00[1] as u32 * w00
+-                + p10[1] as u32 * w10
+-                + p01[1] as u32 * w01
+-                + p11[1] as u32 * w11
+-                + BILINEAR_WEIGHT_HALF)
+-                >> BILINEAR_WEIGHT_SHIFT) as u8;
+-            dst[2] = ((p00[2] as u32 * w00
+-                + p10[2] as u32 * w10
+-                + p01[2] as u32 * w01
+-                + p11[2] as u32 * w11
+-                + BILINEAR_WEIGHT_HALF)
+-                >> BILINEAR_WEIGHT_SHIFT) as u8;
++        match lut.resample {
++            LutResample::Bilinear => {
++                let row_taps = &lut.bilinear[y * size..(y + 1) * size];
++                for (tap, dst) in row_taps.iter().zip(row_out.iter_mut()) {
++                    let i00 = tap.p00 as usize * 3;
++                    let i10 = tap.p10 as usize * 3;
++                    let i01 = tap.p01 as usize * 3;
++                    let i11 = tap.p11 as usize * 3;
++                    let fx = tap.fx_q as u32;
++                    let fy = tap.fy_q as u32;
++                    let one_fx = 256 - fx;
++                    let one_fy = 256 - fy;
++                    let w00 = one_fx * one_fy;
++                    let w10 = fx * one_fy;
++                    let w01 = one_fx * fy;
++                    let w11 = fx * fy;
++                    let p00 = &src[i00..i00 + 3];
++                    let p10 = &src[i10..i10 + 3];
++                    let p01 = &src[i01..i01 + 3];
++                    let p11 = &src[i11..i11 + 3];
++                    dst[0] = ((p00[0] as u32 * w00
++                        + p10[0] as u32 * w10
++                        + p01[0] as u32 * w01
++                        + p11[0] as u32 * w11
++                        + BILINEAR_WEIGHT_HALF)
++                        >> BILINEAR_WEIGHT_SHIFT) as u8;
++                    dst[1] = ((p00[1] as u32 * w00
++                        + p10[1] as u32 * w10
++                        + p01[1] as u32 * w01
++                        + p11[1] as u32 * w11
++                        + BILINEAR_WEIGHT_HALF)
++                        >> BILINEAR_WEIGHT_SHIFT) as u8;
++                    dst[2] = ((p00[2] as u32 * w00
++                        + p10[2] as u32 * w10
++                        + p01[2] as u32 * w01
++                        + p11[2] as u32 * w11
++                        + BILINEAR_WEIGHT_HALF)
++                        >> BILINEAR_WEIGHT_SHIFT) as u8;
++                }
++            }
++            LutResample::Bicubic => {
++                let row_taps = &lut.bicubic[y * size..(y + 1) * size];
++                for (tap, dst) in row_taps.iter().zip(row_out.iter_mut()) {
++                    for channel in 0..3 {
++                        let mut acc = 0u32;
++                        for (k, weight) in tap.w.iter().enumerate() {
++                            let base = tap.idx[k] as usize * 3 + channel;
++                            acc += src[base] as u32 * weight;
++                        }
++                        dst[channel] =
++                            ((acc + BILINEAR_WEIGHT_HALF) >> BILINEAR_WEIGHT_SHIFT) as u8;
++                    }
++                }
++            }
+         }
+     }
+     Ok(())
+@@ -864,50 +974,75 @@ fn render_face_rgba_with_lut(
+         if cancel.is_cancelled() {
+             return Err(SplatError::Cancelled);
+         }
+-        let row_taps = &lut.taps[y * size..(y + 1) * size];
+         let (row_out, _) = out[y * row_bytes..(y + 1) * row_bytes].as_chunks_mut::<4>();
+-        for (tap, dst) in row_taps.iter().zip(row_out.iter_mut()) {
+-            let i00 = tap.p00 as usize * 4;
+-            let i10 = tap.p10 as usize * 4;
+-            let i01 = tap.p01 as usize * 4;
+-            let i11 = tap.p11 as usize * 4;
+-            let fx = tap.fx_q as u32;
+-            let fy = tap.fy_q as u32;
+-            let one_fx = 256 - fx;
+-            let one_fy = 256 - fy;
+-            let w00 = one_fx * one_fy;
+-            let w10 = fx * one_fy;
+-            let w01 = one_fx * fy;
+-            let w11 = fx * fy;
+-            let p00 = &src[i00..i00 + 4];
+-            let p10 = &src[i10..i10 + 4];
+-            let p01 = &src[i01..i01 + 4];
+-            let p11 = &src[i11..i11 + 4];
+-            for c in 0..4 {
+-                dst[c] = ((p00[c] as u32 * w00
+-                    + p10[c] as u32 * w10
+-                    + p01[c] as u32 * w01
+-                    + p11[c] as u32 * w11
+-                    + BILINEAR_WEIGHT_HALF)
+-                    >> BILINEAR_WEIGHT_SHIFT) as u8;
+-                if c == 3 && conservative_binary_mask_alpha() && dst[3] < 255 {
+-                    dst[3] = 0;
++        match lut.resample {
++            LutResample::Bilinear => {
++                let row_taps = &lut.bilinear[y * size..(y + 1) * size];
++                for (tap, dst) in row_taps.iter().zip(row_out.iter_mut()) {
++                    let i00 = tap.p00 as usize * 4;
++                    let i10 = tap.p10 as usize * 4;
++                    let i01 = tap.p01 as usize * 4;
++                    let i11 = tap.p11 as usize * 4;
++                    let fx = tap.fx_q as u32;
++                    let fy = tap.fy_q as u32;
++                    let one_fx = 256 - fx;
++                    let one_fy = 256 - fy;
++                    let w00 = one_fx * one_fy;
++                    let w10 = fx * one_fy;
++                    let w01 = one_fx * fy;
++                    let w11 = fx * fy;
++                    let p00 = &src[i00..i00 + 4];
++                    let p10 = &src[i10..i10 + 4];
++                    let p01 = &src[i01..i01 + 4];
++                    let p11 = &src[i11..i11 + 4];
++                    for c in 0..4 {
++                        dst[c] = ((p00[c] as u32 * w00
++                            + p10[c] as u32 * w10
++                            + p01[c] as u32 * w01
++                            + p11[c] as u32 * w11
++                            + BILINEAR_WEIGHT_HALF)
++                            >> BILINEAR_WEIGHT_SHIFT) as u8;
++                        if c == 3 && conservative_binary_mask_alpha() && dst[3] < 255 {
++                            dst[3] = 0;
++                        }
++                    }
++                    if let Some(m) = mask_raw {
++                        let nearest = if tap.fx_q >= BILINEAR_SUBPIXEL_HALF {
++                            if tap.fy_q >= BILINEAR_SUBPIXEL_HALF {
++                                tap.p11
++                            } else {
++                                tap.p10
++                            }
++                        } else if tap.fy_q >= BILINEAR_SUBPIXEL_HALF {
++                            tap.p01
++                        } else {
++                            tap.p00
++                        };
++                        if m[nearest as usize] < 128 {
++                            dst[3] = 0;
++                        }
++                    }
+                 }
+             }
+-            if let Some(m) = mask_raw {
+-                let nearest = if tap.fx_q >= BILINEAR_SUBPIXEL_HALF {
+-                    if tap.fy_q >= BILINEAR_SUBPIXEL_HALF {
+-                        tap.p11
+-                    } else {
+-                        tap.p10
++            LutResample::Bicubic => {
++                let row_taps = &lut.bicubic[y * size..(y + 1) * size];
++                for (tap, dst) in row_taps.iter().zip(row_out.iter_mut()) {
++                    for c in 0..4 {
++                        let mut acc = 0u32;
++                        for (k, weight) in tap.w.iter().enumerate() {
++                            let base = tap.idx[k] as usize * 4 + c;
++                            acc += src[base] as u32 * weight;
++                        }
++                        dst[c] = ((acc + BILINEAR_WEIGHT_HALF) >> BILINEAR_WEIGHT_SHIFT) as u8;
++                        if c == 3 && conservative_binary_mask_alpha() && dst[3] < 255 {
++                            dst[3] = 0;
++                        }
++                    }
++                    if let Some(m) = mask_raw {
++                        if m[tap.nearest as usize] < 128 {
++                            dst[3] = 0;
++                        }
+                     }
+-                } else if tap.fy_q >= BILINEAR_SUBPIXEL_HALF {
+-                    tap.p01
+-                } else {
+-                    tap.p00
+-                };
+-                if m[nearest as usize] < 128 {
+-                    dst[3] = 0;
+                 }
+             }
+         }
+@@ -1165,7 +1300,12 @@ enum FaceProgress {
+     Reused,
+ }
+ 
+-type LutCache = std::collections::HashMap<(u32, u32, u32), std::sync::OnceLock<[FaceLut; 6]>>;
++type LutCache =
++    std::collections::HashMap<(u32, u32, u32, bool), std::sync::OnceLock<[FaceLut; 6]>>;
++
++fn lut_cache_bicubic_flag() -> bool {
++    detail_sharpness::erp_bicubic_resample()
++}
+ 
+ /// Convert one ERP frame into its six published faces, reusing a complete batch
+ /// with the same source fingerprint, size and field of view.
+@@ -1198,7 +1338,15 @@ fn convert_face_batch(
+     } else {
+         fingerprint_cancellable(&job.source, cancel)?
+     };
+-    let key = format!("reshoot-v3:{source_hash}:{}:{FOV_DEGREES}:{ext}", job.size);
++    let resample_tag = if lut_cache_bicubic_flag() {
++        "bicubic"
++    } else {
++        "bilinear"
++    };
++    let key = format!(
++        "reshoot-v4:{source_hash}:{}:{FOV_DEGREES}:{resample_tag}:{ext}",
++        job.size
++    );
+     let reusable = fs::read_to_string(published.join("complete"))
+         .ok()
+         .as_deref()
+@@ -1236,7 +1384,12 @@ fn convert_face_batch(
+         if decoded.width() as u64 != job.width || decoded.height() as u64 != job.height {
+             return Err(process_error("ERP image/camera dimensions differ"));
+         }
+-        let lut_key = (job.width as u32, job.height as u32, job.size);
++        let lut_key = (
++            job.width as u32,
++            job.height as u32,
++            job.size,
++            lut_cache_bicubic_flag(),
++        );
+         let face_luts = luts[&lut_key]
+             .get_or_init(|| build_cube_luts(lut_key.0, lut_key.1, lut_key.2));
+         if job.has_alpha {
+@@ -1307,8 +1460,13 @@ fn convert_face_batches(
+     };
+     let mut luts: LutCache = std::collections::HashMap::new();
+     for job in jobs {
+-        luts.entry((job.width as u32, job.height as u32, job.size))
+-            .or_default();
++        luts.entry((
++            job.width as u32,
++            job.height as u32,
++            job.size,
++            lut_cache_bicubic_flag(),
++        ))
++        .or_default();
+     }
+     let next = AtomicUsize::new(0);
+     let stop = AtomicBool::new(false);

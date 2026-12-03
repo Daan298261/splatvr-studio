@@ -19,7 +19,8 @@ UPSTREAM_COMMIT = "d6ae37b46d507f67889a8da66070ae7f69556769"
 # ADR 0011 Wave 3 global_mapper, Caspar/BA tuning, fixed-point ERP LUT, packet ffprobe & hardlinks,
 # ADR 0012 Wave 4 multi-input folder cross-clip pair cap, vocab-tree retrieval & collection budget,
 # ADR 0013 Wave 5 optional auto-masking with Brush --alpha-mode masked,
-# ADR 0014 Wave 6 detail/sharpness Ultra stack).
+# ADR 0014 Wave 6 detail/sharpness Ultra stack,
+# ADR 0015 Wave 6B Catmull-Rom bicubic ERP LUT).
 UPSTREAM_PATCHES = {
     "upstream-patches/ooosplat/0001-cli-resume.patch": (
         "6f53c0b5d7eee22a10ef6151019ae9f1926e70eef6342f39b844bce172198c0f"
@@ -48,11 +49,14 @@ UPSTREAM_PATCHES = {
     "upstream-patches/ooosplat/0009-wave6-detail-sharpness.patch": (
         "2f5ad0f9959ac733a7a0b4bfe18e3821980b45fe145cc034137543b82ab3bc30"
     ),
+    "upstream-patches/ooosplat/0010-wave6b-bicubic-erp-lut.patch": (
+        "42b8bedf3265d213644c60503c075025c2a97a30"
+    ),
 }
 PINNED = {
     "engines/manifest.json": "6e12d2004af9c075a1f76789a32aea94e2c62c9a2dd54dc08c4eb2e5f81355cd",
     "src-tauri/target/debug/splatstudio.exe": (
-        "71a820ca154d0e8705ef1803f2c75d72fab892088006482b34b052f64bc59e76"
+        "5cc54a9f1502ac97ebdfa39c6c03ab5191294c690275da5191f3037da134094d"
     ),
     ".cache/html-viewer/runtime.js": (
         "dafdf25da97299dc6135c3000c15f64b3f64b250d5f40ebeb989d2af28460b05"

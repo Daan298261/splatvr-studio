@@ -1,9 +1,14 @@
-"""Optional gsplat MCMC + Bilateral Grid trainer (Wave 6B, requires CUDA Toolkit nvcc)."""
+"""Optional gsplat MCMC + Bilateral Grid trainer (Wave 6B)."""
 
 from __future__ import annotations
 
+import importlib.util
 import shutil
 import sys
+
+
+def _import_gsplat() -> bool:
+    return importlib.util.find_spec("gsplat") is not None
 
 
 def nvcc_available() -> bool:
@@ -11,11 +16,16 @@ def nvcc_available() -> bool:
 
 
 def availability_message() -> str:
-    if nvcc_available():
+    if _import_gsplat():
         return ""
+    if nvcc_available():
+        return (
+            "gsplat is not installed; install a cu128 wheel matching torch 2.11+cu128 "
+            "into the LingBot-Map venv (no nvcc required when the wheel matches)."
+        )
     return (
-        "gsplat backend requires NVIDIA CUDA Toolkit (nvcc) or a matching cu128 wheel; "
-        "not available on this host — use OOOSplat Brush Ultra (Wave 6A) instead."
+        "gsplat backend needs a matching prebuilt cu128 wheel or CUDA Toolkit nvcc; "
+        "use OOOSplat Brush Ultra (Wave 6A) instead."
     )
 
 
@@ -24,5 +34,8 @@ def train(*_args: object, **_kwargs: object) -> int:
     if message:
         sys.stderr.write(message + "\n")
         return 2
-    sys.stderr.write("gsplat backend is not wired in Wave 6A; use Brush Ultra.\n")
+    sys.stderr.write(
+        "gsplat MCMC + Bilateral Grid trainer hook is not wired in this build; "
+        "Brush Ultra remains the default trainer.\n"
+    )
     return 2
