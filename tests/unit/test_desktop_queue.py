@@ -77,6 +77,9 @@ def test_height_starts_at_165_and_the_first_result_shows_before_the_second_retur
     try:
         app = desktop.CaseWorkspace(root, upstream=str(tmp_path))
         assert app.capture_height.get() == "165"
+        assert app.preset.get() == "Ultra detail"
+        assert "Good" in app.method_card.get()
+        assert "AI enhancement off" in app.method_card.get()
         app.project = tmp_path / "project"
         app.project.mkdir()
         app.engine_root = tmp_path
