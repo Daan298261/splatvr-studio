@@ -93,6 +93,10 @@ The installed build passed the payload check, the launch, the drop harness, a ti
 
 Local unit tests, not a headset pass. The camera-height field accepts 150–180 cm and starts at 165. A known camera and floor produce scale `1.65 / camera height`, and a one-vertex Gaussian PLY bakes to Y-up metres with `ln(scale)` added to `scale_*`; the original `scene.ply` is unchanged. The Vive ZIP round-trips that hash and rejects a sparse-only directory. `pack-scene` is unchanged. A fake queue keeps the first result when the second fails and does not start the next job after stop. A v1 install marker stays valid when the v2 root is missing or has another hash, and an OpenCV camera-to-world identity matches `opengl_c2w`. With Tk available, the desktop field starts at 165 and two selected fake methods show the first result before the second returns. LingBot-Map v2 is a separate install (`6d38be3`, weights digest `d3ae62a0…`) and stays unavailable when FlashInfer does not import. The Godot project is prepared locally; `SPLATVR_GODOT` was not present, so nothing was launched. POC-03 and VR-01 stay open. [Design](docs/design/multi-backend-queue-vive.md).
 
+## SteamVR folder, method card, and the next open items
+
+Still no headset pass. `pack-vive-folder` writes a directory with the baked scene, the Godot project, `Open-in-SteamVR.bat` and a SteamVR manifest. Copy that folder to the Vive PC, where SteamVR connects the headset and the two base stations. Stock Godot 4.3 is pinned by the official SHA-512 and can be fetched at install time. GDGS Raster is not pinned, so splat rendering in that build is still to do. The desktop defaults to Ultra and shows good/fair, resolution, AI enhancement off, and a time estimate for each selected method. A folder of videos and photos is planned as both. LING-02's seven gates, the stakeholder signature, and `headsetPass` stay open. [Design](docs/design/multi-backend-queue-vive.md).
+
 ## Resume here
 
 1. Raise coverage on representative perspective recordings and measure other 360° cameras before adopting a default sampling policy. Use the [local reconstruction command](docs/LOCAL-WORKFLOW.md) for both supported projections.

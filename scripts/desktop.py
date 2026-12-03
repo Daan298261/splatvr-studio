@@ -31,7 +31,10 @@ from splatvr_studio.masking import (
     parse_mask_settings,
     preview_overlay,
 )
+from splatvr_studio.method_card import describe as describe_methods
 from splatvr_studio.native_process import NativeHung, NativeStopped, RunControl, run_supervised
+from splatvr_studio.pose_diagnostics import explain as explain_registration
+from splatvr_studio.pose_diagnostics import outcome_grade
 from splatvr_studio.progress import (
     EtaTracker,
     duration,
@@ -52,6 +55,7 @@ from splatvr_studio.room_scale import parse_capture_height_cm
 from splatvr_studio.run_queue import ordered_methods, run_queue
 from splatvr_studio.scene_package import export_package
 from splatvr_studio.sources import import_collection, revise_sources, scan_folder, source_inventory
+from splatvr_studio.steamvr_dropin import write_dropin_from_result
 from splatvr_studio.vive_package import export_vive_package, stage_vive_scene
 from splatvr_studio.workspace import RunSummary, last_run, recent, remember
 
@@ -216,13 +220,14 @@ class CaseWorkspace:
         self.loaded_photo_count = 0
         self.loaded_source_count = 0
         self.projection_hint = tk.StringVar()
-        self.preset = tk.StringVar(value="Quick")
+        self.preset = tk.StringVar(value="Ultra detail")
         self.fps = tk.StringVar(value="3")
         self.preview = tk.BooleanVar(value=True)
         self.want_cloud = tk.BooleanVar(value=True)
         self.want_splats = tk.BooleanVar(value=True)
         self.backend = tk.StringVar(value=next(iter(BACKENDS)))
         self.backend_note = tk.StringVar(value="")
+        self.method_card = tk.StringVar(value="")
         self.also_v1 = tk.BooleanVar(value=False)
         self.also_v2 = tk.BooleanVar(value=False)
         self.capture_height = tk.StringVar(value="165")
@@ -274,6 +279,12 @@ class CaseWorkspace:
         self.source.trace_add("write", lambda *_: self.refresh_controls())
         self.destination.trace_add("write", lambda *_: self.refresh_controls())
         self.preset.trace_add("write", lambda *_: self.update_budget_hint())
+        self.preset.trace_add("write", lambda *_: self.refresh_method_card())
+        self.projection.trace_add("write", lambda *_: self.refresh_method_card())
+        self.also_v1.trace_add("write", lambda *_: self.refresh_method_card())
+        self.also_v2.trace_add("write", lambda *_: self.refresh_method_card())
+        self.backend.trace_add("write", lambda *_: self.refresh_method_card())
+        self.refresh_method_card()
         self.auto_budget.trace_add("write", lambda *_: self.update_budget_hint())
         self.refresh_controls()
         self.show_start()
@@ -542,6 +553,15 @@ class CaseWorkspace:
         )
         self.height_spin.pack(side="left", padx=(8, 0))
         self.inputs.append(self.height_spin)
+        tk.Label(
+            fields,
+            textvariable=self.method_card,
+            bg=PAPER,
+            fg=INK,
+            font=(FONT, 9),
+            justify="left",
+            wraplength=560,
+        ).pack(anchor="w", pady=(0, 6))
         self.preview_check = ttk.Checkbutton(
             fields, text="Include offline preview", variable=self.preview
         )
@@ -603,6 +623,10 @@ class CaseWorkspace:
         self.vive_button.pack(side="left", padx=(7, 0))
         self.godot_button = ttk.Button(more, text="Open Godot viewer", command=self.open_godot)
         self.godot_button.pack(side="left", padx=(7, 0))
+        self.dropin_button = ttk.Button(
+            more, text="Save Vive folder…", command=self.save_vive_folder
+        )
+        self.dropin_button.pack(side="left", padx=(7, 0))
         self.alignment_button = ttk.Button(
             results, text="Clip alignment…", command=self.show_alignment
         )
@@ -1245,6 +1269,13 @@ class CaseWorkspace:
             work,
         )
 
+    def refresh_method_card(self) -> None:
+        if not hasattr(self, "method_card"):
+            return
+        quality = PRESETS.get(self.preset.get(), "ultra")
+        projection = PROJECTIONS.get(self.projection.get(), "perspective")
+        self.method_card.set(describe_methods(self.chosen_methods(projection), quality))
+
     def capture_cm(self) -> float:
         return parse_capture_height_cm(self.capture_height.get())
 
@@ -1587,6 +1618,35 @@ class CaseWorkspace:
                 lambda: ("vive-package", export_vive_package(result, Path(path), height)),
             )
 
+    def save_vive_folder(self) -> None:
+        result = self.output
+        if result is None or self.busy or not self.has_gaussian:
+            return
+        try:
+            height = self.capture_cm()
+        except ValueError as error:
+            messagebox.showerror("Camera height", str(error), parent=self.root)
+            return
+        folder = filedialog.askdirectory(
+            parent=self.root, title="Choose where to save the Vive folder"
+        )
+        if not folder:
+            return
+        destination = Path(folder) / "SplatVR-Room"
+        index = 2
+        while destination.exists():
+            destination = Path(folder) / f"SplatVR-Room-{index}"
+            index += 1
+
+        def job() -> tuple[str, object]:
+            return "vive-folder", write_dropin_from_result(result, destination, height)
+
+        self.start(
+            "Preparing Vive folder",
+            "Writing a folder SteamVR can open on the Vive PC.",
+            job,
+        )
+
     def open_godot(self) -> None:
         result = self.output
         if result is None or self.busy or not self.has_gaussian:
@@ -1695,6 +1755,15 @@ class CaseWorkspace:
             f" {unaligned} of {len(self.clip_alignment)} clips did not align." if unaligned else ""
         )
         self.detail.set(registered + warning + omitted)
+        grade = outcome_grade(
+            int(report["registeredViews"]), int(report["candidateViews"]), unaligned
+        )
+        advice = " ".join(
+            explain_registration(
+                int(report["registeredViews"]), int(report["candidateViews"]), unaligned
+            )
+        )
+        self.detail.set(f"{self.detail.get()}\nResult: {grade}. {advice}")
         if learned:
             self.detail.set(
                 f"{report.get('backend', 'LingBot-Map')} estimated {report['registeredViews']:,}"
@@ -1795,6 +1864,14 @@ class CaseWorkspace:
             self.stage.configure(fg=GREEN)
             self.activity.set("Exports complete")
             self.detail.set(f"{value} method(s) published.")
+        elif kind == "vive-folder":
+            self.percent.set(100)
+            self.stage.configure(fg=GREEN)
+            self.activity.set("Vive folder saved")
+            self.detail.set(
+                f"{value}. Copy that folder to the Vive PC and run Open-in-SteamVR.bat. "
+                "SteamVR connects the headset. This is not a recorded headset pass."
+            )
         elif kind == "vive-package":
             self.percent.set(100)
             self.stage.configure(fg=GREEN)
@@ -1884,6 +1961,7 @@ class CaseWorkspace:
         can_vive = self.has_gaussian and not self.busy
         self.vive_button.state(["!disabled"] if can_vive else ["disabled"])
         self.godot_button.state(["!disabled"] if can_vive else ["disabled"])
+        self.dropin_button.state(["!disabled"] if can_vive else ["disabled"])
         self.preview_button.state(["!disabled"] if self.has_preview else ["disabled"])
         self.alignment_button.state(["!disabled"] if self.clip_alignment else ["disabled"])
         self.refresh_mask_controls()
@@ -2111,7 +2189,8 @@ class CaseWorkspace:
 
     def add_source_folder(self) -> None:
         path = filedialog.askdirectory(
-            parent=self.sources_window or self.root, title="Add a folder of photos"
+            parent=self.sources_window or self.root,
+            title="Add a folder of videos and/or photos",
         )
         if path:
             self.change_sources(add=(Path(path),))

@@ -9,6 +9,7 @@ from .media import ffprobe_executable
 from .projects import import_video
 from .scene_package import export_package, unpack_package
 from .sources import import_collection
+from .steamvr_dropin import write_dropin_from_result
 from .vive_package import export_vive_package
 
 
@@ -37,6 +38,12 @@ def main() -> int:
     vive.add_argument("result", type=Path)
     vive.add_argument("output", type=Path)
     vive.add_argument("--height-cm", default="165", help="Recording camera height in centimetres")
+    folder = commands.add_parser(
+        "pack-vive-folder", help="Write a SteamVR drop-in folder for the baked scene"
+    )
+    folder.add_argument("result", type=Path)
+    folder.add_argument("output", type=Path)
+    folder.add_argument("--height-cm", default="165", help="Recording camera height in centimetres")
     args = parser.parse_args()
     try:
         if args.command == "doctor":
@@ -53,6 +60,10 @@ def main() -> int:
         elif args.command == "pack-vive":
             sys.stdout.write(
                 f"{export_vive_package(args.result, args.output, args.height_cm)}\n"
+            )
+        elif args.command == "pack-vive-folder":
+            sys.stdout.write(
+                f"{write_dropin_from_result(args.result, args.output, args.height_cm)}\n"
             )
         else:
             sys.stdout.write(f"{unpack_package(args.archive, args.output)}\n")

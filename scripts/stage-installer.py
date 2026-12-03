@@ -108,6 +108,7 @@ APP_SCRIPTS = (
     "lingbot_v2_install.py",
     "lingbot_v2_infer.py",
     "auto_mask.py",
+    "install_prerequisites.py",
 )
 EXCLUDE_DIRS = {"site-packages", "__pycache__", "test", "tests", "ensurepip", "idlelib"}
 
