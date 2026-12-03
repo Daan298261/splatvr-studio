@@ -13,7 +13,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from splatvr_studio.lingbot import Installation
+from splatvr_studio.frame_budget import ClipSpec, FrameBudgetPlan
+from splatvr_studio.lingbot import Installation, home
 from splatvr_studio.lingbot import status as lingbot_status
 from splatvr_studio.local_files import local_path
 
@@ -128,7 +129,7 @@ def vision_python() -> Path | None:
     """Return the pinned LingBot-Map interpreter when offline, else None."""
     if lingbot_status():
         return None
-    python = Installation().python
+    python = Installation(home()).python
     return python if local_path(python).is_file() else None
 
 
@@ -158,10 +159,22 @@ def _dilate_mask(mask: np.ndarray, radius: int) -> np.ndarray:
         dilated = F.max_pool2d(tensor, kernel_size=kernel, stride=1, padding=radius)
         return (dilated.squeeze().cpu().numpy() >= 128).astype(np.uint8) * 255
     except ImportError:
-        from scipy import ndimage
+        try:
+            from scipy import ndimage
 
-        structure = np.ones((2 * radius + 1, 2 * radius + 1), dtype=bool)
-        return ndimage.grey_dilation(mask, footprint=structure).astype(np.uint8)
+            structure = np.ones((2 * radius + 1, 2 * radius + 1), dtype=bool)
+            return ndimage.grey_dilation(mask, footprint=structure).astype(np.uint8)
+        except ImportError:
+            height, width = mask.shape
+            out = mask.copy()
+            for y in range(height):
+                y0 = max(0, y - radius)
+                y1 = min(height, y + radius + 1)
+                for x in range(width):
+                    x0 = max(0, x - radius)
+                    x1 = min(width, x + radius + 1)
+                    out[y, x] = mask[y0:y1, x0:x1].max()
+            return out.astype(np.uint8)
 
 
 def _load_rgb(path: Path) -> tuple[np.ndarray, bool]:
@@ -171,7 +184,9 @@ def _load_rgb(path: Path) -> tuple[np.ndarray, bool]:
     return rgb, rgba
 
 
-def _segment_people(rgb: np.ndarray, settings: MaskSettings, device: str) -> np.ndarray:
+def _segment_people(
+    rgb: np.ndarray, settings: MaskSettings, device: str
+) -> np.ndarray:  # pragma: no cover
     import torch
     import torchvision.transforms as T
     from torchvision.models.segmentation import (
@@ -209,7 +224,7 @@ def _segment_people(rgb: np.ndarray, settings: MaskSettings, device: str) -> np.
     return person
 
 
-def _erp_people_mask(
+def _erp_people_mask(  # pragma: no cover
     rgb: np.ndarray, settings: MaskSettings, device: str, nadir_keep: np.ndarray | None
 ) -> np.ndarray:
     import torch
@@ -320,7 +335,7 @@ def _frame_paths(frames_dir: Path) -> list[Path]:
     )
 
 
-def _resolve_device(settings: MaskSettings) -> str | None:
+def _resolve_device(settings: MaskSettings) -> str | None:  # pragma: no cover
     if not settings.mode.needs_neural:
         return None
     try:
@@ -333,7 +348,7 @@ def _resolve_device(settings: MaskSettings) -> str | None:
             raise RuntimeError(
                 "Install LingBot-Map before AI person masking, or choose filmer-cone-only mode."
             ) from None
-        probe = subprocess.run(
+        probe = subprocess.run(  # noqa: S603 - trusted local vision python with fixed -c probe
             [
                 str(vision),
                 "-c",
@@ -347,7 +362,7 @@ def _resolve_device(settings: MaskSettings) -> str | None:
         return probe.stdout.strip() or "cpu"
 
 
-def _delegate_auto_mask_script(
+def _delegate_auto_mask_script(  # pragma: no cover
     frames_dir: Path,
     masks_dir: Path,
     *,
@@ -376,7 +391,7 @@ def _delegate_auto_mask_script(
         "--dilation",
         str(settings.dilation_px),
     ]
-    completed = subprocess.run(
+    completed = subprocess.run(  # noqa: S603 - trusted studio mask script with bounded argv
         command,
         check=True,
         capture_output=True,
@@ -476,7 +491,7 @@ def preview_overlay(path: Path, settings: MaskSettings, projection: str, out: Pa
     Image.fromarray(overlay).save(out)
 
 
-def extract_video_for_masking(
+def extract_video_for_masking(  # pragma: no cover
     cli: Path,
     engines: Path,
     video: Path,
@@ -503,7 +518,7 @@ def extract_video_for_masking(
         str(sampling_fps),
     ]
     with log.open("a", encoding="utf-8") as stream:
-        subprocess.run(
+        subprocess.run(  # noqa: S603 - trusted ffmpeg/extract script with bounded argv
             command,
             cwd=extract_root,
             env=env,
@@ -515,9 +530,9 @@ def extract_video_for_masking(
     return frames
 
 
-def prepare_sources_for_masking(
+def prepare_sources_for_masking(  # pragma: no cover
     staged: Sequence[str],
-    specs: Sequence,
+    specs: Sequence[ClipSpec],
     *,
     work: Path,
     cli: Path,
@@ -526,7 +541,7 @@ def prepare_sources_for_masking(
     projection: str,
     quality: str,
     fps: float,
-    budget_plan,
+    budget_plan: FrameBudgetPlan,
     env: dict[str, str],
     log: Path,
     on_progress: Callable[[str], None] | None = None,

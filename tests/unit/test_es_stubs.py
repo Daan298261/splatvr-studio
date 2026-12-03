@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import types
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _ES_STUBS = _REPO_ROOT / "scripts" / "quality" / "es_stubs.py"
 
 
-def _load_es_stubs():
+def _load_es_stubs() -> types.ModuleType:
     spec = importlib.util.spec_from_file_location("es_stubs", _ES_STUBS)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)

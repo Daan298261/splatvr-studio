@@ -6,7 +6,6 @@ and keeps the sharpest frame in each micro-burst around a target timestamp.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,20 +25,15 @@ class BurstPickSettings:
 def _load_luma(path: Path) -> np.ndarray:
     with Image.open(local_path(path)) as im:
         rgb = np.asarray(im.convert("RGB"), dtype=np.float32)
-    return 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+    luma: np.ndarray = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+    return luma
 
 
 def sharpness_score(path: Path, *, center_weight: float) -> float:
     y = _load_luma(path)
     gy, gx = np.gradient(y)
     tenengrad = float(np.sum(gx * gx + gy * gy))
-    lap = (
-        -4 * y[1:-1, 1:-1]
-        + y[:-2, 1:-1]
-        + y[2:, 1:-1]
-        + y[1:-1, :-2]
-        + y[1:-1, 2:]
-    )
+    lap = -4 * y[1:-1, 1:-1] + y[:-2, 1:-1] + y[2:, 1:-1] + y[1:-1, :-2] + y[1:-1, 2:]
     lap_var = float(np.var(lap))
     h, w = y.shape
     yy, xx = np.mgrid[0:h, 0:w]

@@ -34,7 +34,6 @@ from splatvr_studio.checkpoints import (
     utc_now,
     write_json_atomic,
 )
-from splatvr_studio.sharpness import append_detail_cli, mode_from_quality, native_quality
 from splatvr_studio.frame_budget import (
     ClipSpec,
     FrameBudgetPlan,
@@ -43,8 +42,8 @@ from splatvr_studio.frame_budget import (
     build_ooosplat_input_manifest,
     parse_frame_rate,
 )
-from splatvr_studio.masking import MaskSettings, parse_mask_settings, prepare_sources_for_masking
 from splatvr_studio.local_files import local_path
+from splatvr_studio.masking import MaskSettings, parse_mask_settings, prepare_sources_for_masking
 from splatvr_studio.media import probe_video
 from splatvr_studio.native_process import (
     DEFAULT_IDLE_LIMIT_S,
@@ -71,6 +70,7 @@ from splatvr_studio.reconstruction import (
     validate_erp_video,
 )
 from splatvr_studio.resources import vram_preflight_warning
+from splatvr_studio.sharpness import append_detail_cli, mode_from_quality, native_quality
 from splatvr_studio.sources import image_size
 from splatvr_studio.sparse_only import sparse_model_ready, sparse_result
 
@@ -345,6 +345,7 @@ def reconstruct(
     auto_budget: bool = True,
     max_total_frames: int | None = None,
     mask_settings: MaskSettings | None = None,
+    enhance_frames: str = "off",
 ) -> Path:
     project, upstream = local_path(project), local_path(upstream)
     sources = project_sources(project)
@@ -402,6 +403,7 @@ def reconstruct(
         "maskModel": mask_settings.model,
         "nadirAngle": mask_settings.nadir_degrees,
         "maskDilation": mask_settings.dilation_px,
+        "enhanceFrames": enhance_frames,
         **({"maxTotalFrames": max_total_frames} if max_total_frames is not None else {}),
     }
     jobs = local_path(project / "runs")
@@ -857,6 +859,12 @@ def main() -> int:
     parser.add_argument("--nadir-angle", type=float, default=22.0)
     parser.add_argument("--mask-model", choices=("fast", "accurate"), default="fast")
     parser.add_argument("--mask-dilation", type=int, default=16)
+    parser.add_argument(
+        "--enhance-frames",
+        default="off",
+        choices=("off", "deblur", "sr2x", "both", "intrinsics-only"),
+        help="Optional post-SfM enhance (Wave 6B; requires LingBot venv + local weights)",
+    )
     requests = parser.add_mutually_exclusive_group()
     requests.add_argument(
         "--pause",
@@ -915,6 +923,7 @@ def main() -> int:
             control=control,
             auto_budget=not args.fixed_fps,
             max_total_frames=args.max_total_frames,
+            enhance_frames=args.enhance_frames,
             mask_settings=parse_mask_settings(
                 mode=args.mask_people,
                 nadir_angle=args.nadir_angle,

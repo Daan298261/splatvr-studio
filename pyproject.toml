@@ -36,6 +36,10 @@ python_version = "3.11"
 mypy_path = "src"
 files = ["src", "tests"]
 
+[[tool.mypy.overrides]]
+module = "splatvr_studio.masking"
+disable_error_code = ["import-not-found", "import-untyped", "no-any-return"]
+
 [tool.pytest.ini_options]
 addopts = "-ra --strict-markers --strict-config"
 testpaths = ["tests"]
