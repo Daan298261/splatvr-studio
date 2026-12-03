@@ -1,0 +1,249 @@
+diff --git a/src-tauri/src/bin/splatstudio.rs b/src-tauri/src/bin/splatstudio.rs
+index 9a7584a..5da6cfc 100644
+--- a/src-tauri/src/bin/splatstudio.rs
++++ b/src-tauri/src/bin/splatstudio.rs
+@@ -16,6 +16,9 @@ struct Cli {
+     /// Override the bundled engine directory (also supports OOOSPLAT_ENGINE_DIR).
+     #[arg(long, global = true)]
+     engine_dir: Option<PathBuf>,
++    /// Wave 6 detail / sharpness preset (`off` or `ultra`). Also via SPLATSTUDIO_DETAIL_SHARPNESS.
++    #[arg(long, global = true, value_parser = ["off", "ultra"])]
++    detail_sharpness: Option<String>,
+     #[command(subcommand)]
+     command: Commands,
+ }
+@@ -138,6 +141,9 @@ async fn main() {
+ }
+ 
+ async fn execute(cli: Cli) -> Result<()> {
++    if let Some(mode) = cli.detail_sharpness.as_deref() {
++        std::env::set_var("SPLATSTUDIO_DETAIL_SHARPNESS", mode);
++    }
+     let engines = default_engine_paths(cli.engine_dir);
+     match cli.command {
+         Commands::Health => {
+diff --git a/src-tauri/src/engines/brush.rs b/src-tauri/src/engines/brush.rs
+index 22e664c..695670c 100644
+--- a/src-tauri/src/engines/brush.rs
++++ b/src-tauri/src/engines/brush.rs
+@@ -460,6 +460,7 @@ pub async fn train(
+     if let Some(mode) = options.alpha_mode {
+         args.extend([OsString::from("--alpha-mode"), OsString::from(mode)]);
+     }
++    args.extend(crate::video::detail_sharpness::brush_ultra_cli_args());
+     if let Some(warm) = options.warm {
+         args.splice(
+             0..0,
+diff --git a/src-tauri/src/engines/colmap.rs b/src-tauri/src/engines/colmap.rs
+index 9e216fd..5f71906 100644
+--- a/src-tauri/src/engines/colmap.rs
++++ b/src-tauri/src/engines/colmap.rs
+@@ -1556,6 +1556,7 @@ fn feature_extraction_args(
+         (if gpu_index.is_some() { "1" } else { "0" }).into(),
+     ];
+     append_feature_extraction_limits(&mut args, use_gpu_option, max_image_size, max_features);
++    crate::video::detail_sharpness::append_sift_extraction_ultra(&mut args);
+     if let Some(index) = gpu_index {
+         args.push(gpu_index_option.into());
+         args.push(index.to_string().into());
+@@ -1626,6 +1627,7 @@ fn incremental_feature_extraction_args(
+         (if gpu_index.is_some() { "1" } else { "0" }).into(),
+     ];
+     append_feature_extraction_limits(&mut args, use_gpu_option, max_image_size, max_features);
++    crate::video::detail_sharpness::append_sift_extraction_ultra(&mut args);
+     if let Some(index) = gpu_index {
+         args.push(gpu_index_option.into());
+         args.push(index.to_string().into());
+@@ -1693,6 +1695,7 @@ fn matching_args(
+         args.push(gpu_index_option.into());
+         args.push(index.to_string().into());
+     }
++    crate::video::detail_sharpness::append_feature_matching_ultra(&mut args);
+     args
+ }
+ 
+diff --git a/src-tauri/src/video/detail_sharpness.rs b/src-tauri/src/video/detail_sharpness.rs
+new file mode 100644
+index 0000000..28e2fa5
+--- /dev/null
++++ b/src-tauri/src/video/detail_sharpness.rs
+@@ -0,0 +1,111 @@
++//! Wave 6A detail / sharpness toggles (off by default).
++//!
++//! Enabled when `SPLATSTUDIO_DETAIL_SHARPNESS=ultra` (set by SplatVR Studio for the Ultra preset).
++
++use std::{ffi::OsString, sync::OnceLock};
++
++use crate::presets::Quality;
++
++pub const DEFAULT_ERP_FOV_DEGREES: f64 = 92.0;
++pub const ULTRA_ERP_FOV_DEGREES: f64 = 100.0;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum DetailSharpness {
++    Off,
++    Ultra,
++}
++
++static PARSED: OnceLock<DetailSharpness> = OnceLock::new();
++
++pub fn detail_sharpness() -> DetailSharpness {
++    *PARSED.get_or_init(|| {
++        match std::env::var("SPLATSTUDIO_DETAIL_SHARPNESS")
++            .ok()
++            .as_deref()
++            .map(str::trim)
++            .map(str::to_ascii_lowercase)
++        {
++            Some(ref v) if v == "ultra" || v == "on" || v == "1" => DetailSharpness::Ultra,
++            _ => DetailSharpness::Off,
++        }
++    })
++}
++
++pub fn ultra_enabled() -> bool {
++    detail_sharpness() == DetailSharpness::Ultra
++}
++
++pub fn erp_field_of_view_degrees() -> f64 {
++    if ultra_enabled() {
++        ULTRA_ERP_FOV_DEGREES
++    } else {
++        DEFAULT_ERP_FOV_DEGREES
++    }
++}
++
++pub fn erp_bicubic_resample() -> bool {
++    ultra_enabled()
++}
++
++/// High-res ERP cube faces for Ultra detail (1280–1536px), capped at `min(source/4, 1536)`.
++pub fn ultra_erp_face_size(quality: Quality, source_erp_width: u32) -> Option<u32> {
++    if !ultra_enabled() {
++        return None;
++    }
++    let cap = match quality {
++        Quality::High => source_erp_width / 4,
++        Quality::Balanced if source_erp_width >= 5120 => source_erp_width / 4,
++        _ => return None,
++    };
++    let face = cap.clamp(1280, 1536);
++    Some(face.min(source_erp_width / 4).max(768))
++}
++
++pub fn brush_ultra_cli_args() -> Vec<OsString> {
++    if !ultra_enabled() {
++        return Vec::new();
++    }
++    vec![
++        OsString::from("--render-mode"),
++        OsString::from("mip"),
++        OsString::from("--min-scale-factor"),
++        OsString::from("0.1"),
++        OsString::from("--split-at-screen-size"),
++        OsString::from("0.10"),
++        OsString::from("--lpips-loss-weight"),
++        OsString::from("0.05"),
++    ]
++}
++
++pub fn append_sift_extraction_ultra(args: &mut Vec<OsString>) {
++    if !ultra_enabled() {
++        return;
++    }
++    args.extend([
++        OsString::from("--SiftExtraction.domain_size_pooling"),
++        OsString::from("1"),
++    ]);
++}
++
++pub fn append_feature_matching_ultra(args: &mut Vec<OsString>) {
++    if !ultra_enabled() {
++        return;
++    }
++    args.extend([
++        OsString::from("--FeatureMatching.guided_matching"),
++        OsString::from("1"),
++    ]);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn ultra_env_enables_brush_flags() {
++        std::env::set_var("SPLATSTUDIO_DETAIL_SHARPNESS", "ultra");
++        assert_eq!(erp_field_of_view_degrees(), ULTRA_ERP_FOV_DEGREES);
++        assert!(!brush_ultra_cli_args().is_empty());
++        std::env::remove_var("SPLATSTUDIO_DETAIL_SHARPNESS");
++    }
++}
+\ No newline at end of file
+diff --git a/src-tauri/src/video/mod.rs b/src-tauri/src/video/mod.rs
+index 083e14a..18c79d2 100644
+--- a/src-tauri/src/video/mod.rs
++++ b/src-tauri/src/video/mod.rs
+@@ -1,3 +1,4 @@
++pub mod detail_sharpness;
+ pub mod extract;
+ pub mod frame_plan;
+ pub mod gps;
+diff --git a/src-tauri/src/video/panorama.rs b/src-tauri/src/video/panorama.rs
+index f2d0b04..fd41b1a 100644
+--- a/src-tauri/src/video/panorama.rs
++++ b/src-tauri/src/video/panorama.rs
+@@ -16,7 +16,9 @@ use std::{
+ };
+ 
+ pub const CONVERSION_VERSION: u32 = 1;
+-pub const FOV_DEGREES: f64 = 92.0;
++use super::detail_sharpness;
++
++pub const FOV_DEGREES: f64 = detail_sharpness::DEFAULT_ERP_FOV_DEGREES;
+ pub const MAX_DECODE_BYTES: u64 = 512 * 1024 * 1024;
+ pub const FACE_JPEG_QUALITY: u8 = 95;
+ 
+@@ -262,6 +264,7 @@ impl PanoramaCheckpoint {
+             Quality::High if native => (video.width, video.width / 4),
+             Quality::High => (4096, 1024),
+         };
++        let face = detail_sharpness::ultra_erp_face_size(quality, video.width).unwrap_or(face);
+         let width = if native && quality == Quality::High {
+             video.width
+         } else {
+@@ -274,7 +277,7 @@ impl PanoramaCheckpoint {
+             sfm_width: width,
+             sfm_height: width / 2,
+             face_size: face.min(width / 4),
+-            field_of_view_degrees: FOV_DEGREES,
++            field_of_view_degrees: detail_sharpness::erp_field_of_view_degrees(),
+             image_sources: None,
+         })
+     }
+@@ -651,7 +654,11 @@ fn quaternion(m: M3) -> [f64; 4] {
+     q.map(|v| v / norm)
+ }
+ pub fn focal(size: u32) -> f64 {
+-    size as f64 / (2. * (FOV_DEGREES.to_radians() / 2.).tan())
++    focal_with_fov(size, detail_sharpness::erp_field_of_view_degrees())
++}
++
++pub fn focal_with_fov(size: u32, fov_degrees: f64) -> f64 {
++    size as f64 / (2. * (fov_degrees.to_radians() / 2.).tan())
+ }
+ pub fn erp_pixel(q: M3, x: u32, y: u32, size: u32, width: u32, height: u32) -> (f64, f64) {
+     let center = size as f64 / 2.;
+@@ -1596,7 +1603,11 @@ pub fn prepare_training_cache(
+     if config.version != CONVERSION_VERSION
+         || config.face_size == 0
+         || config.face_size > config.sfm_width / 4
+-        || config.field_of_view_degrees != FOV_DEGREES
++        || {
++            let fov = config.field_of_view_degrees;
++            (fov - FOV_DEGREES).abs() > 0.01
++                && (fov - detail_sharpness::ULTRA_ERP_FOV_DEGREES).abs() > 0.01
++        }
+     {
+         return Err(process_error(
+             "Unsupported panorama conversion configuration",

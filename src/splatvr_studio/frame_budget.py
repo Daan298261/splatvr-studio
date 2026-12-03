@@ -20,6 +20,7 @@ QUALITY_TOTAL_FRAME_BUDGET: dict[str, int] = {
     "fast": 180,
     "balanced": 320,
     "high": 480,
+    "ultra": 900,
 }
 
 MIN_CLIP_FRAMES = 6

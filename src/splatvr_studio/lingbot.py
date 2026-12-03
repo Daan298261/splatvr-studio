@@ -53,7 +53,12 @@ REQUIREMENTS = (
 )
 MARKER_SCHEMA = 1
 # Brush steps and maximum resolution per preset, as in the native OOOSplat recipe.
-QUALITY = {"fast": (8000, 1200), "balanced": (15000, 1600), "high": (30000, 2000)}
+QUALITY = {
+    "fast": (8000, 1200),
+    "balanced": (15000, 1600),
+    "high": (30000, 2000),
+    "ultra": (40000, 2560),
+}
 
 
 @dataclass(frozen=True)
@@ -72,6 +77,7 @@ QUALITY_PRESETS: dict[str, BrushPreset] = {
     "fast": BrushPreset(8000, 1200, 750_000, 200, 0.0025, 0.10, 6000, 1),
     "balanced": BrushPreset(15000, 1600, 1_500_000, 200, 0.0020, 0.12, 11250, 2),
     "high": BrushPreset(30000, 2000, 2_500_000, 200, 0.0015, 0.18, 22500, 3),
+    "ultra": BrushPreset(40000, 2560, 4_000_000, 150, 0.0012, 0.20, 30000, 3),
 }
 BATCH_CACHE_SIZE = "2GiB"
 MIN_RECOMMENDED_VRAM_MIB = 6144

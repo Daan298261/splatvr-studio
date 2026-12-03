@@ -58,7 +58,12 @@ PROJECTIONS = {
     "Perspective (standard video)": "perspective",
     "360° (stitched ERP)": "equirectangular",
 }
-PRESETS = {"Quick": "fast", "Balanced": "balanced", "Quality": "high"}
+PRESETS = {
+    "Quick": "fast",
+    "Balanced": "balanced",
+    "Quality": "high",
+    "Ultra detail": "ultra",
+}
 # Reconstruction backends; a non-empty reason means the backend can't be chosen yet (ADR 0003).
 # LingBot-Map is optional: available once installed (ADR 0008), otherwise it offers the install.
 LINGBOT = "LingBot-Map (experimental) \u00b7 learned poses + Brush"

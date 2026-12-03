@@ -100,7 +100,7 @@ def test_ooosplat_input_manifest_omits_frame_removal_on_image_folders(tmp_path: 
 
 def test_rejects_invalid_budget_or_quality() -> None:
     clip = ClipSpec(index=0, name="a.mp4", duration_s=10.0, fps=30.0)
-    with pytest.raises(ValueError, match="Unknown quality"):
-        allocate_frame_budget([clip], quality="ultra")
+    ultra = allocate_frame_budget([clip], quality="ultra")
+    assert ultra.total_budget == 900
     with pytest.raises(ValueError, match="at least 2"):
         allocate_frame_budget([clip], max_total_frames=1)

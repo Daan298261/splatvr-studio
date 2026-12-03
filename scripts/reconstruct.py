@@ -34,6 +34,7 @@ from splatvr_studio.checkpoints import (
     utc_now,
     write_json_atomic,
 )
+from splatvr_studio.sharpness import append_detail_cli, mode_from_quality, native_quality
 from splatvr_studio.frame_budget import (
     ClipSpec,
     FrameBudgetPlan,
@@ -461,6 +462,8 @@ def reconstruct(
         native_env = {**os.environ, "TMP": str(scratch), "TEMP": str(scratch)}
         if mask_settings.mode.active:
             native_env["SPLATSTUDIO_BINARY_MASK_ALPHA"] = "1"
+        native_env["SPLATSTUDIO_DETAIL_SHARPNESS"] = mode_from_quality(quality)
+        native_cli_quality = native_quality(quality)
         if resumed_from:
             command = [
                 str(cli),
@@ -513,12 +516,13 @@ def reconstruct(
                 "--projects-root",
                 str(native),
                 "--quality",
-                quality,
+                native_cli_quality,
                 "--video-projection",
                 projection,
                 "--input-manifest",
                 str(manifest_path),
             ]
+            append_detail_cli(command, quality)
             if mask_settings.mode.active:
                 command.extend(["--brush-alpha-mode", "masked"])
         else:
@@ -553,7 +557,7 @@ def reconstruct(
                 "--projects-root",
                 str(native),
                 "--quality",
-                quality,
+                native_cli_quality,
                 "--video-projection",
                 projection,
                 "--frame-sampling-fps",
@@ -561,6 +565,7 @@ def reconstruct(
                 *image_options(sources, image_order),
                 *staged_sources,
             ]
+            append_detail_cli(command, quality)
             if mask_settings.mode.active:
                 command.extend(["--brush-alpha-mode", "masked"])
         # Point cloud only: stop once validated COLMAP geometry exists; skip Gaussian training.
@@ -816,7 +821,12 @@ def main() -> int:
         type=int,
         help="Override the total video+photo frame budget for multi-source projects",
     )
-    parser.add_argument("--quality", choices=("fast", "balanced", "high"), default="fast")
+    parser.add_argument(
+        "--quality",
+        choices=("fast", "balanced", "high", "ultra"),
+        default="fast",
+        help="Ultra enables Wave 6 detail stack (burst sharpness, DSP-SIFT, Brush Ultra flags)",
+    )
     parser.add_argument("--outputs", choices=("both", "cloud", "splat"), default="both")
     parser.add_argument(
         "--projection",
