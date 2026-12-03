@@ -2,10 +2,8 @@
 
 The Windows installer includes Python, Tcl/Tk, FFmpeg, COLMAP and Brush.
 SteamVR, the GPU driver and the headset tools stay on the machine because
-they are not ours to redistribute. Godot 4.3 can be fetched once, at install
-time, and is then used offline. That build does not include GDGS.
-
-# TODO: pin a GDGS Godot build before splat rendering can be installed with the app.
+they are not ours to redistribute. Godot 4.3 is fetched once at install
+time and then used offline. GDGS 3.3.0 is the MIT plugin in the viewer.
 """
 
 from __future__ import annotations
@@ -43,9 +41,9 @@ def requirement_report() -> list[dict[str, str]]:
             "detail": "Optional fetch: install_prerequisites.py --fetch-godot. Not GDGS.",
         },
         {
-            "name": "GDGS Raster",
-            "status": "todo",
-            "detail": "No reviewed binary is pinned, so it is not downloaded or bundled.",
+            "name": "GDGS 3.3.0",
+            "status": "included",
+            "detail": "MIT plugin in viewer/godot/addons/gdgs. Raster backend, Godot 4.3.",
         },
         {
             "name": "SteamVR, GPU driver, Vive drivers",

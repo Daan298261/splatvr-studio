@@ -10,6 +10,7 @@ coverage.xml
 .mypy_cache/
 .ruff_cache/
 .pytest_cache/
+.godot/
 .env
 
 # Keep media, engine binaries, model weights, installers and local test data out of git.

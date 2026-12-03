@@ -175,7 +175,8 @@ def competing_gpu_processes(
             continue
         if pid == ignored or used_mib < min_mib:
             continue
-        name = Path(",".join(parts[1:-1])).name or parts[1]
+        raw_name = ",".join(parts[1:-1]).strip().strip('"')
+        name = raw_name.replace("\\", "/").rsplit("/", 1)[-1] or raw_name
         found.append((pid, name, used_mib))
     found.sort(key=lambda row: row[2], reverse=True)
     return found

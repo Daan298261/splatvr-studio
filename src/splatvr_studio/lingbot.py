@@ -22,6 +22,7 @@ from .local_files import local_path
 from .native_process import NativeHung, NativeStopped, RunControl, run_supervised
 from .ply import PlyInfo, validate_ply
 from .resources import free_vram_mib, vram_preflight_warning
+from .sharpness import keep_sharpest
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -477,8 +478,7 @@ def stage_sources_frames(
         for idx, items in list(photo_sets.items()):
             keep = max(2, round(len(items) * scale))
             if len(items) > keep:
-                stride = (len(items) - 1) / (keep - 1)
-                photo_sets[idx] = [items[round(i * stride)] for i in range(keep)]
+                photo_sets[idx] = keep_sharpest(items, keep)
         total_photos = sum(len(items) for items in photo_sets.values())
 
     plan = allocate_frame_budget(
@@ -510,8 +510,7 @@ def stage_sources_frames(
                 extracted = sorted(p for p in clip_dir.iterdir() if p.is_file())
                 # Trim gently if ffmpeg produced 1-2 extra boundary frames over target.
                 if len(extracted) > alloc.target_frames + 2 and alloc.target_frames >= 2:
-                    stride = (len(extracted) - 1) / (alloc.target_frames - 1)
-                    extracted = [extracted[round(i * stride)] for i in range(alloc.target_frames)]
+                    extracted = keep_sharpest(extracted, alloc.target_frames)
                 for frame_idx, frame_path in enumerate(extracted, 1):
                     out_name = f"c{idx:03d}_{frame_idx:06d}{frame_path.suffix.lower()}"
                     shutil.move(str(frame_path), str(frames / out_name))

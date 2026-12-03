@@ -33,9 +33,34 @@ COORDINATES = {
 }
 
 
+def _reject_deep_nesting(data: bytes, limit: int = 64) -> None:
+    """Reject a manifest before the parser recurses. Python 3.14 no longer raises."""
+    depth = 0
+    in_string = False
+    escape = False
+    for byte in data:
+        if in_string:
+            if escape:
+                escape = False
+            elif byte == 0x5C:
+                escape = True
+            elif byte == 0x22:
+                in_string = False
+            continue
+        if byte == 0x22:
+            in_string = True
+        elif byte in (0x5B, 0x7B):
+            depth += 1
+            if depth > limit:
+                raise ValueError("Manifest is nested too deeply.")
+        elif byte in (0x5D, 0x7D) and depth:
+            depth -= 1
+
+
 def read_manifest(data: bytes) -> dict[str, Any]:
     if len(data) > MAX_MANIFEST:
         raise ValueError("Manifest exceeds 64 KiB.")
+    _reject_deep_nesting(data)
     try:
         document = json.loads(data, object_pairs_hook=unique_object)
     except RecursionError as error:

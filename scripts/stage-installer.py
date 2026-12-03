@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 
 from splatvr_studio.local_files import local_path
+from splatvr_studio.prerequisites import GODOT_NAME, verify_godot_archive
 from splatvr_studio.reconstruction import file_sha256
 
 UPSTREAM_COMMIT = "d6ae37b46d507f67889a8da66070ae7f69556769"
@@ -225,6 +226,28 @@ def copy_colmap(upstream: Path, backend: Path) -> None:
         copy_file(upstream.joinpath(relative, *parts), backend.joinpath(relative, *parts), digest)
 
 
+def copy_godot(repo: Path, viewer: Path) -> None:
+    """Put the pinned Godot 4.3 executable next to the OpenXR project.
+
+    The archive is fetched with scripts/install_prerequisites.py --fetch-public.
+    The project already contains the GDGS 3.3.0 plugin and selects the Raster backend.
+    """
+    archive = local_path(repo / "viewer-bin" / GODOT_NAME)
+    verify_godot_archive(archive)
+    with zipfile.ZipFile(archive) as package:
+        names = []
+        for name in package.namelist():
+            lowered = PurePosixPath(name).name.lower()
+            usable = lowered.endswith(".exe") and not lowered.endswith("_console.exe")
+            if usable and ".." not in name:
+                names.append(name)
+        if len(names) != 1:
+            raise ValueError("The Godot archive does not contain one executable.")
+        target = viewer / "Godot.exe"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(package.read(names[0]))
+
+
 def stage(upstream: Path, destination: Path, viewer_runtime: Path) -> None:
     if sys.version_info[:3] != (3, 11, 9) or sysconfig.get_platform() != "win-amd64":
         raise ValueError(
@@ -250,6 +273,8 @@ def stage(upstream: Path, destination: Path, viewer_runtime: Path) -> None:
         )
         copy_tree(repo / "src/splatvr_studio", app / "splatvr_studio")
         copy_tree(repo / "viewer/godot", payload / "viewer/godot")
+        copy_godot(repo, payload / "viewer/godot")
+        copy_file(repo / "docs/VIVE-HEADSET.txt", payload / "VIVE-HEADSET.txt")
         for script in APP_SCRIPTS:
             copy_file(repo / "scripts" / script, app / "scripts" / script)
         masking_vendor = copy_masking_wheels(repo, runtime, app)

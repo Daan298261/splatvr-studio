@@ -6,7 +6,6 @@ and keeps the sharpest frame in each micro-burst around a target timestamp.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -102,3 +101,72 @@ def append_detail_cli(command: list[str], quality: str) -> None:
     detail = mode_from_quality(quality)
     if detail == "ultra":
         command.extend(["--detail-sharpness", detail])
+
+
+def select_best_n(scores: Sequence[float], count: int, *, min_buffer: int = 1) -> list[int]:
+    """Distributed sharp subset.
+
+    The spacing rule follows Sharp Frames by Reflct (MIT). A minimum number of
+    frames stay between picks, and each timeline segment prefers the sharper frame.
+    """
+    frame_count = len(scores)
+    if frame_count == 0 or count <= 0:
+        return []
+    distance = max(0, min_buffer) + 1
+    quota = min(count, ((frame_count - 1) // distance) + 1)
+    low, high = min(scores), max(scores)
+    span = high - low
+    normal = [1.0 if span == 0 else (score - low) / span for score in scores]
+    selected: list[int] = []
+    previous: int | None = None
+    for slot in range(quota):
+        segment_start = (slot * frame_count) // quota
+        segment_end = ((slot + 1) * frame_count) // quota - 1
+        segment_end = min(frame_count - 1, max(segment_start, segment_end))
+        remaining = quota - slot - 1
+        feasible_start = 0 if previous is None else previous + distance
+        feasible_end = frame_count - 1 - remaining * distance
+        start = max(segment_start, feasible_start)
+        end = min(segment_end, feasible_end)
+        if start > end:
+            start, end = feasible_start, feasible_end
+        ideal = (segment_start + segment_end) / 2
+        scale = max(1.0, (segment_end - segment_start + 1) / 2)
+        best = start
+        best_key: tuple[float, float, int] | None = None
+        for position in range(start, end + 1):
+            distribution = max(0.0, 1.0 - abs(position - ideal) / scale)
+            key = (normal[position] * 0.7 + distribution * 0.3, scores[position], -position)
+            if best_key is None or key > best_key:
+                best_key = key
+                best = position
+        selected.append(best)
+        previous = best
+    return selected
+
+
+def _even_sample(paths: Sequence[Path], count: int) -> list[Path]:
+    ordered = list(paths)
+    if count >= len(ordered):
+        return ordered
+    if count <= 1:
+        return ordered[:count]
+    stride = (len(ordered) - 1) / (count - 1)
+    return [ordered[round(index * stride)] for index in range(count)]
+
+
+def keep_sharpest(paths: Sequence[Path], count: int) -> list[Path]:
+    """Keep ``count`` frames, preferring sharp ones that stay spread across the clip.
+
+    Unreadable files fall back to an even sample so a placeholder frame list still stages.
+    """
+    ordered = list(paths)
+    if count >= len(ordered):
+        return ordered
+    scores: list[float] = []
+    for path in ordered:
+        try:
+            scores.append(sharpness_score(path, center_weight=0.55))
+        except (OSError, ValueError):
+            return _even_sample(ordered, count)
+    return [ordered[index] for index in select_best_n(scores, count)]

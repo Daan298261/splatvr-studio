@@ -100,8 +100,11 @@ def sparse_result(native_root: Path, duration_ms: int) -> NativeResult:
     model = authoritative_model(project)
     registered, points = _count(model / "images.bin"), _count(model / "points3D.bin")
     database = project / "work" / "colmap" / "database.db"
-    with sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True) as connection:
+    connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)
+    try:
         candidates = int(connection.execute("SELECT COUNT(*) FROM images").fetchone()[0])
+    finally:
+        connection.close()
     if not 0 < registered <= candidates or points <= 0:
         raise ValueError("The sparse reconstruction has no registered views or 3D points.")
     return NativeResult(project, candidates, registered, 0, points, max(1, duration_ms))
