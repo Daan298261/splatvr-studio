@@ -1,0 +1,24 @@
+Getting a SplatVR room onto the original HTC Vive
+
+This is the short path. You need the Vive PC, Steam, and SteamVR. SplatVR does not install those.
+
+1. On the computer that ran the reconstruction, choose Save Vive folder. That writes a folder named SplatVR-Room.
+2. Copy the whole SplatVR-Room folder to the Vive PC. A USB drive or a shared folder is enough. Do not copy only scene.ply.
+3. On the Vive PC, install Steam and SteamVR if they are not already there. Install the GPU driver from the PC maker or NVIDIA. Turn the headset on and turn on both Lighthouse base stations. Start SteamVR once and finish its room setup.
+4. Double-click SplatVR-Room\Open-in-SteamVR.bat.
+   The bat registers "SplatVR Room" with SteamVR, then starts the viewer.
+5. Put the headset on. You should be standing in the room at the height stored in scene\vive-scene.json.
+
+If SteamVR does not list the app, open Steam, choose Games, Add a Non-Steam Game, pick Open-in-SteamVR.bat, then set that game's properties to use SteamVR.
+
+The viewer
+
+The folder includes Godot 4.3 and the MIT GDGS 3.3.0 plugin (addons/gdgs). GDGS 3.3.0 needs Godot's Forward Plus renderer. The project uses that renderer and asks GDGS for its Raster backend. Open-in-SteamVR.bat starts viewer\Godot.exe. If you already have another Godot build, set SPLATVR_GODOT to that exe instead.
+
+On the monitor preview, W A S D move, Q moves up, and E moves down. Hold Shift to move faster. Right-drag looks around. Left and Right snap the view by 45 degrees. R recenters. On the Vive controllers, the right stick snaps and the AX button recenters. Those controls are in the project. A recorded stereo, tracking, and frame-time pass still has to be done with the headset on.
+
+What this folder is not
+
+A website viewer such as SuperSplat can open a Gaussian PLY on a monitor. It does not connect the Vive or the two base stations. Use the folder and SteamVR for the headset.
+
+The original scene.ply in the project is left untouched. The file inside SplatVR-Room is the baked copy, in metres, with the floor at 0.

@@ -2138,7 +2138,11 @@ class CaseWorkspace:
         ttk.Button(actions, text="Add videos or photos\u2026", command=self.add_source_files).pack(
             side="left", padx=(0, 7)
         )
-        ttk.Button(actions, text="Add image folder\u2026", command=self.add_source_folder).pack(
+        ttk.Button(
+            actions,
+            text="Add folder (videos & photos)\u2026",
+            command=self.add_source_folder,
+        ).pack(
             side="left", padx=(0, 7)
         )
         ttk.Button(actions, text="Remove selected", command=self.remove_selected_sources).pack(

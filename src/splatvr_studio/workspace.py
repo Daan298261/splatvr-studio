@@ -36,7 +36,15 @@ def recent_path(local_app_data: str | None = None) -> Path:
 
 
 def _same(a: str, b: str) -> bool:
-    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+    """True when both strings name the same folder, including case-insensitive disks."""
+    left, right = Path(a), Path(b)
+    try:
+        if left.exists() and right.exists() and left.samefile(right):
+            return True
+    except OSError:
+        pass
+    folded = os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+    return folded
 
 
 def _load(path: Path) -> list[dict[str, Any]]:

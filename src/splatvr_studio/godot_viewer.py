@@ -38,6 +38,9 @@ def prepare_project(destination: Path, scene_ply: Path, manifest: Path) -> Path:
         target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
+    addon = TEMPLATE / "addons" / "gdgs"
+    if addon.is_dir():
+        shutil.copytree(addon, destination / "addons" / "gdgs")
     shutil.copyfile(local_path(scene_ply), destination / "scene.ply")
     shutil.copyfile(local_path(manifest), destination / "vive-scene.json")
     return destination

@@ -33,10 +33,9 @@ headset drivers.
 The scene is in metres, Y up, with the floor at 0. Eye height is the recording
 camera height stored in scene/vive-scene.json.
 
-Stock Godot 4.3 can open viewer/ and show the desktop camera. The splats
-themselves render only in a Godot build that includes GDGS Raster. That build
-is not in this folder yet. Set SPLATVR_GODOT to that binary, or place Godot.exe
-in the viewer folder.
+viewer/ contains Godot's project and the GDGS 3.3.0 plugin. Open-in-SteamVR.bat
+starts SPLATVR_GODOT when that variable is set, otherwise viewer\\Godot.exe.
+The project selects the GDGS Raster backend.
 
 This folder does not by itself prove stereo, tracking, controllers, or frame time.
 """
@@ -110,6 +109,9 @@ def write_dropin(scene_dir: Path, destination: Path) -> Path:
     )
     (destination / "Open-in-SteamVR.bat").write_text(BAT, encoding="utf-8", newline="\r\n")
     (destination / "README.txt").write_text(README, encoding="utf-8")
+    guide = Path(__file__).resolve().parents[2] / "docs" / "VIVE-HEADSET.txt"
+    if guide.is_file():
+        shutil.copyfile(guide, destination / "VIVE-HEADSET.txt")
     return destination
 
 

@@ -144,6 +144,12 @@ def erp_nadir_cone_mask(width: int, height: int, nadir_degrees: float) -> np.nda
     return np.broadcast_to(keep, (height, width)).copy()
 
 
+def _dilate_numpy(mask: np.ndarray, radius: int) -> np.ndarray:
+    padded = np.pad(mask, radius, mode="constant")
+    windows = np.lib.stride_tricks.sliding_window_view(padded, (2 * radius + 1, 2 * radius + 1))
+    return windows.max(axis=(-1, -2)).astype(np.uint8)
+
+
 def _dilate_mask(mask: np.ndarray, radius: int) -> np.ndarray:
     if radius <= 0:
         return mask
@@ -158,10 +164,7 @@ def _dilate_mask(mask: np.ndarray, radius: int) -> np.ndarray:
         dilated = F.max_pool2d(tensor, kernel_size=kernel, stride=1, padding=radius)
         return (dilated.squeeze().cpu().numpy() >= 128).astype(np.uint8) * 255
     except ImportError:
-        from scipy import ndimage
-
-        structure = np.ones((2 * radius + 1, 2 * radius + 1), dtype=bool)
-        return ndimage.grey_dilation(mask, footprint=structure).astype(np.uint8)
+        return _dilate_numpy(mask, radius)
 
 
 def _load_rgb(path: Path) -> tuple[np.ndarray, bool]:

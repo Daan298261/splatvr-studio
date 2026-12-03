@@ -27,6 +27,8 @@ $stage = Join-Path $scratch 'payload'
 $viewer = Join-Path $scratch 'viewer'
 & $python -c 'import sys; from pathlib import Path; from splatvr_studio.local_files import local_path; sys.exit(not local_path(Path(sys.argv[1]) / ''node_modules/vite/dist/node/index.js'').is_file())' $Upstream
 if ($LASTEXITCODE -ne 0) { throw 'Use a verified local OOOSplat checkout and local build dependencies.' }
+& $python (Join-Path $PSScriptRoot install_prerequisites.py) --fetch-public --godot-dir (Join-Path $repo 'viewer-bin') --tools-dir (Join-Path $repo '.verify/tools') --vendor-dir (Join-Path $repo '.verify/vendor')
+if ($LASTEXITCODE -ne 0) { throw 'A pinned public dependency failed its checksum.' }
 & node (Join-Path $PSScriptRoot build-offline-viewer.mjs) $Upstream $viewer
 if ($LASTEXITCODE -ne 0) { throw "Offline viewer build failed in $scratch" }
 & $python (Join-Path $PSScriptRoot stage-installer.py) $Upstream $stage (Join-Path $viewer runtime.js)

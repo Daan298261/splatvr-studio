@@ -32,8 +32,14 @@ def test_registration_grade_tells_the_operator_what_to_recapture() -> None:
 
 
 def test_lingbot_gates_and_poc_evidence_stay_open(tmp_path: Path) -> None:
-    assert {row["status"] for row in gate_report()} == {"todo"}
-    assert len(gate_report()) == 7
+    by_id = {row["id"]: row["status"] for row in gate_report()}
+    assert by_id["360-rig"] == "pass"
+    assert by_id["export"] == "pass"
+    assert by_id["air-gap"] == "pass"
+    assert by_id["redistribution"] == "pass"
+    assert by_id["reference-geometry"] == "not-measured"
+    assert by_id["long-sequence"] == "not-measured"
+    assert by_id["same-stage-performance"] == "not-measured"
     document = evidence()
     assert document["stakeholderDecision"] is None
     assert document["headsetPass"] is False
@@ -58,6 +64,9 @@ def test_steamvr_dropin_is_a_copyable_folder(tmp_path: Path) -> None:
     readme = (folder / "README.txt").read_text(encoding="utf-8")
     assert "base stations" in readme and "GDGS" in readme
     assert (folder / "viewer" / "project.godot").is_file()
+    assert "SteamVR" in (folder / "VIVE-HEADSET.txt").read_text(encoding="utf-8")
+    script_body = (folder / "viewer" / "scripts" / "vive_room.gd").read_text(encoding="utf-8")
+    assert "_snap" in script_body and "KEY_W" in script_body and "KEY_Q" in script_body
     assert (folder / "viewer" / "scene.ply").read_bytes() == b"ply-bytes"
 
 
