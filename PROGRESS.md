@@ -89,9 +89,13 @@ Ships PERF-01 (CLI `F83884B9`, patches 0001–0003), STAB-02 (Brush mid-training
 
 The installed build passed the payload check, the launch, the drop harness, a timed 360° run, stop plus resume (start_iter=3000) and LingBot from the installed app code. CI is off, so QA is local. Evidence: [VERIFICATION-PREVIEW22](docs/VERIFICATION-PREVIEW22.md).
 
+## Proposal — side-by-side backends, live results, Vive package
+
+Draft only, not implemented. On `cd03a3b`, LingBot-Map v2 (`6d38be3`) stays a separate optional install for internal educational use. Selected methods share one GPU queue and each result appears when it validates. Gaussian `scene.ply` gets a Vive package for the two-base-station headset. Ultra stays the highest training preset; the pose networks keep their native input size. [Design](docs/design/multi-backend-queue-vive.md). Backlog: LING-04.
+
 ## Resume here
 
 1. Raise coverage on representative perspective recordings and measure other 360° cameras before adopting a default sampling policy. Use the [local reconstruction command](docs/LOCAL-WORKFLOW.md) for both supported projections.
 2. Stage recovery shipped in Preview19; INST-02/UX-02 in Preview20. PERF-01, STAB-02, multi-clip 360°, LingBot-Map and drag-and-drop shipped in Preview22. Next: Brush training time on 360° (it dominates ERP runs), LingBot checkpoints for resume, a real OLE drag test, then the open lock-screen, reboot, disk-full and OOM tests. Native dual-fisheye input remains future work. Existing stitched ERP results can exercise the viewer packaging path.
-3. Pin a compatible Godot/GDGS pair and exercise an attached HTC Vive. SteamVR OpenXR runtime is installed. No attached Vive was detected. Use a real viewer-only station for air-gap and portability tests. See [risks](docs/RISKS.md).
+3. Pin a compatible Godot/GDGS pair and exercise an attached HTC Vive. SteamVR OpenXR runtime is installed. No attached Vive was detected. Use a real viewer-only station for air-gap and portability tests. See [risks](docs/RISKS.md). The file those sessions should open is specified in the [multi-backend design](docs/design/multi-backend-queue-vive.md); writing that package does not close POC-03.
 4. Validate the installer on a separate clean offline Windows machine. Complete redistribution review, full network-isolation checks, stage recovery and image-folder intake. Deferred AI and Unity work remain outside this phase.
