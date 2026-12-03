@@ -34,6 +34,8 @@ if ($LASTEXITCODE -ne 0) { throw "Installer staging failed in $scratch" }
 $runtime = Join-Path $stage 'runtime/python.exe'
 & $runtime -B -c 'import tkinter, splatvr_studio; print(tkinter.Tcl().eval(''info patchlevel''))'
 if ($LASTEXITCODE -ne 0) { throw "Staged Python runtime failed to start in $stage" }
+& $runtime -B -c 'import numpy; from PIL import Image; from splatvr_studio.masking import MaskMode; print(numpy.__version__, Image.__version__, MaskMode.OFF.value)'
+if ($LASTEXITCODE -ne 0) { throw "Staged masking dependencies failed to import in $stage" }
 & $Iscc "/DStage=$stage" "/DBuildId=$BuildId" "/O$out" (Join-Path $repo 'installer/windows/SplatVR.iss')
 if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compiler failed.' }
 if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Installer executable was not produced.' }

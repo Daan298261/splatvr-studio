@@ -14,6 +14,8 @@ Prepare the Windows environment in the README, the pinned upstream engines and i
 
 Drag-and-drop needs the hash-pinned tkinterdnd2 wheel in `.verify/vendor` (one download at build time, never at runtime): `python -m pip download tkinterdnd2==0.7.0 --no-deps --only-binary=:all: -d .verify/vendor`. Staging extracts only its Windows x64 tkdnd build and adds the tkdnd and tkinterdnd2 licence texts under `app/vendor/licenses` (ADR 0006).
 
+Wave 5 filmer-cone masking needs hash-pinned Windows x64 wheels for NumPy 2.4.6 and Pillow 12.3.0 in the same folder: `python -m pip download numpy==2.4.6 pillow==12.3.0 --only-binary=:all: --platform win_amd64 --python-version 311 --no-deps -d .verify/vendor`. Staging unpacks them into `runtime/Lib/site-packages` and records their licence texts under `app/vendor/licenses` (ADR 0013).
+
 The output contains an installer, its SHA-256 file, and the installed-file inventory. Choose a new `-OutDir` when retaining an earlier build. A fresh staging directory is used for every build. Running the command uses local inputs only. The unsigned installer uses its fixed local application directory and rejects an occupied directory or an existing installation identity. Use a distinct `-BuildId` for side-by-side testing.
 
 ## Included notices and distribution scope

@@ -77,6 +77,22 @@ TKDND_LICENSE = (
     "licenses/tkdnd-license.terms",
     "86501f2f0b7dc0ade34deef0cfba930286ec28a12c63949c7417ef53f01aae88",
 )
+# Wave 5 filmer-cone masking (ADR 0013): NumPy and Pillow in the bundled CPython so
+# splatvr_studio.masking works without the optional LingBot venv. Provision with:
+#   pip download numpy==2.4.6 pillow==12.3.0 --only-binary=:all: --platform win_amd64
+#   --python-version 311 --no-deps -d .verify/vendor
+MASKING_WHEELS = (
+    (
+        ".verify/vendor/numpy-2.4.6-cp311-cp311-win_amd64.whl",
+        "1e254a00cdf42b1e4d5b3d68d33af63268d41340d8885df2ab6470f2e1500147",
+        "2.4.6",
+    ),
+    (
+        ".verify/vendor/pillow-12.3.0-cp311-cp311-win_amd64.whl",
+        "8e95e1385e4998ae9694eeaa4730ba5457ff61185b3a55e2e7bea0880aef452a",
+        "12.3.0",
+    ),
+)
 APP_SCRIPTS = (
     "desktop.py",
     "reconstruct.py",
@@ -104,6 +120,64 @@ def copy_tree(source: Path, target: Path) -> None:
             continue
         if local_path(path).is_file():
             copy_file(path, target / relative)
+
+
+def extract_wheel(wheel: Path, site_packages: Path) -> None:
+    with zipfile.ZipFile(wheel) as archive:
+        for name in archive.namelist():
+            if name.endswith("/"):
+                continue
+            normalized = name.replace("\\", "/")
+            if ".." in PurePosixPath(normalized).parts:
+                raise ValueError(f"Unsafe wheel path: {name}")
+            if ".data/" in normalized:
+                _prefix, rest = normalized.split(".data/", 1)
+                section, _, subpath = rest.partition("/")
+                if section not in {"purelib", "platlib"}:
+                    continue
+                target = site_packages / subpath
+            else:
+                target = site_packages / normalized
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(archive.read(name))
+
+
+def copy_wheel_dist_license(wheel: Path, licenses_dir: Path, basename: str) -> None:
+    chosen: str | None = None
+    chosen_depth = 10_000
+    with zipfile.ZipFile(wheel) as archive:
+        for name in archive.namelist():
+            normalized = name.replace("\\", "/")
+            if ".dist-info/licenses/" not in normalized.lower():
+                continue
+            leaf = PurePosixPath(normalized).name
+            if not leaf.upper().startswith("LICENSE"):
+                continue
+            depth = len(PurePosixPath(normalized).parts)
+            if depth < chosen_depth:
+                chosen, chosen_depth = name, depth
+        if chosen:
+            licenses_dir.mkdir(parents=True, exist_ok=True)
+            (licenses_dir / basename).write_bytes(archive.read(chosen))
+
+
+def copy_masking_wheels(repo: Path, runtime: Path, app: Path) -> dict[str, dict[str, str]]:
+    site = runtime / "Lib/site-packages"
+    licences = app / "vendor/licenses"
+    vendor_meta: dict[str, dict[str, str]] = {}
+    for relative, digest, version in MASKING_WHEELS:
+        wheel = local_path(repo / relative)
+        if not wheel.is_file() or file_sha256(wheel) != digest:
+            raise ValueError("Provision the pinned masking wheels (see MASKING_WHEELS).")
+        extract_wheel(wheel, site)
+        dist_name = PurePosixPath(relative).name.split("-", 1)[0]
+        copy_wheel_dist_license(
+            wheel,
+            licences,
+            f"{dist_name}-{version}-LICENSE.txt",
+        )
+        vendor_meta[dist_name] = {"version": version, "wheelSha256": digest}
+    return vendor_meta
 
 
 def copy_tkdnd(repo: Path, app: Path) -> None:
@@ -164,11 +238,13 @@ def stage(upstream: Path, destination: Path, viewer_runtime: Path) -> None:
         for folder in ("Lib", "DLLs", "tcl"):
             copy_tree(python / folder, runtime / folder)
         (runtime / "python311._pth").write_text(
-            ".\nLib\nDLLs\n../app\n../app/scripts\n", encoding="ascii"
+            ".\nLib\nLib/site-packages\nDLLs\n../app\n../app/scripts\n",
+            encoding="ascii",
         )
         copy_tree(repo / "src/splatvr_studio", app / "splatvr_studio")
         for script in APP_SCRIPTS:
             copy_file(repo / "scripts" / script, app / "scripts" / script)
+        masking_vendor = copy_masking_wheels(repo, runtime, app)
         copy_tkdnd(repo, app)
         for filename, digest in PINNED.items():
             source = (
@@ -202,7 +278,10 @@ def stage(upstream: Path, destination: Path, viewer_runtime: Path) -> None:
             "upstreamCommit": UPSTREAM_COMMIT,
             "upstreamPatches": sorted(UPSTREAM_PATCHES),
             "python": "3.11.9",
-            "vendor": {"tkinterdnd2": {"version": "0.7.0", "wheelSha256": DND_WHEEL[1]}},
+            "vendor": {
+                "tkinterdnd2": {"version": "0.7.0", "wheelSha256": DND_WHEEL[1]},
+                **masking_vendor,
+            },
             "files": {
                 path.relative_to(payload).as_posix(): file_sha256(path)
                 for path in sorted(payload.rglob("*"))
