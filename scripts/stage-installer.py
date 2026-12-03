@@ -17,7 +17,8 @@ UPSTREAM_COMMIT = "d6ae37b46d507f67889a8da66070ae7f69556769"
 # order (ADR 0004 resume, ADR 0005 optimised parallel ERP conversion, ADR 0007 checkpoints,
 # ADR 0009 Wave 1 processing speed, ADR 0010 Wave 2 panorama training & ERP LUT/JPEG speed,
 # ADR 0011 Wave 3 global_mapper, Caspar/BA tuning, fixed-point ERP LUT, packet ffprobe & hardlinks,
-# ADR 0012 Wave 4 multi-input folder cross-clip pair cap, vocab-tree retrieval & collection budget).
+# ADR 0012 Wave 4 multi-input folder cross-clip pair cap, vocab-tree retrieval & collection budget,
+# ADR 0013 Wave 5 optional auto-masking with Brush --alpha-mode masked).
 UPSTREAM_PATCHES = {
     "upstream-patches/ooosplat/0001-cli-resume.patch": (
         "6f53c0b5d7eee22a10ef6151019ae9f1926e70eef6342f39b844bce172198c0f"
@@ -40,11 +41,14 @@ UPSTREAM_PATCHES = {
     "upstream-patches/ooosplat/0007-wave4-multi-input.patch": (
         "7c1376ab208eaa6b7344b795b13550cf232707e0a025e7a9cab1ea2845c8d70c"
     ),
+    "upstream-patches/ooosplat/0008-wave5-auto-masking.patch": (
+        "f2fb2399c3aef4ee9c75aadfcdc1b6e1106c3b52c93c99f7f55980fce04a65f2"
+    ),
 }
 PINNED = {
     "engines/manifest.json": "6e12d2004af9c075a1f76789a32aea94e2c62c9a2dd54dc08c4eb2e5f81355cd",
     "src-tauri/target/debug/splatstudio.exe": (
-        "7b919cee571005c8fec30337e88f50f18a02b36a7ed5b98afd4877c39da945c7"
+        "8232bd7cf2de6345035fad6778b51564aa8db3ad144f6365a9f3f3558002a9c5"
     ),
     ".cache/html-viewer/runtime.js": (
         "dafdf25da97299dc6135c3000c15f64b3f64b250d5f40ebeb989d2af28460b05"
@@ -81,6 +85,7 @@ APP_SCRIPTS = (
     # Optional LingBot-Map backend (ADR 0008); its environment and weights install on request.
     "lingbot_install.py",
     "lingbot_infer.py",
+    "auto_mask.py",
 )
 EXCLUDE_DIRS = {"site-packages", "__pycache__", "test", "tests", "ensurepip", "idlelib"}
 

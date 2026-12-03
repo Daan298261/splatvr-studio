@@ -42,6 +42,7 @@ from splatvr_studio.frame_budget import (
     build_ooosplat_input_manifest,
     parse_frame_rate,
 )
+from splatvr_studio.masking import MaskSettings, parse_mask_settings, prepare_sources_for_masking
 from splatvr_studio.local_files import local_path
 from splatvr_studio.media import probe_video
 from splatvr_studio.native_process import (
@@ -342,6 +343,7 @@ def reconstruct(
     image_order: ImageOrder = "auto",
     auto_budget: bool = True,
     max_total_frames: int | None = None,
+    mask_settings: MaskSettings | None = None,
 ) -> Path:
     project, upstream = local_path(project), local_path(upstream)
     sources = project_sources(project)
@@ -372,6 +374,9 @@ def reconstruct(
         auto_budget = bool(saved.get("autoBudget", True))
         saved_max = saved.get("maxTotalFrames")
         max_total_frames = int(saved_max) if isinstance(saved_max, int) else None
+        saved_mask = saved.get("maskMode", "off")
+        if mask_settings is None:
+            mask_settings = parse_mask_settings(mode=str(saved_mask))
         resumed_from = check.attempt
     if not math.isfinite(fps) or not 0.1 <= fps <= 30:
         raise ValueError("Choose a frame sampling rate from 0.1 to 30 FPS.")
@@ -382,6 +387,8 @@ def reconstruct(
         raise FileNotFoundError("Build the offline viewer with npm run build:html-viewer.")
     if image_order not in {"auto", "sequential", "exhaustive"}:
         raise ValueError("Choose photo order auto, sequential or exhaustive.")
+    if mask_settings is None:
+        mask_settings = parse_mask_settings()
     settings: dict[str, object] = {
         "samplingFps": fps,
         "quality": quality,
@@ -390,6 +397,10 @@ def reconstruct(
         "preview": preview,
         "imageOrder": image_order,
         "autoBudget": auto_budget,
+        "maskMode": mask_settings.mode.value,
+        "maskModel": mask_settings.model,
+        "nadirAngle": mask_settings.nadir_degrees,
+        "maskDilation": mask_settings.dilation_px,
         **({"maxTotalFrames": max_total_frames} if max_total_frames is not None else {}),
     }
     jobs = local_path(project / "runs")
@@ -448,6 +459,8 @@ def reconstruct(
         scratch = work / "tmp"
         scratch.mkdir(exist_ok=True)
         native_env = {**os.environ, "TMP": str(scratch), "TEMP": str(scratch)}
+        if mask_settings.mode.active:
+            native_env["SPLATSTUDIO_BINARY_MASK_ALPHA"] = "1"
         if resumed_from:
             command = [
                 str(cli),
@@ -466,6 +479,22 @@ def reconstruct(
                 max_total_frames=max_total_frames,
                 existing_photo_frames=photo_count,
             )
+            if mask_settings.mode.active:
+                staged_sources = prepare_sources_for_masking(
+                    staged_sources,
+                    clip_specs,
+                    work=work,
+                    cli=cli,
+                    engines=local_path(upstream / "engines"),
+                    settings=mask_settings,
+                    projection=projection,
+                    quality=quality,
+                    fps=fps,
+                    budget_plan=budget_plan,
+                    env=native_env,
+                    log=log,
+                    on_progress=lambda line, _log=log: append_log_line(_log, line),
+                )
             manifest_doc = build_ooosplat_input_manifest(
                 [Path(p) for p in staged_sources],
                 budget_plan,
@@ -490,7 +519,32 @@ def reconstruct(
                 "--input-manifest",
                 str(manifest_path),
             ]
+            if mask_settings.mode.active:
+                command.extend(["--brush-alpha-mode", "masked"])
         else:
+            budget_plan = None
+            if clip_specs and mask_settings.mode.active:
+                budget_plan = allocate_frame_budget(
+                    clip_specs,
+                    quality=quality,
+                    max_total_frames=max_total_frames,
+                    existing_photo_frames=photo_count,
+                )
+                staged_sources = prepare_sources_for_masking(
+                    staged_sources,
+                    clip_specs,
+                    work=work,
+                    cli=cli,
+                    engines=local_path(upstream / "engines"),
+                    settings=mask_settings,
+                    projection=projection,
+                    quality=quality,
+                    fps=fps,
+                    budget_plan=budget_plan,
+                    env=native_env,
+                    log=log,
+                    on_progress=lambda line, _log=log: append_log_line(_log, line),
+                )
             command = [
                 str(cli),
                 "--engine-dir",
@@ -507,6 +561,8 @@ def reconstruct(
                 *image_options(sources, image_order),
                 *staged_sources,
             ]
+            if mask_settings.mode.active:
+                command.extend(["--brush-alpha-mode", "masked"])
         # Point cloud only: stop once validated COLMAP geometry exists; skip Gaussian training.
         sparse_only = outputs == "cloud"
         supervision = run_native(
@@ -716,6 +772,11 @@ def clear_requests(project: Path) -> None:
             request_path(project, kind).unlink()
 
 
+def append_log_line(log: Path, line: str) -> None:
+    with log.open("a", encoding="utf-8") as stream:
+        stream.write(f"{line}\n")
+
+
 def watch_requests(
     project: Path, control: RunControl, done: threading.Event, interval_s: float = 1.0
 ) -> None:
@@ -777,6 +838,15 @@ def main() -> int:
         default=DEFAULT_IDLE_LIMIT_S,
         help="Seconds without any CPU, disk or log activity before a run counts as hung",
     )
+    parser.add_argument(
+        "--mask-people",
+        default="off",
+        metavar="MODE",
+        help="off | filmer-cone | filmer | people | both (default: off)",
+    )
+    parser.add_argument("--nadir-angle", type=float, default=22.0)
+    parser.add_argument("--mask-model", choices=("fast", "accurate"), default="fast")
+    parser.add_argument("--mask-dilation", type=int, default=16)
     requests = parser.add_mutually_exclusive_group()
     requests.add_argument(
         "--pause",
@@ -835,6 +905,12 @@ def main() -> int:
             control=control,
             auto_budget=not args.fixed_fps,
             max_total_frames=args.max_total_frames,
+            mask_settings=parse_mask_settings(
+                mode=args.mask_people,
+                nadir_angle=args.nadir_angle,
+                mask_model=args.mask_model,
+                dilation=args.mask_dilation,
+            ),
         )
         sys.stdout.write(f"{result}\n")
     except RunInterrupted as error:

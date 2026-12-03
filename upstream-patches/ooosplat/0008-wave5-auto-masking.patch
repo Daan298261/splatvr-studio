@@ -1,0 +1,112 @@
+﻿diff --git a/src-tauri/src/bin/splatstudio.rs b/src-tauri/src/bin/splatstudio.rs
+index cabc62d..9a7584a 100644
+--- a/src-tauri/src/bin/splatstudio.rs
++++ b/src-tauri/src/bin/splatstudio.rs
+@@ -107,6 +107,9 @@ enum Commands {
+         quality: Quality,
+         #[arg(long, value_enum, default_value_t = ooo_splat::video::panorama::VideoProjection::Auto)]
+         video_projection: ooo_splat::video::panorama::VideoProjection,
++        /// Brush alpha handling during splat training (SplatVR patch 0008).
++        #[arg(long, value_parser = ["default", "masked", "transparent"])]
++        brush_alpha_mode: Option<String>,
+     },
+     /// Continue an interrupted, failed or cancelled CLI task under `--projects-root`,
+     /// reusing its validated checkpoints (SplatVR patch 0001).
+@@ -253,8 +256,10 @@ async fn execute(cli: Cli) -> Result<()> {
+             camera_relation,
+             inspect,
+             gpu,
++            brush_alpha_mode,
+         } => {
+             use ooo_splat::pipeline::{inputs::*, reshoot::ReshootOptions};
++            use ooo_splat::project::metadata::{AlphaInterpretation, BrushExecutionOptions};
+             let policy = policy.policy()?;
+             let mut inputs = if let Some(manifest) = input_manifest {
+                 serde_json::from_slice::<GenerationInputs>(&tokio::fs::read(manifest).await?)?
+@@ -438,7 +443,30 @@ async fn execute(cli: Cli) -> Result<()> {
+                 .map_err(|e| SplatError::Process(e.to_string()))?;
+             let service = ooo_splat::tasks::TaskService::at(registry)
+                 .with_run_lock(ooo_splat::tasks::TaskService::desktop_execution_lock()?);
+-            let request = serde_json::json!({"inputs":inputs,"generationPolicy":policy,"source_project_id":source_project,"reshootOptions":options,"gpuSelection":gpu_selection});
++            let brush_execution_options = match brush_alpha_mode.as_deref() {
++                None | Some("default") => Some(BrushExecutionOptions::default()),
++                Some("masked") => Some(BrushExecutionOptions {
++                    version: 1,
++                    alpha: AlphaInterpretation::Masked,
++                }),
++                Some("transparent") => Some(BrushExecutionOptions {
++                    version: 1,
++                    alpha: AlphaInterpretation::Transparent,
++                }),
++                Some(other) => {
++                    return Err(SplatError::Process(format!(
++                        "Unsupported --brush-alpha-mode value: {other}"
++                    )))
++                }
++            };
++            let request = serde_json::json!({
++                "inputs": inputs,
++                "generationPolicy": policy,
++                "source_project_id": source_project,
++                "reshootOptions": options,
++                "gpuSelection": gpu_selection,
++                "brushExecutionOptions": brush_execution_options,
++            });
+             let task = service
+                 .create(
+                     None,
+diff --git a/src-tauri/src/tasks/mod.rs b/src-tauri/src/tasks/mod.rs
+index e3c3e3b..5758277 100644
+--- a/src-tauri/src/tasks/mod.rs
++++ b/src-tauri/src/tasks/mod.rs
+@@ -1153,13 +1153,21 @@ impl TaskService {
+             .map(serde_json::from_value::<Uuid>)
+             .transpose()?;
+         let now = Utc::now();
++        let brush_execution_options = parameters
++            .as_ref()
++            .and_then(|payload| payload.get("brushExecutionOptions"))
++            .cloned()
++            .map(serde_json::from_value)
++            .transpose()
++            .map_err(|error| ServiceError::new("INVALID_REQUEST", error.to_string()))?
++            .or_else(|| Some(Default::default()));
+         let task = TaskRecord {
+             ordinary_image_preparation_version:
+                 Some(crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION),
+             camera_grouping_policy_version:
+                 Some(crate::pipeline::inputs::CAMERA_GROUPING_POLICY_VERSION),
+             ba_policy_version: Some(crate::pipeline::ba_policy::VERSION),
+-            brush_execution_options: Some(Default::default()),
++            brush_execution_options,
+             creation_intent: None,
+             schema_version: 1,
+             task_id: id.unwrap_or_else(Uuid::new_v4),
+diff --git a/src-tauri/src/video/panorama.rs b/src-tauri/src/video/panorama.rs
+index f5bbda2..f2d0b04 100644
+--- a/src-tauri/src/video/panorama.rs
++++ b/src-tauri/src/video/panorama.rs
+@@ -834,6 +834,13 @@ fn render_face_rgb_with_lut(
+         .ok_or_else(|| process_error("Failed to construct rendered RGB cube face"))
+ }
+ 
++fn conservative_binary_mask_alpha() -> bool {
++    std::env::var_os("SPLATSTUDIO_BINARY_MASK_ALPHA").is_some_and(|value| {
++        let flag = value.to_string_lossy();
++        flag == "1" || flag.eq_ignore_ascii_case("true") || flag.eq_ignore_ascii_case("yes")
++    })
++}
++
+ fn render_face_rgba_with_lut(
+     source: &image::RgbaImage,
+     mask: Option<&image::GrayImage>,
+@@ -876,6 +883,9 @@ fn render_face_rgba_with_lut(
+                     + p11[c] as u32 * w11
+                     + BILINEAR_WEIGHT_HALF)
+                     >> BILINEAR_WEIGHT_SHIFT) as u8;
++                if c == 3 && conservative_binary_mask_alpha() && dst[3] < 255 {
++                    dst[3] = 0;
++                }
+             }
+             if let Some(m) = mask_raw {
+                 let nearest = if tap.fx_q >= BILINEAR_SUBPIXEL_HALF {
