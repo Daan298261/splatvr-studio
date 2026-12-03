@@ -19,6 +19,7 @@ const configTypeWithMinimap = `const config = JSON.parse(document.getElementById
     locale: "zh-CN" | "en";
     view: GaussianHtmlView;
     splatCount: number;
+    assetFilename?: string;
     minimap?: {
         schemaVersion: number;
         source: string;
@@ -32,6 +33,35 @@ const configTypeWithMinimap = `const config = JSON.parse(document.getElementById
         cameraCount?: number;
     };
 };`;
+
+const fastChunkDecode = `    const fromBase64 = (Uint8Array as unknown as { fromBase64?: (input: string) => Uint8Array }).fromBase64;
+    const decodeBase64Chunk = async (encoded: string): Promise<Uint8Array<ArrayBuffer>> => {
+        if (typeof fromBase64 === "function") {
+            return fromBase64(encoded) as Uint8Array<ArrayBuffer>;
+        }
+        try {
+            const response = await fetch(\`data:application/octet-stream;base64,\${encoded}\`);
+            if (response.ok) return new Uint8Array(await response.arrayBuffer());
+        } catch {
+            // Fall back to synchronous atob when data: fetch is restricted.
+        }
+        const binary = atob(encoded);
+        const bytes = new Uint8Array(binary.length);
+        for (let j = 0; j < binary.length; j++)
+            bytes[j] = binary.charCodeAt(j);
+        return bytes;
+    };
+    const chunks = Array.from(document.querySelectorAll<HTMLScriptElement>("[data-ply-chunk]"));
+    const parts: BlobPart[] = [];
+    for (let i = 0; i < chunks.length; i++) {
+        if (disposed)
+            return;
+        parts.push(await decodeBase64Chunk(chunks[i].textContent!));
+        chunks[i].textContent = "";
+        chunks[i].remove();
+        detail.textContent = \`\${Math.round((i + 1) / chunks.length * 50)}%\`;
+        if ((i + 1) % 16 === 0) await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    }`;
 
 const translateMethod = `  orbitBy(degrees: number) {
     if (!Number.isFinite(degrees) || degrees === 0) return;
@@ -334,8 +364,31 @@ await build({
         result = replaceOnce(result, "controls.enabled = true;", "controls.enabled = true;\n" + navigation);
         result = replaceOnce(result, "Left: rotate · Right: pan · Wheel: zoom",
           "Drag: orbit · Shift+drag or right drag: pan · WASD: move · Q/E: up/down · Scroll or +/−: zoom · R: reset");
-        return replaceOnce(result, "await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));",
-          "if ((i + 1) % 16 === 0) await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));");
+        result = replaceOnce(
+          result,
+          `    const chunks = Array.from(document.querySelectorAll<HTMLScriptElement>("[data-ply-chunk]"));\n` +
+          `    const parts: BlobPart[] = [];\n` +
+          `    for (let i = 0; i < chunks.length; i++) {\n` +
+          `        if (disposed)\n` +
+          `            return;\n` +
+          `        const binary = atob(chunks[i].textContent!);\n` +
+          `        const bytes = new Uint8Array(binary.length);\n` +
+          `        for (let j = 0; j < binary.length; j++)\n` +
+          `            bytes[j] = binary.charCodeAt(j);\n` +
+          `        parts.push(bytes);\n` +
+          `        chunks[i].textContent = "";\n` +
+          `        chunks[i].remove();\n` +
+          `        detail.textContent = \`\${Math.round((i + 1) / chunks.length * 50)}%\`;\n` +
+          `        await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));\n` +
+          `    }`,
+          fastChunkDecode,
+        );
+        result = replaceOnce(
+          result,
+          'asset = new Asset("Gaussian model", "gsplat", { url: objectUrl, filename: "model.ply" }, { reorder: false });',
+          'asset = new Asset("Gaussian model", "gsplat", { url: objectUrl, filename: config.assetFilename ?? "model.ply" }, { reorder: false });',
+        );
+        return result;
       }
       if (file.endsWith("/GaussianViewer/ViewerControls.ts")) {
         let result = replaceOnce(source.replaceAll("\r\n", "\n"),

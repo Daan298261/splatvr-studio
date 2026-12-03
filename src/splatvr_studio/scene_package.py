@@ -13,6 +13,7 @@ from zipfile import ZIP_STORED, BadZipFile, ZipFile
 
 from .local_files import local_path
 from .ply import PlyKind, validate_ply, validate_ply_header
+from .splat_compress import CompactFormat, compress_splat
 
 MANIFEST = "scene-package.json"
 ASSETS: tuple[tuple[str, str, PlyKind], ...] = (
@@ -198,3 +199,43 @@ def extract_members(package: ZipFile, stage: Path) -> None:
             raise ValueError("Unsupported archive member type, encoding or size.")
         with package.open(item) as source, (stage / item.filename).open("xb") as sink:
             shutil.copyfileobj(source, sink)
+
+
+def export_compact_scene(
+    result: Path,
+    output: Path,
+    target_format: CompactFormat = "sog",
+    *,
+    upstream: Path | None = None,
+    splat_transform: Path | None = None,
+    node_exe: Path | None = None,
+) -> Path:
+    """Export a validated scene.ply as a compact `.sog`, `.compressed.ply`, or `.spz` file.
+
+    Leaves the canonical lossless `scene.ply` untouched and stages atomically beside `output`.
+    """
+    result_dir, output_path = local_path(result), local_path(output)
+    if output_path.exists():
+        raise FileExistsError(output_path)
+    scene_path = local_path(result_dir / "scene.ply")
+    validate_ply_header(scene_path, "gaussian")
+    suffix_map: dict[CompactFormat, str] = {
+        "sog": ".sog",
+        "compressed-ply": ".compressed.ply",
+        "spz": ".spz",
+    }
+    expected_suffix = suffix_map[target_format]
+    with TemporaryDirectory(prefix=".compact-export-", dir=output_path.parent) as directory:
+        staged = Path(directory) / f"scene{expected_suffix}"
+        compress_splat(
+            scene_path,
+            staged,
+            target_format,
+            upstream=upstream,
+            splat_transform=splat_transform,
+            node_exe=node_exe,
+        )
+        if output_path.exists():
+            raise FileExistsError(output_path)
+        staged.rename(output_path)
+    return output_path

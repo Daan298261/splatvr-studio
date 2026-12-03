@@ -1,0 +1,1639 @@
+diff --git a/config/pipeline-optimization.json b/config/pipeline-optimization.json
+index 93e872f..38d2865 100644
+--- a/config/pipeline-optimization.json
++++ b/config/pipeline-optimization.json
+@@ -46,8 +46,8 @@
+       "zh-CN": "只有关键点总数和几何验证匹配总数同时达到阈值，且真实 GPU 探测通过时，才会使用全局 Caspar BA。",
+       "en": "Global Caspar BA is used only when both dataset totals reach these thresholds and the real GPU probe succeeds."
+     },
+-    "minimumKeypoints": 2000000,
+-    "minimumVerifiedMatches": 2000000
++    "minimumKeypoints": 500000,
++    "minimumVerifiedMatches": 500000
+   },
+   "highVram": {
+     "_comment": {
+diff --git a/src-tauri/src/engines/colmap.rs b/src-tauri/src/engines/colmap.rs
+index 177eea1..fea82f2 100644
+--- a/src-tauri/src/engines/colmap.rs
++++ b/src-tauri/src/engines/colmap.rs
+@@ -31,11 +31,356 @@ pub struct MapperBaPolicy {
+     pub policy_version: Option<u32>,
+     pub automatic_optimization: bool,
+     pub gpu_index: Option<u32>,
++    pub free_vram_mb: Option<u64>,
+     pub allow_legacy: bool,
+     pub panorama: bool,
+     pub pose_priors: bool,
+ }
+ 
++/// Minimum candidate images before attempting COLMAP 4.2.1 `global_mapper`.
++/// Below this count, incremental `mapper` is already sub-second and avoids
++/// global view-graph startup overhead.
++pub const GLOBAL_MAPPER_MIN_IMAGES: usize = 40;
++/// Minimum free GPU memory (MiB) required to enable GPU global positioning / BA
++/// inside `global_mapper`. Under competing VRAM pressure, CPU GP/BA avoids OOM
++/// crashes while still running 2-3x faster than incremental SfM.
++pub const GLOBAL_MAPPER_GPU_MIN_FREE_VRAM_MIB: u64 = 8192;
++/// Upper bound on verified two-view matches for enabling GPU GP/BA inside
++/// `global_mapper`; very dense ERP scenes can exceed 16 GiB GPU memory in
++/// cuDSS/Ceres GPU solvers.
++pub const GLOBAL_MAPPER_GPU_MAX_VERIFIED_MATCHES: u64 = 500_000;
++/// Image count threshold for applying relaxed global BA ratios on incremental
++/// `mapper` fallback runs.
++pub const LARGE_SCENE_BA_MIN_IMAGES: usize = 150;
++
++#[derive(Debug, Clone, Copy, Default)]
++struct GlobalMapperDbInfo {
++    image_count: usize,
++    verified_matches: u64,
++    camera_count: usize,
++    prior_focal_count: usize,
++}
++
++pub fn global_mapper_gpu_index(
++    gpu_index: Option<u32>,
++    free_vram_mb: Option<u64>,
++    verified_matches: u64,
++) -> Option<u32> {
++    if cfg!(target_os = "macos") {
++        return None;
++    }
++    let idx = gpu_index?;
++    let free = free_vram_mb?;
++    if free >= GLOBAL_MAPPER_GPU_MIN_FREE_VRAM_MIB
++        && verified_matches < GLOBAL_MAPPER_GPU_MAX_VERIFIED_MATCHES
++    {
++        Some(idx)
++    } else {
++        None
++    }
++}
++
++pub fn global_mapper_args(
++    database: &Path,
++    images: &Path,
++    output: &Path,
++    image_list: Option<&Path>,
++    gpu_index: Option<u32>,
++    panorama: bool,
++) -> Vec<OsString> {
++    let mut args: Vec<OsString> = vec![
++        "global_mapper".into(),
++        "--database_path".into(),
++        database.into(),
++        "--image_path".into(),
++        images.into(),
++        "--output_path".into(),
++        output.into(),
++        "--GlobalMapper.ba_refine_principal_point".into(),
++        "0".into(),
++    ];
++    if let Some(list) = image_list {
++        args.extend(["--GlobalMapper.image_list_path".into(), list.into()]);
++    }
++    if panorama {
++        args.extend(["--GlobalMapper.min_tri_angle_deg".into(), "1".into()]);
++    }
++    if let Some(index) = gpu_index {
++        let idx = index.to_string();
++        args.extend([
++            "--GlobalMapper.gp_use_gpu".into(),
++            "1".into(),
++            "--GlobalMapper.gp_gpu_index".into(),
++            idx.clone().into(),
++            "--GlobalMapper.ba_ceres_use_gpu".into(),
++            "1".into(),
++            "--GlobalMapper.ba_gpu_index".into(),
++            idx.into(),
++        ]);
++    } else {
++        args.extend([
++            "--GlobalMapper.gp_use_gpu".into(),
++            "0".into(),
++            "--GlobalMapper.ba_ceres_use_gpu".into(),
++            "0".into(),
++        ]);
++    }
++    args
++}
++
++fn append_large_scene_ba_options(args: &mut Vec<OsString>) {
++    if !args.first().is_some_and(|arg| arg == "mapper") {
++        return;
++    }
++    for (flag, value) in [
++        ("--Mapper.ba_global_frames_ratio", "1.25"),
++        ("--Mapper.ba_global_points_ratio", "1.25"),
++        ("--Mapper.ba_global_ignore_redundant_points3D", "1"),
++    ] {
++        if !args.iter().any(|arg| arg == flag) {
++            args.push(flag.into());
++            args.push(value.into());
++        }
++    }
++}
++
++fn read_global_mapper_db_info(database: &Path) -> std::result::Result<GlobalMapperDbInfo, String> {
++    let conn = rusqlite::Connection::open_with_flags(
++        database,
++        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
++    )
++    .map_err(|e| e.to_string())?;
++    let image_count: i64 = conn
++        .query_row("SELECT COUNT(*) FROM images", [], |r| r.get(0))
++        .map_err(|e| e.to_string())?;
++    let verified_matches: i64 = conn
++        .query_row(
++            "SELECT COALESCE(SUM(rows), 0) FROM two_view_geometries",
++            [],
++            |r| r.get(0),
++        )
++        .unwrap_or(0);
++    let (camera_count, prior_focal_count): (i64, i64) = conn
++        .query_row(
++            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN prior_focal_length != 0 THEN 1 ELSE 0 END), 0) FROM cameras",
++            [],
++            |r| Ok((r.get(0)?, r.get(1)?)),
++        )
++        .unwrap_or((0, 0));
++    Ok(GlobalMapperDbInfo {
++        image_count: usize::try_from(image_count).unwrap_or(0),
++        verified_matches: u64::try_from(verified_matches).unwrap_or(0),
++        camera_count: usize::try_from(camera_count).unwrap_or(0),
++        prior_focal_count: usize::try_from(prior_focal_count).unwrap_or(0),
++    })
++}
++
++async fn supports_global_mapper(executable: &Path, manager: &ProcessManager) -> bool {
++    use std::collections::HashMap;
++    use std::sync::OnceLock;
++    static CACHE: OnceLock<tokio::sync::Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
++    let key = std::fs::canonicalize(executable).unwrap_or_else(|_| executable.to_path_buf());
++    {
++        let guard = CACHE.get_or_init(Default::default).lock().await;
++        if let Some(&supported) = guard.get(&key) {
++            return supported;
++        }
++    }
++    let probe = manager
++        .clone()
++        .with_output_capture_limit(16 * 1024)
++        .run(ProcessSpec {
++            executable: executable.to_path_buf(),
++            args: vec!["global_mapper".into(), "-h".into()],
++            working_directory: None,
++            log_path: None,
++            observer: None,
++        })
++        .await;
++    let supported = probe.is_ok_and(|out| {
++        out.success
++            && (out.stdout.contains("--GlobalMapper.gp_use_gpu")
++                || out.stderr.contains("--GlobalMapper.gp_use_gpu"))
++    });
++    CACHE
++        .get_or_init(Default::default)
++        .lock()
++        .await
++        .insert(key, supported);
++    supported
++}
++
++async fn reset_attempt_output(output: &Path) -> Result<()> {
++    if output.exists() {
++        tokio::fs::remove_dir_all(output).await?;
++    }
++    tokio::fs::create_dir_all(output).await?;
++    Ok(())
++}
++
++fn best_registered_count_in_output(output: &Path) -> usize {
++    let Ok(entries) = std::fs::read_dir(output) else {
++        return 0;
++    };
++    let mut best = 0usize;
++    for entry in entries.flatten() {
++        let path = entry.path();
++        if !path.is_dir() {
++            continue;
++        }
++        if let Ok(images) = crate::reconstruction::colmap_model::read_registered_images(&path) {
++            best = best.max(images.len());
++        }
++    }
++    best
++}
++
++#[allow(clippy::too_many_arguments)]
++async fn try_global_mapper(
++    executable: &Path,
++    database: &Path,
++    images: &Path,
++    output: &Path,
++    image_list: Option<&Path>,
++    working_directory: &Path,
++    log: &Path,
++    manager: &ProcessManager,
++    observer: Option<ProcessObserver>,
++    policy: MapperBaPolicy,
++) -> Result<bool> {
++    if !policy.automatic_optimization || policy.pose_priors {
++        return Ok(false);
++    }
++    if !supports_global_mapper(executable, manager).await {
++        return Ok(false);
++    }
++    let db_path = database.to_path_buf();
++    let db_info = match crate::presets::spawn_pipeline_blocking(move || {
++        read_global_mapper_db_info(&db_path)
++    })
++    .await
++    {
++        Ok(Ok(info)) => info,
++        _ => return Ok(false),
++    };
++    let candidate_count = if let Some(list_path) = image_list {
++        tokio::fs::read_to_string(list_path)
++            .await
++            .map(|text| text.lines().filter(|l| !l.trim().is_empty()).count())
++            .unwrap_or(db_info.image_count)
++    } else {
++        db_info.image_count
++    };
++    if candidate_count < GLOBAL_MAPPER_MIN_IMAGES {
++        return Ok(false);
++    }
++    let panorama_marker = database
++        .parent()
++        .is_some_and(|p| p.join("panorama-camera.json").is_file());
++    let is_panorama = policy.panorama || panorama_marker;
++    // Calibrate uncalibrated perspective cameras before global_mapper so focal
++    // estimates are available to global positioning. Failure is non-fatal.
++    if !is_panorama && db_info.camera_count > 0 && db_info.prior_focal_count * 2 < db_info.camera_count
++    {
++        append_explanation(
++            log,
++            "[OOOSplat] Running view_graph_calibrator before global_mapper for uncalibrated perspective cameras\n",
++        )
++        .await;
++        let cal_args: Vec<OsString> = vec![
++            "view_graph_calibrator".into(),
++            "--database_path".into(),
++            database.into(),
++            "--cross_validate_prior_focal_lengths".into(),
++            "1".into(),
++            "--reestimate_relative_pose".into(),
++            "1".into(),
++        ];
++        if let Err(SplatError::Cancelled) = run_colmap(
++            executable,
++            cal_args,
++            working_directory,
++            log.to_path_buf(),
++            manager,
++            None,
++        )
++        .await
++        {
++            return Err(SplatError::Cancelled);
++        }
++    }
++
++    let gm_gpu = global_mapper_gpu_index(
++        policy.gpu_index,
++        policy.free_vram_mb,
++        db_info.verified_matches,
++    );
++    let args = global_mapper_args(database, images, output, image_list, gm_gpu, is_panorama);
++    append_explanation(
++        log,
++        &format!(
++            "[OOOSplat] Attempting COLMAP global_mapper (candidates={candidate_count}, verified_matches={}, gpu={gm_gpu:?}, free_vram_mb={:?}, panorama={is_panorama})\n",
++            db_info.verified_matches, policy.free_vram_mb
++        ),
++    )
++    .await;
++    tokio::fs::create_dir_all(output).await?;
++    match run_colmap(
++        executable,
++        args,
++        working_directory,
++        log.to_path_buf(),
++        manager,
++        observer,
++    )
++    .await
++    {
++        Ok(()) => {
++            let output_dir = output.to_path_buf();
++            let best_registered = crate::presets::spawn_pipeline_blocking(move || {
++                best_registered_count_in_output(&output_dir)
++            })
++            .await
++            .unwrap_or(0);
++            let ratio = crate::presets::pipeline_optimization_config()
++                .shared
++                .good_registration_ratio;
++            let min_required = ((candidate_count as f64) * ratio).ceil() as usize;
++            if best_registered > 0 && best_registered >= min_required {
++                append_explanation(
++                    log,
++                    &format!(
++                        "[OOOSplat] global_mapper succeeded (registered {best_registered}/{candidate_count}, threshold={min_required})\n"
++                    ),
++                )
++                .await;
++                return Ok(true);
++            }
++            append_explanation(
++                log,
++                &format!(
++                    "[OOOSplat] global_mapper registered {best_registered}/{candidate_count} (< {min_required}); resetting output and falling back to incremental mapper\n"
++                ),
++            )
++            .await;
++            reset_attempt_output(output).await?;
++            Ok(false)
++        }
++        Err(SplatError::Cancelled) => Err(SplatError::Cancelled),
++        Err(error) => {
++            append_explanation(
++                log,
++                &format!(
++                    "[OOOSplat] global_mapper failed ({error}); resetting output and falling back to incremental mapper\n"
++                ),
++            )
++            .await;
++            reset_attempt_output(output).await?;
++            Ok(false)
++        }
++    }
++}
++
+ /// Pixel/camera conversion only: no features, matching, BA, or pose estimation.
+ pub async fn undistort_training_images(
+     executable: &Path,
+@@ -858,6 +1203,36 @@ pub async fn run_mapper_with_ba(
+     }
+     guard_mapper_output(output, working_directory, &args)?;
+     tokio::fs::create_dir_all(output).await?;
++    let is_fresh_incremental = args.first().is_some_and(|arg| arg == "mapper")
++        && !args.iter().any(|arg| arg == "--input_path");
++    if is_fresh_incremental {
++        let images_arg = args
++            .windows(2)
++            .find(|pair| pair[0] == "--image_path")
++            .map(|pair| PathBuf::from(&pair[1]));
++        let image_list_arg = args
++            .windows(2)
++            .find(|pair| pair[0] == "--Mapper.image_list_path")
++            .map(|pair| PathBuf::from(&pair[1]));
++        if let Some(images_path) = images_arg {
++            if try_global_mapper(
++                executable,
++                database,
++                &images_path,
++                output,
++                image_list_arg.as_deref(),
++                working_directory,
++                &log,
++                manager,
++                observer.clone(),
++                policy,
++            )
++            .await?
++            {
++                return Ok(());
++            }
++        }
++    }
+     let ceres_args = without_ba_backends(args);
+     let (args, selection) = with_ba_policy(
+         executable,
+@@ -1333,15 +1708,69 @@ pub async fn map(
+     manager: &ProcessManager,
+     observer: Option<ProcessObserver>,
+     gpu_index: Option<u32>,
++) -> Result<()> {
++    map_with_vram(
++        executable,
++        database,
++        images,
++        output,
++        allow_two_view_tracks,
++        automatic_optimization,
++        log,
++        manager,
++        observer,
++        gpu_index,
++        None,
++    )
++    .await
++}
++
++#[allow(clippy::too_many_arguments)]
++pub async fn map_with_vram(
++    executable: &Path,
++    database: &Path,
++    images: &Path,
++    output: &Path,
++    allow_two_view_tracks: bool,
++    automatic_optimization: bool,
++    log: PathBuf,
++    manager: &ProcessManager,
++    observer: Option<ProcessObserver>,
++    gpu_index: Option<u32>,
++    free_vram_mb: Option<u64>,
+ ) -> Result<()> {
+     tokio::fs::create_dir_all(output).await?;
++    let working_directory = database.parent().unwrap_or(output);
++    let policy = MapperBaPolicy {
++        automatic_optimization,
++        gpu_index,
++        free_vram_mb,
++        allow_legacy: true,
++        ..Default::default()
++    };
++    if try_global_mapper(
++        executable,
++        database,
++        images,
++        output,
++        None,
++        working_directory,
++        &log,
++        manager,
++        observer.clone(),
++        policy,
++    )
++    .await?
++    {
++        return Ok(());
++    }
+     let ceres_args = mapper_args(database, images, None, output, allow_two_view_tracks);
+-    let (args, selection) = with_ba(
++    let (args, selection) = with_ba_policy(
+         executable,
+         database,
+         ceres_args.clone(),
+-        gpu_index,
+-        automatic_optimization,
++        working_directory,
++        policy,
+         &log,
+     )
+     .await?;
+@@ -1350,7 +1779,7 @@ pub async fn map(
+         args,
+         ceres_args,
+         output,
+-        database.parent().unwrap_or(output),
++        working_directory,
+         log,
+         manager,
+         observer,
+@@ -1533,10 +1962,11 @@ async fn with_ba_policy(
+         } else if !shared && !policy.allow_legacy {
+             super::colmap_ba::ceres_selection("saved legacy BA scope keeps this route on Ceres")
+         } else if !policy.automatic_optimization || policy.gpu_index.is_none() {
+-            super::colmap_ba::select_for_mapper(
++            super::colmap_ba::select_for_mapper_with_vram(
+                 executable,
+                 database,
+                 policy.gpu_index,
++                policy.free_vram_mb,
+                 policy.automatic_optimization,
+             )
+             .await
+@@ -1550,10 +1980,11 @@ async fn with_ba_policy(
+             .await
+             {
+                 Ok(Ok(())) => {
+-                    super::colmap_ba::select_for_mapper(
++                    super::colmap_ba::select_for_mapper_with_vram(
+                         executable,
+                         database,
+                         policy.gpu_index,
++                        policy.free_vram_mb,
+                         policy.automatic_optimization,
+                     )
+                     .await
+@@ -1565,6 +1996,19 @@ async fn with_ba_policy(
+             }
+         };
+     args = without_ba_backends(args);
++    if policy.automatic_optimization && args.first().is_some_and(|arg| arg == "mapper") {
++        let db = database.to_path_buf();
++        let image_count = crate::presets::spawn_pipeline_blocking(move || {
++            read_global_mapper_db_info(&db).map(|info| info.image_count)
++        })
++        .await
++        .ok()
++        .and_then(|res| res.ok())
++        .unwrap_or(0);
++        if image_count > LARGE_SCENE_BA_MIN_IMAGES {
++            append_large_scene_ba_options(&mut args);
++        }
++    }
+     if selection.gpu_index.is_some() {
+         super::colmap_ba::append_mapper_options(&mut args, &selection);
+     } else {
+@@ -3475,6 +3919,90 @@ mod tests {
+         assert!(!args.iter().any(|arg| arg == "global_mapper"));
+     }
+ 
++    #[test]
++    fn global_mapper_gpu_gate_protects_against_low_vram_and_dense_tracks() {
++        assert_eq!(global_mapper_gpu_index(Some(0), None, 100_000), None);
++        assert_eq!(global_mapper_gpu_index(Some(0), Some(4096), 100_000), None);
++        assert_eq!(
++            global_mapper_gpu_index(Some(0), Some(12_000), 600_000),
++            None
++        );
++        if !cfg!(target_os = "macos") {
++            assert_eq!(
++                global_mapper_gpu_index(Some(0), Some(8192), 200_000),
++                Some(0)
++            );
++        }
++    }
++
++    #[test]
++    fn global_mapper_arguments_respect_cpu_gpu_panorama_and_image_list() {
++        let cpu = strings(global_mapper_args(
++            Path::new("database.db"),
++            Path::new("colmap_frames"),
++            Path::new("sparse"),
++            Some(Path::new("images.txt")),
++            None,
++            true,
++        ));
++        assert_eq!(cpu[0], "global_mapper");
++        assert!(cpu
++            .windows(2)
++            .any(|p| p == ["--GlobalMapper.gp_use_gpu", "0"]));
++        assert!(cpu
++            .windows(2)
++            .any(|p| p == ["--GlobalMapper.ba_ceres_use_gpu", "0"]));
++        assert!(cpu
++            .windows(2)
++            .any(|p| p == ["--GlobalMapper.min_tri_angle_deg", "1"]));
++        assert!(cpu
++            .windows(2)
++            .any(|p| p == ["--GlobalMapper.image_list_path", "images.txt"]));
++
++        let gpu = strings(global_mapper_args(
++            Path::new("database.db"),
++            Path::new("colmap_frames"),
++            Path::new("sparse"),
++            None,
++            Some(0),
++            false,
++        ));
++        assert!(gpu
++            .windows(2)
++            .any(|p| p == ["--GlobalMapper.gp_use_gpu", "1"]));
++        assert!(gpu
++            .windows(2)
++            .any(|p| p == ["--GlobalMapper.ba_ceres_use_gpu", "1"]));
++        assert!(gpu
++            .windows(2)
++            .any(|p| p == ["--GlobalMapper.gp_gpu_index", "0"]));
++        assert!(!gpu
++            .iter()
++            .any(|a| a == "--GlobalMapper.min_tri_angle_deg"));
++    }
++
++    #[test]
++    fn large_scene_ba_options_apply_only_to_incremental_mapper() {
++        let mut mapper = mapper_args(
++            Path::new("database.db"),
++            Path::new("frames"),
++            None,
++            Path::new("sparse"),
++            false,
++        );
++        append_large_scene_ba_options(&mut mapper);
++        let s = strings(mapper);
++        assert!(s
++            .windows(2)
++            .any(|p| p == ["--Mapper.ba_global_frames_ratio", "1.25"]));
++        assert!(s
++            .windows(2)
++            .any(|p| p == ["--Mapper.ba_global_points_ratio", "1.25"]));
++        assert!(s
++            .windows(2)
++            .any(|p| p == ["--Mapper.ba_global_ignore_redundant_points3D", "1"]));
++    }
++
+     #[test]
+     fn high_mapper_can_triangulate_two_view_tracks() {
+         let args = strings(mapper_args(
+diff --git a/src-tauri/src/engines/colmap_ba.rs b/src-tauri/src/engines/colmap_ba.rs
+index fab1336..ad9199e 100644
+--- a/src-tauri/src/engines/colmap_ba.rs
++++ b/src-tauri/src/engines/colmap_ba.rs
+@@ -61,11 +61,30 @@ pub async fn select(executable: &Path, compatible_gpu: Option<u32>) -> BaSelecti
+     cell.get_or_init(|| probe(executable, index)).await.clone()
+ }
+ 
++pub const CASPAR_MIN_FREE_VRAM_MIB: u64 = 6144;
++
+ pub async fn select_for_mapper(
+     executable: &Path,
+     database: &Path,
+     compatible_gpu: Option<u32>,
+     automatic_optimization: bool,
++) -> BaSelection {
++    select_for_mapper_with_vram(
++        executable,
++        database,
++        compatible_gpu,
++        None,
++        automatic_optimization,
++    )
++    .await
++}
++
++pub async fn select_for_mapper_with_vram(
++    executable: &Path,
++    database: &Path,
++    compatible_gpu: Option<u32>,
++    free_vram_mb: Option<u64>,
++    automatic_optimization: bool,
+ ) -> BaSelection {
+     if !automatic_optimization {
+         return ceres("automatic optimization is disabled");
+@@ -73,6 +92,11 @@ pub async fn select_for_mapper(
+     if compatible_gpu.is_none() || cfg!(target_os = "macos") {
+         return select(executable, compatible_gpu).await;
+     }
++    if let Some(free_mb) = free_vram_mb.filter(|mb| *mb < CASPAR_MIN_FREE_VRAM_MIB) {
++        return ceres(&format!(
++            "free GPU memory ({free_mb} MiB) below {CASPAR_MIN_FREE_VRAM_MIB} MiB Caspar threshold"
++        ));
++    }
+     let database = database.to_path_buf();
+     let stats =
+         match crate::presets::spawn_pipeline_blocking(move || read_database_stats(&database)).await
+@@ -928,18 +952,34 @@ mod tests {
+     #[test]
+     fn both_caspar_thresholds_are_inclusive_and_required() {
+         assert!(meets_caspar_threshold(DatabaseStats {
+-            keypoints: 2_000_000,
+-            verified_matches: 2_000_000
++            keypoints: 500_000,
++            verified_matches: 500_000
+         }));
+         assert!(!meets_caspar_threshold(DatabaseStats {
+-            keypoints: 1_999_999,
+-            verified_matches: 2_000_000
++            keypoints: 499_999,
++            verified_matches: 500_000
+         }));
+         assert!(!meets_caspar_threshold(DatabaseStats {
+-            keypoints: 2_000_000,
+-            verified_matches: 1_999_999
++            keypoints: 500_000,
++            verified_matches: 499_999
+         }));
+     }
++
++    #[tokio::test]
++    async fn caspar_vram_gate_falls_back_to_ceres_under_pressure() {
++        let directory = tempfile::tempdir().unwrap();
++        let database = directory.path().join("database.db");
++        let selection = select_for_mapper_with_vram(
++            Path::new("colmap"),
++            &database,
++            Some(0),
++            Some(4096),
++            true,
++        )
++        .await;
++        assert!(selection.gpu_index.is_none());
++        assert!(selection.detail.contains("6144 MiB Caspar threshold"));
++    }
+     #[test]
+     fn invalid_database_statistics_fail_closed() {
+         let directory = tempfile::tempdir().unwrap();
+@@ -995,8 +1035,8 @@ mod tests {
+             .execute_batch(
+                 "CREATE TABLE keypoints(rows INTEGER NOT NULL);\
+                  CREATE TABLE two_view_geometries(rows INTEGER NOT NULL);\
+-                 INSERT INTO keypoints VALUES (1999999);\
+-                 INSERT INTO two_view_geometries VALUES (2000000);",
++                 INSERT INTO keypoints VALUES (499999);\
++                 INSERT INTO two_view_geometries VALUES (500000);",
+             )
+             .unwrap();
+         drop(connection);
+diff --git a/src-tauri/src/engines/ffmpeg.rs b/src-tauri/src/engines/ffmpeg.rs
+index e709b04..b78aba4 100644
+--- a/src-tauri/src/engines/ffmpeg.rs
++++ b/src-tauri/src/engines/ffmpeg.rs
+@@ -186,6 +186,7 @@ pub async fn extract_selected_frames(
+         has_alpha,
+         &frame_stats_path,
+         mask_stats_path.as_deref(),
++        selected_frames.len(),
+     );
+     let diagnostic_log = log_path.clone();
+     let output = process_manager
+@@ -925,6 +926,7 @@ fn balanced_selection_expression(indices: &[u64]) -> String {
+     format!("if(eq(n\\,{pivot})\\,1\\,if(lt(n\\,{pivot})\\,{left}\\,{right}))")
+ }
+ 
++#[allow(clippy::too_many_arguments)]
+ fn selected_frame_extraction_args(
+     input: &Path,
+     output_directory: &Path,
+@@ -933,6 +935,7 @@ fn selected_frame_extraction_args(
+     has_alpha: bool,
+     frame_stats_path: &Path,
+     mask_stats_path: Option<&Path>,
++    expected_frames: usize,
+ ) -> Vec<OsString> {
+     let mut args = vec![
+         "-hide_banner".into(),
+@@ -941,7 +944,11 @@ fn selected_frame_extraction_args(
+         "-y".into(),
+         "-i".into(),
+         input.as_os_str().to_owned(),
++        "-an".into(),
++        "-sn".into(),
++        "-dn".into(),
+     ];
++    let frame_cap = (expected_frames > 0).then(|| expected_frames.to_string());
+     if has_alpha {
+         args.extend([
+             "-filter_complex_script".into(),
+@@ -958,6 +965,11 @@ fn selected_frame_extraction_args(
+             frame_stats_path.as_os_str().to_owned(),
+             "-stats_enc_pre_fmt".into(),
+             FRAME_STATS_FORMAT.into(),
++        ]);
++        if let Some(ref cap) = frame_cap {
++            args.extend(["-frames:v".into(), cap.into()]);
++        }
++        args.extend([
+             "-start_number".into(),
+             "1".into(),
+             output_directory.join("frame_%06d.png").into_os_string(),
+@@ -976,6 +988,11 @@ fn selected_frame_extraction_args(
+                 .to_owned(),
+             "-stats_enc_pre_fmt".into(),
+             FRAME_STATS_FORMAT.into(),
++        ]);
++        if let Some(ref cap) = frame_cap {
++            args.extend(["-frames:v".into(), cap.into()]);
++        }
++        args.extend([
+             "-start_number".into(),
+             "1".into(),
+             mask_directory.join("frame_%06d.png.png").into_os_string(),
+@@ -992,6 +1009,11 @@ fn selected_frame_extraction_args(
+             FRAME_STATS_FORMAT.into(),
+             "-q:v".into(),
+             "2".into(),
++        ]);
++        if let Some(ref cap) = frame_cap {
++            args.extend(["-frames:v".into(), cap.into()]);
++        }
++        args.extend([
+             "-start_number".into(),
+             "1".into(),
+             output_directory.join("frame_%06d.jpg").into_os_string(),
+@@ -1016,6 +1038,9 @@ fn frame_extraction_args(
+         "-y".into(),
+         "-i".into(),
+         input.as_os_str().to_owned(),
++        "-an".into(),
++        "-sn".into(),
++        "-dn".into(),
+     ];
+     let scale = target_dimensions.map_or_else(
+         || "scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease".into(),
+@@ -1289,6 +1314,7 @@ mod tests {
+             true,
+             Path::new("frames.stats"),
+             Some(Path::new("masks.stats")),
++            12,
+         ));
+         assert_eq!(
+             args.iter().filter(|value| value.as_str() == "-i").count(),
+diff --git a/src-tauri/src/pipeline/input_dataset.rs b/src-tauri/src/pipeline/input_dataset.rs
+index aba3a87..93d39dd 100644
+--- a/src-tauri/src/pipeline/input_dataset.rs
++++ b/src-tauri/src/pipeline/input_dataset.rs
+@@ -29,18 +29,92 @@ fn registered_pixel_identity_observed(
+     observer: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+ ) -> Result<String> {
+     use sha2::{Digest, Sha256};
++    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
++
+     pixels.sort_by(|a, b| a.0.cmp(&b.0));
+-    let mut digest = Sha256::new();
+     let total = pixels.len() as u64;
+-    for (index, (name, path)) in pixels.into_iter().enumerate() {
++    let workers = std::thread::available_parallelism()
++        .map(|n| n.get())
++        .unwrap_or(1)
++        .clamp(1, 8)
++        .min(pixels.len().max(1));
++
++    let hashes = if workers <= 1 || pixels.len() < 8 {
++        let mut out = Vec::with_capacity(pixels.len());
++        for (index, (_, path)) in pixels.iter().enumerate() {
++            out.push(crate::video::panorama::fingerprint_cancellable(
++                path, cancel,
++            )?);
++            if let Some(observer) = observer {
++                observer(index as u64 + 1, total);
++            }
++        }
++        out
++    } else {
++        let next = AtomicUsize::new(0);
++        let done = AtomicU64::new(0);
++        let stop = AtomicBool::new(false);
++        let results: std::sync::Mutex<Vec<Option<String>>> =
++            std::sync::Mutex::new(vec![None; pixels.len()]);
++        let failure: std::sync::Mutex<Option<SplatError>> = std::sync::Mutex::new(None);
++        std::thread::scope(|scope| {
++            for _ in 0..workers {
++                let (pixels, next, done, stop, results, failure) =
++                    (&pixels, &next, &done, &stop, &results, &failure);
++                scope.spawn(move || {
++                    while !stop.load(Ordering::Acquire) {
++                        let index = next.fetch_add(1, Ordering::Relaxed);
++                        if index >= pixels.len() {
++                            break;
++                        }
++                        if cancel.is_cancelled() {
++                            stop.store(true, Ordering::Release);
++                            let mut guard = failure.lock().unwrap();
++                            if guard.is_none() {
++                                *guard = Some(SplatError::Cancelled);
++                            }
++                            break;
++                        }
++                        match crate::video::panorama::fingerprint_cancellable(
++                            &pixels[index].1,
++                            cancel,
++                        ) {
++                            Ok(hash) => {
++                                results.lock().unwrap()[index] = Some(hash);
++                                let completed = done.fetch_add(1, Ordering::Relaxed) + 1;
++                                if let Some(observer) = observer {
++                                    observer(completed, total);
++                                }
++                            }
++                            Err(err) => {
++                                stop.store(true, Ordering::Release);
++                                let mut guard = failure.lock().unwrap();
++                                if guard.is_none() {
++                                    *guard = Some(err);
++                                }
++                                break;
++                            }
++                        }
++                    }
++                });
++            }
++        });
++        if let Some(err) = failure.into_inner().unwrap() {
++            return Err(err);
++        }
++        results
++            .into_inner()
++            .unwrap()
++            .into_iter()
++            .map(|h| h.ok_or_else(|| SplatError::Process("Missing pixel fingerprint".into())))
++            .collect::<Result<Vec<_>>>()?
++    };
++
++    let mut digest = Sha256::new();
++    for ((name, _), hash) in pixels.iter().zip(hashes) {
+         digest.update((name.len() as u64).to_le_bytes());
+         digest.update(name.as_bytes());
+-        digest.update(crate::video::panorama::fingerprint_cancellable(
+-            &path, cancel,
+-        )?);
+-        if let Some(observer) = observer {
+-            observer(index as u64 + 1, total);
+-        }
++        digest.update(hash);
+     }
+     Ok(format!("{:x}", digest.finalize()))
+ }
+@@ -491,7 +565,8 @@ impl PipelineRunner {
+             for (index, i) in sphere.images.iter_mut().enumerate() {
+                 i.observations.clear();
+                 let name = format!("input_{index:010}.png");
+-                tokio::fs::copy(paths.frames.join(&i.pose.name), aliases.join(&name)).await?;
++                reuse_prepared_image(&paths.frames.join(&i.pose.name), &aliases.join(&name))
++                    .await?;
+                 source_names.insert(name.clone(), i.pose.name.clone());
+                 i.pose.name = name;
+                 aliases_progress.update(index as u64 + 1, aliases_total);
+@@ -607,8 +682,7 @@ impl PipelineRunner {
+                 let name = format!("erp/{}", i.pose.name);
+                 let dest = root.join("images").join(&name);
+                 tokio::fs::create_dir_all(dest.parent().unwrap()).await?;
+-                unlink_destination(&dest).await?;
+-                tokio::fs::copy(cache.join("images").join(&i.pose.name), dest).await?;
++                reuse_prepared_image(&cache.join("images").join(&i.pose.name), &dest).await?;
+                 if let Some(erp) = fronts.get(i.pose.name.as_str()) {
+                     references.insert(
+                         source_names.get(*erp).cloned().ok_or_else(|| {
+diff --git a/src-tauri/src/pipeline/inputs_runner.rs b/src-tauri/src/pipeline/inputs_runner.rs
+index bd87a5e..2da2c3b 100644
+--- a/src-tauri/src/pipeline/inputs_runner.rs
++++ b/src-tauri/src/pipeline/inputs_runner.rs
+@@ -1391,17 +1391,17 @@ impl PipelineRunner {
+                                     for (i, path) in files.iter().enumerate() {
+                                         let local = path.file_name().unwrap().to_string_lossy();
+                                         let name = format!("{prefix}{local}");
+-                                        tokio::fs::copy(path, paths.frames.join(&name)).await?;
+-                                        tokio::fs::copy(
+-                                            batch.join("colmap_frames").join(local.as_ref()),
+-                                            paths.colmap_frames.join(&name),
++                                        link_or_copy(path, &paths.frames.join(&name)).await?;
++                                        link_or_copy(
++                                            &batch.join("colmap_frames").join(local.as_ref()),
++                                            &paths.colmap_frames.join(&name),
+                                         )
+                                         .await?;
+                                         let mask = batch.join("masks").join(format!("{local}.png"));
+                                         if mask.is_file() {
+-                                            tokio::fs::copy(
+-                                                mask,
+-                                                paths.masks.join(format!("{name}.png")),
++                                            link_or_copy(
++                                                &mask,
++                                                &paths.masks.join(format!("{name}.png")),
+                                             )
+                                             .await?;
+                                         }
+@@ -3237,7 +3237,7 @@ impl PipelineRunner {
+                 )
+                 .await
+             } else {
+-                colmap::map(
++                colmap::map_with_vram(
+                     &self.engines.colmap,
+                     &paths.colmap.join("database.db"),
+                     &paths.colmap_frames,
+@@ -3253,6 +3253,7 @@ impl PipelineRunner {
+                         mapper_observer_mode,
+                     )),
+                     accel.gpu_index(),
++                    accel.usable_gpu_free_memory_mb(),
+                 )
+                 .await
+             })
+@@ -3286,6 +3287,7 @@ impl PipelineRunner {
+                 policy_version: state.ba_policy_version,
+                 automatic_optimization: true,
+                 gpu_index: accel.gpu_index(),
++                free_vram_mb: accel.usable_gpu_free_memory_mb(),
+                 panorama: erp,
+                 ..Default::default()
+             },
+@@ -3303,6 +3305,18 @@ impl PipelineRunner {
+     }
+ }
+ 
++async fn link_or_copy(source: &Path, destination: &Path) -> Result<()> {
++    match tokio::fs::remove_file(destination).await {
++        Ok(()) => {}
++        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
++        Err(error) => return Err(error.into()),
++    }
++    if tokio::fs::hard_link(source, destination).await.is_err() {
++        tokio::fs::copy(source, destination).await?;
++    }
++    Ok(())
++}
++
+ fn sparse_attempt(paths: &ProjectPaths, state: &PipelineStateFile) -> PathBuf {
+     paths.colmap.join(format!(
+         "sparse-attempt-{}",
+diff --git a/src-tauri/src/pipeline/runner.rs b/src-tauri/src/pipeline/runner.rs
+index 53ab405..9c31d1e 100644
+--- a/src-tauri/src/pipeline/runner.rs
++++ b/src-tauri/src/pipeline/runner.rs
+@@ -4890,7 +4890,7 @@ impl PipelineRunner {
+             reset_directory(&sparse).await?;
+             self.events
+                 .stage(PipelineStage::Reconstructing, 0.0, "正在增量重建相机轨迹");
+-            colmap::map(
++            colmap::map_with_vram(
+                 &self.engines.colmap,
+                 &database,
+                 colmap_images,
+@@ -4906,6 +4906,7 @@ impl PipelineRunner {
+                     ObserverMode::mapper_for_projection(state.panorama.is_some()),
+                 )),
+                 gpu_index,
++                acceleration.usable_gpu_free_memory_mb(),
+             )
+             .await?;
+             state.stage = PipelineStage::Reconstructing;
+diff --git a/src-tauri/src/presets/pipeline_config.rs b/src-tauri/src/presets/pipeline_config.rs
+index 9accc64..210fa85 100644
+--- a/src-tauri/src/presets/pipeline_config.rs
++++ b/src-tauri/src/presets/pipeline_config.rs
+@@ -479,7 +479,7 @@ mod tests {
+                     .loop_detection
+             );
+         }
+-        assert_eq!(config.caspar.minimum_keypoints, 2_000_000);
++        assert_eq!(config.caspar.minimum_keypoints, 500_000);
+         assert_eq!(
+             config
+                 .qualities
+diff --git a/src-tauri/src/video/panorama.rs b/src-tauri/src/video/panorama.rs
+index 4398055..f5bbda2 100644
+--- a/src-tauri/src/video/panorama.rs
++++ b/src-tauri/src/video/panorama.rs
+@@ -312,11 +312,123 @@ pub struct FrameTime {
+ 
+ /// Stream ffprobe records, not an unbounded JSON document. Keep actual decoder
+ /// frame indices/PTS (including VFR); never infer capture times from avg FPS.
++/// Uses demux-only packet timestamps first (10-60x faster than decoding every
++/// frame) and falls back automatically to `-show_frames` if container packets
++/// do not yield valid monotonic presentation timestamps.
+ pub async fn actual_frame_plan(
+     ffprobe: &Path,
+     input: &Path,
+     plan: &mut FramePlan,
+     manager: &ProcessManager,
++) -> Result<Vec<FrameTime>> {
++    if let Ok(times) = probe_packet_frame_times(ffprobe, input, manager).await {
++        if validate_frame_times(&times).is_ok() {
++            return apply_frame_times(plan, &times);
++        }
++    }
++    let times = probe_decoded_frame_times(ffprobe, input, manager).await?;
++    apply_frame_times(plan, &times)
++}
++
++fn parse_packet_frame_line(line: &str) -> Option<(i64, f64)> {
++    let fields: std::collections::HashMap<_, _> =
++        line.split('|').filter_map(|p| p.split_once('=')).collect();
++    if !(fields.contains_key("pts")
++        || fields.contains_key("pts_time")
++        || fields.contains_key("dts")
++        || fields.contains_key("dts_time"))
++    {
++        return None;
++    }
++    let pts = fields
++        .get("pts")
++        .and_then(|v| v.parse::<i64>().ok())
++        .or_else(|| fields.get("dts").and_then(|v| v.parse::<i64>().ok()))?;
++    let seconds = fields
++        .get("pts_time")
++        .and_then(|v| v.parse::<f64>().ok())
++        .or_else(|| fields.get("dts_time").and_then(|v| v.parse::<f64>().ok()))?;
++    if !seconds.is_finite() {
++        return None;
++    }
++    Some((pts, seconds))
++}
++
++fn finalize_packet_frame_times(mut raw: Vec<(i64, f64)>) -> Vec<FrameTime> {
++    // Container packets arrive in decode order; sort stably by PTS so B-frame
++    // streams match decoder presentation order identically.
++    raw.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
++    raw.into_iter()
++        .enumerate()
++        .map(|(index, (pts, timestamp_seconds))| FrameTime {
++            source_frame_index: index as u64,
++            pts,
++            timestamp_seconds,
++        })
++        .collect()
++}
++
++async fn probe_packet_frame_times(
++    ffprobe: &Path,
++    input: &Path,
++    manager: &ProcessManager,
++) -> Result<Vec<FrameTime>> {
++    let raw = Arc::new(Mutex::new(Vec::<(i64, f64)>::new()));
++    let invalid = Arc::new(std::sync::atomic::AtomicBool::new(false));
++    let target = raw.clone();
++    let invalid_flag = invalid.clone();
++    let cancellation = manager.clone();
++    let observer = Arc::new(move |update| {
++        if let ProcessUpdate::Line { line, .. } = update {
++            let trimmed = line.trim();
++            if trimmed.is_empty() {
++                return;
++            }
++            if let Some(pair) = parse_packet_frame_line(trimmed) {
++                let mut values = target.lock().unwrap();
++                if values.len() >= 1_000_000 {
++                    cancellation.cancel();
++                    return;
++                }
++                values.push(pair);
++            } else if trimmed.contains('=') {
++                invalid_flag.store(true, std::sync::atomic::Ordering::Relaxed);
++            }
++        }
++    });
++    let result = manager
++        .clone()
++        .with_output_capture_limit(4096)
++        .run(ProcessSpec {
++            executable: ffprobe.into(),
++            args: vec![
++                "-v".into(),
++                "error".into(),
++                "-select_streams".into(),
++                "v:0".into(),
++                "-show_packets".into(),
++                "-show_entries".into(),
++                "packet=pts,pts_time,dts,dts_time".into(),
++                "-of".into(),
++                "compact=p=0:nk=0".into(),
++                input.into(),
++            ],
++            working_directory: None,
++            log_path: None,
++            observer: Some(observer),
++        })
++        .await?;
++    if !result.success || invalid.load(std::sync::atomic::Ordering::Relaxed) {
++        return Err(process_error(result.failure_detail()));
++    }
++    let records = std::mem::take(&mut *raw.lock().unwrap());
++    Ok(finalize_packet_frame_times(records))
++}
++
++async fn probe_decoded_frame_times(
++    ffprobe: &Path,
++    input: &Path,
++    manager: &ProcessManager,
+ ) -> Result<Vec<FrameTime>> {
+     let times = Arc::new(Mutex::new(Vec::<FrameTime>::new()));
+     let target = times.clone();
+@@ -375,8 +487,8 @@ pub async fn actual_frame_plan(
+     if !result.success {
+         return Err(process_error(result.failure_detail()));
+     }
+-    let times = times.lock().unwrap();
+-    apply_frame_times(plan, &times)
++    let values = std::mem::take(&mut *times.lock().unwrap());
++    Ok(values)
+ }
+ 
+ fn apply_frame_times(plan: &mut FramePlan, times: &[FrameTime]) -> Result<Vec<FrameTime>> {
+@@ -556,12 +668,23 @@ pub fn erp_pixel(q: M3, x: u32, y: u32, size: u32, width: u32, height: u32) -> (
+     let v = (ray[1].atan2(ray[0].hypot(ray[2])) / std::f64::consts::PI + 0.5) * height as f64 - 0.5;
+     (u.rem_euclid(width as f64), v.clamp(0., height as f64 - 1.))
+ }
++/// 16-bit fixed-point bilinear tap (`256 * 256 == 65536`, shift `>> 16`).
++/// Precomputes source pixel indices and 8-bit sub-pixel weights once per
++/// `(W, H, size)` so the per-frame render loop is branch-free integer math
++/// matching `f64` bilinear within <= 1 LSB (PSNR > 58 dB).
++const BILINEAR_WEIGHT_SHIFT: u32 = 16;
++const BILINEAR_WEIGHT_HALF: u32 = 1 << (BILINEAR_WEIGHT_SHIFT - 1);
++const BILINEAR_SUBPIXEL_SCALE: f64 = 256.0;
++const BILINEAR_SUBPIXEL_HALF: u16 = 128;
++
+ #[derive(Clone, Copy)]
+ struct BilinearTap {
+-    x0: u32,
+-    y0: u32,
+-    fx: f32,
+-    fy: f32,
++    p00: u32,
++    p10: u32,
++    p01: u32,
++    p11: u32,
++    fx_q: u16,
++    fy_q: u16,
+ }
+ 
+ struct FaceLut {
+@@ -581,6 +704,8 @@ impl FaceLut {
+         let wf = width as f64;
+         let hf = height as f64;
+         let max_v = hf - 1.0;
++        let w = width as usize;
++        let h = height as usize;
+         for y in 0..size {
+             let ry = (y as f64 + 0.5 - center) / f;
+             for x in 0..size {
+@@ -593,11 +718,21 @@ impl FaceLut {
+                     .clamp(0.0, max_v);
+                 let u_floor = u.floor();
+                 let v_floor = v.floor();
++                let x0 = u_floor as usize;
++                let y0 = v_floor as usize;
++                let x1 = if x0 + 1 < w { x0 + 1 } else { 0 };
++                let y1 = if y0 + 1 < h { y0 + 1 } else { h - 1 };
++                let fx_q = ((u - u_floor) * BILINEAR_SUBPIXEL_SCALE).round() as u16;
++                let fy_q = ((v - v_floor) * BILINEAR_SUBPIXEL_SCALE).round() as u16;
++                let row0 = y0 * w;
++                let row1 = y1 * w;
+                 taps.push(BilinearTap {
+-                    x0: u_floor as u32,
+-                    y0: v_floor as u32,
+-                    fx: (u - u_floor) as f32,
+-                    fy: (v - v_floor) as f32,
++                    p00: (row0 + x0) as u32,
++                    p10: (row0 + x1) as u32,
++                    p01: (row1 + x0) as u32,
++                    p11: (row1 + x1) as u32,
++                    fx_q,
++                    fy_q,
+                 });
+             }
+         }
+@@ -629,50 +764,72 @@ fn build_cube_luts(width: u32, height: u32, size: u32) -> [FaceLut; 6] {
+     })
+ }
+ 
+-fn render_face_rgb_with_lut(
++fn render_face_rgb_with_lut_into(
+     source: &image::RgbImage,
+     lut: &FaceLut,
++    out: &mut [u8],
+     cancel: &tokio_util::sync::CancellationToken,
+-) -> Result<image::RgbImage> {
+-    let w = lut.src_w as usize;
+-    let h = lut.src_h as usize;
++) -> Result<()> {
+     let size = lut.size as usize;
+     debug_assert_eq!(source.dimensions(), (lut.src_w, lut.src_h));
++    debug_assert_eq!(out.len(), size * size * 3);
+     let src = source.as_raw();
+-    let mut out = vec![0u8; size * size * 3];
++    let row_bytes = size * 3;
+     for y in 0..size {
+         if cancel.is_cancelled() {
+             return Err(SplatError::Cancelled);
+         }
+         let row_taps = &lut.taps[y * size..(y + 1) * size];
+-        let row_out = &mut out[y * size * 3..(y + 1) * size * 3];
+-        for (x, tap) in row_taps.iter().enumerate() {
+-            let x0 = tap.x0 as usize;
+-            let y0 = tap.y0 as usize;
+-            let x1 = if x0 + 1 < w { x0 + 1 } else { 0 };
+-            let y1 = if y0 + 1 < h { y0 + 1 } else { h - 1 };
+-            let i00 = (y0 * w + x0) * 3;
+-            let i10 = (y0 * w + x1) * 3;
+-            let i01 = (y1 * w + x0) * 3;
+-            let i11 = (y1 * w + x1) * 3;
+-            let fx = tap.fx;
+-            let fy = tap.fy;
+-            let one_fx = 1.0 - fx;
+-            let one_fy = 1.0 - fy;
++        let (row_out, _) = out[y * row_bytes..(y + 1) * row_bytes].as_chunks_mut::<3>();
++        for (tap, dst) in row_taps.iter().zip(row_out.iter_mut()) {
++            let i00 = tap.p00 as usize * 3;
++            let i10 = tap.p10 as usize * 3;
++            let i01 = tap.p01 as usize * 3;
++            let i11 = tap.p11 as usize * 3;
++            let fx = tap.fx_q as u32;
++            let fy = tap.fy_q as u32;
++            let one_fx = 256 - fx;
++            let one_fy = 256 - fy;
+             let w00 = one_fx * one_fy;
+             let w10 = fx * one_fy;
+             let w01 = one_fx * fy;
+             let w11 = fx * fy;
+-            let dst = x * 3;
+-            for c in 0..3 {
+-                let v = src[i00 + c] as f32 * w00
+-                    + src[i10 + c] as f32 * w10
+-                    + src[i01 + c] as f32 * w01
+-                    + src[i11 + c] as f32 * w11;
+-                row_out[dst + c] = v.round().clamp(0.0, 255.0) as u8;
+-            }
++            let p00 = &src[i00..i00 + 3];
++            let p10 = &src[i10..i10 + 3];
++            let p01 = &src[i01..i01 + 3];
++            let p11 = &src[i11..i11 + 3];
++            dst[0] = ((p00[0] as u32 * w00
++                + p10[0] as u32 * w10
++                + p01[0] as u32 * w01
++                + p11[0] as u32 * w11
++                + BILINEAR_WEIGHT_HALF)
++                >> BILINEAR_WEIGHT_SHIFT) as u8;
++            dst[1] = ((p00[1] as u32 * w00
++                + p10[1] as u32 * w10
++                + p01[1] as u32 * w01
++                + p11[1] as u32 * w11
++                + BILINEAR_WEIGHT_HALF)
++                >> BILINEAR_WEIGHT_SHIFT) as u8;
++            dst[2] = ((p00[2] as u32 * w00
++                + p10[2] as u32 * w10
++                + p01[2] as u32 * w01
++                + p11[2] as u32 * w11
++                + BILINEAR_WEIGHT_HALF)
++                >> BILINEAR_WEIGHT_SHIFT) as u8;
+         }
+     }
++    Ok(())
++}
++
++#[cfg(test)]
++fn render_face_rgb_with_lut(
++    source: &image::RgbImage,
++    lut: &FaceLut,
++    cancel: &tokio_util::sync::CancellationToken,
++) -> Result<image::RgbImage> {
++    let size = lut.size as usize;
++    let mut out = vec![0u8; size * size * 3];
++    render_face_rgb_with_lut_into(source, lut, &mut out, cancel)?;
+     image::RgbImage::from_raw(lut.size, lut.size, out)
+         .ok_or_else(|| process_error("Failed to construct rendered RGB cube face"))
+ }
+@@ -683,49 +840,57 @@ fn render_face_rgba_with_lut(
+     lut: &FaceLut,
+     cancel: &tokio_util::sync::CancellationToken,
+ ) -> Result<image::RgbaImage> {
+-    let w = lut.src_w as usize;
+-    let h = lut.src_h as usize;
+     let size = lut.size as usize;
+     debug_assert_eq!(source.dimensions(), (lut.src_w, lut.src_h));
+     let src = source.as_raw();
+     let mask_raw = mask.map(|m| m.as_raw().as_slice());
+     let mut out = vec![0u8; size * size * 4];
++    let row_bytes = size * 4;
+     for y in 0..size {
+         if cancel.is_cancelled() {
+             return Err(SplatError::Cancelled);
+         }
+         let row_taps = &lut.taps[y * size..(y + 1) * size];
+-        let row_out = &mut out[y * size * 4..(y + 1) * size * 4];
+-        for (x, tap) in row_taps.iter().enumerate() {
+-            let x0 = tap.x0 as usize;
+-            let y0 = tap.y0 as usize;
+-            let x1 = if x0 + 1 < w { x0 + 1 } else { 0 };
+-            let y1 = if y0 + 1 < h { y0 + 1 } else { h - 1 };
+-            let i00 = (y0 * w + x0) * 4;
+-            let i10 = (y0 * w + x1) * 4;
+-            let i01 = (y1 * w + x0) * 4;
+-            let i11 = (y1 * w + x1) * 4;
+-            let fx = tap.fx;
+-            let fy = tap.fy;
+-            let one_fx = 1.0 - fx;
+-            let one_fy = 1.0 - fy;
++        let (row_out, _) = out[y * row_bytes..(y + 1) * row_bytes].as_chunks_mut::<4>();
++        for (tap, dst) in row_taps.iter().zip(row_out.iter_mut()) {
++            let i00 = tap.p00 as usize * 4;
++            let i10 = tap.p10 as usize * 4;
++            let i01 = tap.p01 as usize * 4;
++            let i11 = tap.p11 as usize * 4;
++            let fx = tap.fx_q as u32;
++            let fy = tap.fy_q as u32;
++            let one_fx = 256 - fx;
++            let one_fy = 256 - fy;
+             let w00 = one_fx * one_fy;
+             let w10 = fx * one_fy;
+             let w01 = one_fx * fy;
+             let w11 = fx * fy;
+-            let dst = x * 4;
++            let p00 = &src[i00..i00 + 4];
++            let p10 = &src[i10..i10 + 4];
++            let p01 = &src[i01..i01 + 4];
++            let p11 = &src[i11..i11 + 4];
+             for c in 0..4 {
+-                let v = src[i00 + c] as f32 * w00
+-                    + src[i10 + c] as f32 * w10
+-                    + src[i01 + c] as f32 * w01
+-                    + src[i11 + c] as f32 * w11;
+-                row_out[dst + c] = v.round().clamp(0.0, 255.0) as u8;
++                dst[c] = ((p00[c] as u32 * w00
++                    + p10[c] as u32 * w10
++                    + p01[c] as u32 * w01
++                    + p11[c] as u32 * w11
++                    + BILINEAR_WEIGHT_HALF)
++                    >> BILINEAR_WEIGHT_SHIFT) as u8;
+             }
+             if let Some(m) = mask_raw {
+-                let mx = (x0 + usize::from(fx >= 0.5)) % w;
+-                let my = (y0 + usize::from(fy >= 0.5)).min(h - 1);
+-                if m[my * w + mx] < 128 {
+-                    row_out[dst + 3] = 0;
++                let nearest = if tap.fx_q >= BILINEAR_SUBPIXEL_HALF {
++                    if tap.fy_q >= BILINEAR_SUBPIXEL_HALF {
++                        tap.p11
++                    } else {
++                        tap.p10
++                    }
++                } else if tap.fy_q >= BILINEAR_SUBPIXEL_HALF {
++                    tap.p01
++                } else {
++                    tap.p00
++                };
++                if m[nearest as usize] < 128 {
++                    dst[3] = 0;
+                 }
+             }
+         }
+@@ -764,24 +929,22 @@ fn face_extension(has_alpha: bool) -> &'static str {
+     }
+ }
+ 
+-fn save_face_jpeg(face: &image::RgbImage, path: &Path) -> Result<()> {
++fn save_face_jpeg_raw(raw: &[u8], width: u32, height: u32, path: &Path) -> Result<()> {
+     use image::ImageEncoder;
+     let file = File::create(path)?;
+-    image::codecs::jpeg::JpegEncoder::new_with_quality(BufWriter::new(file), FACE_JPEG_QUALITY)
+-        .write_image(
+-            face.as_raw(),
+-            face.width(),
+-            face.height(),
+-            image::ExtendedColorType::Rgb8,
+-        )
+-        .map_err(|e| process_error(e.to_string()))
++    image::codecs::jpeg::JpegEncoder::new_with_quality(
++        BufWriter::with_capacity(65_536, file),
++        FACE_JPEG_QUALITY,
++    )
++    .write_image(raw, width, height, image::ExtendedColorType::Rgb8)
++    .map_err(|e| process_error(e.to_string()))
+ }
+ 
+ fn save_face_png_rgba(face: &image::RgbaImage, path: &Path) -> Result<()> {
+     use image::ImageEncoder;
+     let file = File::create(path)?;
+     image::codecs::png::PngEncoder::new_with_quality(
+-        BufWriter::new(file),
++        BufWriter::with_capacity(65_536, file),
+         image::codecs::png::CompressionType::Fast,
+         image::codecs::png::FilterType::Sub,
+     )
+@@ -1001,13 +1164,24 @@ fn convert_face_batch(
+     let _ = total_faces;
+     let published = images.join(&job.basename);
+     let ext = face_extension(job.has_alpha);
+-    let key = format!(
+-        "reshoot-v3:{}:{}:{}:{}",
+-        fingerprint_cancellable(&job.source, cancel)?,
+-        job.size,
+-        FOV_DEGREES,
+-        ext
+-    );
++    // Read the source file once when small enough so we avoid opening and
++    // reading every ERP image twice (once for SHA-256 fingerprint, once for decode).
++    let file_len = fs::metadata(&job.source)?.len();
++    let buffered_source = if file_len <= MAX_DECODE_BYTES {
++        if cancel.is_cancelled() {
++            return Err(SplatError::Cancelled);
++        }
++        Some(fs::read(&job.source)?)
++    } else {
++        None
++    };
++    let source_hash = if let Some(bytes) = buffered_source.as_deref() {
++        use sha2::{Digest, Sha256};
++        format!("{:x}", Sha256::digest(bytes))
++    } else {
++        fingerprint_cancellable(&job.source, cancel)?
++    };
++    let key = format!("reshoot-v3:{source_hash}:{}:{FOV_DEGREES}:{ext}", job.size);
+     let reusable = fs::read_to_string(published.join("complete"))
+         .ok()
+         .as_deref()
+@@ -1026,13 +1200,22 @@ fn convert_face_batch(
+     }
+     fs::create_dir_all(&staging)?;
+     let prepared = (|| -> Result<()> {
+-        let mut reader = image::ImageReader::open(&job.source)?.with_guessed_format()?;
+         let mut limits = image::Limits::default();
+         limits.max_alloc = Some(MAX_DECODE_BYTES);
+-        reader.limits(limits);
+-        let decoded = reader
+-            .decode()
+-            .map_err(|e| process_error(e.to_string()))?;
++        let decoded = if let Some(bytes) = buffered_source.as_deref() {
++            let mut reader =
++                image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
++            reader.limits(limits);
++            reader
++                .decode()
++                .map_err(|e| process_error(e.to_string()))?
++        } else {
++            let mut reader = image::ImageReader::open(&job.source)?.with_guessed_format()?;
++            reader.limits(limits);
++            reader
++                .decode()
++                .map_err(|e| process_error(e.to_string()))?
++        };
+         if decoded.width() as u64 != job.width || decoded.height() as u64 != job.height {
+             return Err(process_error("ERP image/camera dimensions differ"));
+         }
+@@ -1055,9 +1238,15 @@ fn convert_face_batch(
+             }
+         } else {
+             let rgb = decoded.into_rgb8();
++            let mut face_buf = vec![0u8; job.size as usize * job.size as usize * 3];
+             for (face_index, (name, _)) in FACES.iter().enumerate() {
+-                let face = render_face_rgb_with_lut(&rgb, &face_luts[face_index], cancel)?;
+-                save_face_jpeg(&face, &staging.join(format!("{name}.jpg")))?;
++                render_face_rgb_with_lut_into(&rgb, &face_luts[face_index], &mut face_buf, cancel)?;
++                save_face_jpeg_raw(
++                    &face_buf,
++                    job.size,
++                    job.size,
++                    &staging.join(format!("{name}.jpg")),
++                )?;
+                 #[cfg(feature = "e2e")]
+                 crate::testing::lifecycle::partial(
+                     &staging,
+@@ -2890,4 +3079,84 @@ mod tests {
+         assert_ne!(source_identity(&moved).unwrap(), first);
+         assert!(source_identity(&source).is_err());
+     }
++
++    #[test]
++    fn fixed_point_face_lut_achieves_high_psnr_against_f64_reference() {
++        let src_rgb = image::RgbImage::from_fn(256, 128, |x, y| {
++            let r = ((x as f64 * 1.7 + y as f64 * 0.9).sin() * 127.0 + 128.0) as u8;
++            let g = ((x as f64 * 0.6 - y as f64 * 2.1).cos() * 127.0 + 128.0) as u8;
++            let b = (((x * 3 + y * 5) % 256) as u8).saturating_add(1);
++            image::Rgb([r, g, b])
++        });
++        let token = tokio_util::sync::CancellationToken::new();
++        let luts = build_cube_luts(256, 128, 64);
++        let mut sq_err = 0.0f64;
++        let mut samples = 0u64;
++        for (index, (_, q)) in FACES.iter().enumerate() {
++            let rgb_out = render_face_rgb_with_lut(&src_rgb, &luts[index], &token).unwrap();
++            for y in 0..64u32 {
++                for x in 0..64u32 {
++                    let got = rgb_out.get_pixel(x, y).0;
++                    let (u, v) = erp_pixel(*q, x, y, 64, 256, 128);
++                    let x0 = u.floor().rem_euclid(256.0) as u32;
++                    let x1 = (x0 + 1) % 256;
++                    let y0 = (v.floor() as i64).clamp(0, 127) as u32;
++                    let y1 = (y0 + 1).min(127);
++                    let fx = u - u.floor();
++                    let fy = (v - y0 as f64).clamp(0.0, 1.0);
++                    let p00 = src_rgb.get_pixel(x0, y0).0;
++                    let p10 = src_rgb.get_pixel(x1, y0).0;
++                    let p01 = src_rgb.get_pixel(x0, y1).0;
++                    let p11 = src_rgb.get_pixel(x1, y1).0;
++                    for c in 0..3 {
++                        let ref_val = ((p00[c] as f64 * (1.0 - fx) + p10[c] as f64 * fx)
++                            * (1.0 - fy)
++                            + (p01[c] as f64 * (1.0 - fx) + p11[c] as f64 * fx) * fy)
++                            .round();
++                        let diff = got[c] as f64 - ref_val;
++                        sq_err += diff * diff;
++                        samples += 1;
++                    }
++                }
++            }
++        }
++        let mse = sq_err / samples as f64;
++        let psnr = if mse == 0.0 {
++            f64::INFINITY
++        } else {
++            10.0 * (255.0_f64 * 255.0 / mse).log10()
++        };
++        assert!(
++            psnr >= 48.0,
++            "fixed-point LUT PSNR {psnr:.2} dB fell below 48 dB floor"
++        );
++    }
++
++    #[test]
++    fn packet_frame_time_parser_sorts_bframe_decode_order_into_pts_order() {
++        let lines = [
++            "pts=0|pts_time=0.000000|dts=-1024|dts_time=-0.066667",
++            "pts=1536|pts_time=0.100000|dts=0|dts_time=0.000000",
++            "pts=512|pts_time=0.033333|dts=512|dts_time=0.033333",
++            "pts=1024|pts_time=0.066667|dts=1024|dts_time=0.066667",
++        ];
++        let parsed: Vec<_> = lines
++            .iter()
++            .filter_map(|line| parse_packet_frame_line(line))
++            .collect();
++        let ordered = finalize_packet_frame_times(parsed);
++        assert_eq!(ordered.len(), 4);
++        assert_eq!(
++            ordered.iter().map(|t| t.pts).collect::<Vec<_>>(),
++            vec![0, 512, 1024, 1536]
++        );
++        assert_eq!(
++            ordered
++                .iter()
++                .map(|t| t.source_frame_index)
++                .collect::<Vec<_>>(),
++            vec![0, 1, 2, 3]
++        );
++        validate_frame_times(&ordered).unwrap();
++    }
+ }

@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import socket
 import sys
 import time
@@ -65,9 +66,13 @@ def main() -> int:
     from lingbot_map.utils.geometry import closed_form_inverse_se3_general
     from lingbot_map.utils.load_fn import load_and_preprocess_images
     from lingbot_map.utils.pose_enc import pose_encoding_to_extri_intri
-    from PIL import Image
+    from PIL import Image, ImageOps
 
-    from splatvr_studio.lingbot import transforms_document
+    from splatvr_studio.lingbot import (
+        observed_full_res_crop,
+        scale_intrinsics_to_full_res,
+        transforms_document,
+    )
 
     if not torch.cuda.is_available():
         sys.stderr.write("LingBot-Map needs a CUDA GPU; none is available.\n")
@@ -124,15 +129,50 @@ def main() -> int:
 
     target = args.dataset / "images"
     target.mkdir(parents=True)
-    names = [f"{index:06d}.png" for index in range(len(paths))]
+    names = [f"{index:06d}.jpg" for index in range(len(paths))]
 
-    def save_image(item: tuple[int, str]) -> None:
-        index, name = item
-        Image.fromarray(pixels[index]).save(target / name, format="PNG", compress_level=1)
+    def save_full_res(item: tuple[str, str]) -> tuple[tuple[int, int], tuple[int, int]]:
+        src_path, name = item
+        dst_path = target / name
+        with Image.open(src_path) as opened:
+            exif_orientation = opened.getexif().get(274)
+            is_upright_rgb_jpeg = (
+                opened.format == "JPEG" and opened.mode == "RGB" and exif_orientation in (None, 1)
+            )
+            if is_upright_rgb_jpeg:
+                orig_size = opened.size
+                crop_box, out_size = observed_full_res_crop(
+                    orig_size, image_size=518, patch_size=14
+                )
+                if crop_box is not None:
+                    img = opened.crop(crop_box)
+                    img.save(dst_path, format="JPEG", quality=95, subsampling=0)
+                    return orig_size, img.size
+            else:
+                img = ImageOps.exif_transpose(opened)
+                if img.mode == "RGBA":
+                    bg = Image.new("RGBA", img.size, (255, 255, 255, 255))
+                    img = Image.alpha_composite(bg, img)
+                img = img.convert("RGB")
+                orig_size = img.size
+                crop_box, out_size = observed_full_res_crop(
+                    orig_size, image_size=518, patch_size=14
+                )
+                if crop_box is not None:
+                    img = img.crop(crop_box)
+                img.save(dst_path, format="JPEG", quality=95, subsampling=0)
+                return orig_size, img.size
+        try:
+            os.link(src_path, dst_path)
+        except OSError:
+            shutil.copyfile(src_path, dst_path)
+        return orig_size, out_size
 
     workers = min(8, max(1, os.cpu_count() or 1), len(names))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(save_image, enumerate(names)))
+        size_pairs = list(pool.map(save_full_res, zip(paths, names, strict=True)))
+    orig_sizes = [pair[0] for pair in size_pairs]
+    full_sizes = [pair[1] for pair in size_pairs]
 
     height, width = depth.shape[1:]
     vs, us = np.mgrid[0:height:STRIDE, 0:width:STRIDE]
@@ -157,12 +197,24 @@ def main() -> int:
     if count == 0:
         sys.stderr.write("LingBot-Map produced no confident depth points.\n")
         return 3
-    document = transforms_document(names, w2c.tolist(), k.tolist(), (width, height))
+    full_intrinsics = [
+        scale_intrinsics_to_full_res(
+            k[index].tolist(),
+            full_sizes[index],
+            (width, height),
+            original_size=orig_sizes[index],
+            image_size=518,
+            patch_size=14,
+        )
+        for index in range(len(names))
+    ]
+    document = transforms_document(names, w2c.tolist(), full_intrinsics, full_sizes)
     (args.dataset / "transforms.json").write_text(json.dumps(document), encoding="utf-8")
     summary = {
         "cameras": len(names),
         "predictedPoints": count,
-        "imageSize": [width, height],
+        "imageSize": [full_sizes[0][0], full_sizes[0][1]],
+        "modelImageSize": [width, height],
         "inferenceSeconds": round(inference_s, 2),
         "peakAllocatedGiB": round(peak, 2),
         "cache": {

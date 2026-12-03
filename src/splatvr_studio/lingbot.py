@@ -65,12 +65,13 @@ class BrushPreset:
     growth_grad_threshold: float
     growth_select_fraction: float
     growth_stop_iter: int
+    sh_degree: int
 
 
 QUALITY_PRESETS: dict[str, BrushPreset] = {
-    "fast": BrushPreset(8000, 1200, 750_000, 200, 0.0025, 0.10, 6000),
-    "balanced": BrushPreset(15000, 1600, 1_500_000, 200, 0.0020, 0.12, 11250),
-    "high": BrushPreset(30000, 2000, 2_500_000, 200, 0.0015, 0.18, 22500),
+    "fast": BrushPreset(8000, 1200, 750_000, 200, 0.0025, 0.10, 6000, 1),
+    "balanced": BrushPreset(15000, 1600, 1_500_000, 200, 0.0020, 0.12, 11250, 2),
+    "high": BrushPreset(30000, 2000, 2_500_000, 200, 0.0015, 0.18, 22500, 3),
 }
 BATCH_CACHE_SIZE = "2GiB"
 MIN_RECOMMENDED_VRAM_MIB = 6144
@@ -169,19 +170,91 @@ def opengl_c2w(w2c: Sequence[Sequence[float]]) -> list[list[float]]:
     return [*matrix, [0.0, 0.0, 0.0, 1.0]]
 
 
+def observed_full_res_crop(
+    original_size: tuple[int, int],
+    *,
+    image_size: int = 518,
+    patch_size: int = 14,
+) -> tuple[tuple[int, int, int, int] | None, tuple[int, int]]:
+    """Return `(crop_box, (out_w, out_h))` matching the exact FOV observed by LingBot-Map.
+
+    Landscape and square frames (`new_h <= image_size`) keep 100% of the full-resolution
+    frame (`crop_box is None`). Tall portrait frames (`new_h > image_size`) are cropped
+    to the exact full-resolution vertical band corresponding to `load_and_preprocess_images`
+    so Brush trains at native width without unseeded/uncalibrated top/bottom strips.
+    """
+    orig_w, orig_h = original_size
+    if orig_w <= 0 or orig_h <= 0:
+        raise ValueError("Original image dimensions must be positive.")
+    new_h = max(patch_size, round(orig_h * (image_size / orig_w) / patch_size) * patch_size)
+    if new_h <= image_size:
+        return None, (orig_w, orig_h)
+    start_y = (new_h - image_size) // 2
+    top = round(start_y * orig_h / new_h)
+    bottom = min(orig_h, round((start_y + image_size) * orig_h / new_h))
+    if bottom <= top:
+        raise ValueError("Computed portrait crop window is empty.")
+    return (0, top, orig_w, bottom), (orig_w, bottom - top)
+
+
+def scale_intrinsics_to_full_res(
+    intrinsic: Sequence[Sequence[float]],
+    output_size: tuple[int, int],
+    model_size: tuple[int, int],
+    *,
+    original_size: tuple[int, int] | None = None,
+    image_size: int = 518,
+    patch_size: int = 14,
+) -> list[list[float]]:
+    """Map intrinsics from LingBot-Map's 518px model tensor back to full-res training pixels.
+
+    `output_size` is the saved training image `(w, h)` (full frame for landscape/square, or
+    the full-res observed center crop returned by `observed_full_res_crop` for portrait).
+    """
+    out_w, out_h = output_size
+    model_w, model_h = model_size
+    if out_w <= 0 or out_h <= 0 or model_w <= 0 or model_h <= 0:
+        raise ValueError("Image and model dimensions must be positive.")
+    orig_w, orig_h = original_size or output_size
+    new_w = image_size
+    new_h = max(patch_size, round(orig_h * (new_w / orig_w) / patch_size) * patch_size)
+    cropped_h = min(new_h, image_size)
+    pad_top = max(0, (model_h - cropped_h) // 2)
+    pad_left = max(0, (model_w - new_w) // 2)
+    sx = out_w / new_w
+    sy = out_h / cropped_h
+    fx = float(intrinsic[0][0]) * sx
+    fy = float(intrinsic[1][1]) * sy
+    cx = (float(intrinsic[0][2]) - pad_left) * sx
+    cy = (float(intrinsic[1][2]) - pad_top) * sy
+    if not (fx > 0 and fy > 0 and math.isfinite(cx) and math.isfinite(cy)):
+        raise ValueError("Scaled full-resolution intrinsics are invalid.")
+    return [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]]
+
+
 def transforms_document(
     names: Sequence[str],
     w2c: Sequence[Sequence[Sequence[float]]],
     intrinsics: Sequence[Sequence[Sequence[float]]],
-    size: tuple[int, int],
+    size: tuple[int, int] | Sequence[tuple[int, int]],
     seed: str = "points.ply",
 ) -> dict[str, object]:
     """A Nerfstudio transforms.json for the pinned OOOBrush reader, one camera per frame."""
     if not len(names) == len(w2c) == len(intrinsics) or not names:
         raise ValueError("LingBot-Map returned mismatched frames and cameras.")
-    width, height = size
+    if (
+        isinstance(size, tuple)
+        and len(size) == 2
+        and isinstance(size[0], int)
+        and isinstance(size[1], int)
+    ):
+        sizes: Sequence[tuple[int, int]] = [size] * len(names)
+    else:
+        sizes = size
+        if len(sizes) != len(names):
+            raise ValueError("LingBot-Map returned mismatched frame dimensions.")
     frames = []
-    for name, pose, k in zip(names, w2c, intrinsics, strict=True):
+    for name, pose, k, (width, height) in zip(names, w2c, intrinsics, sizes, strict=True):
         fx, fy, cx, cy = (float(k[0][0]), float(k[1][1]), float(k[0][2]), float(k[1][2]))
         if not (fx > 0 and fy > 0 and math.isfinite(cx) and math.isfinite(cy)):
             raise ValueError(f"LingBot-Map returned invalid intrinsics for {name}.")
@@ -267,6 +340,8 @@ def brush_command(
         str(brush),
         "--total-train-iters",
         str(preset.total_steps),
+        "--sh-degree",
+        str(preset.sh_degree),
         "--max-resolution",
         str(preset.max_resolution),
         "--max-splats",

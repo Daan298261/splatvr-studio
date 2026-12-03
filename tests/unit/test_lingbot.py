@@ -94,6 +94,46 @@ def test_transforms_document_matches_the_pinned_brush_reader() -> None:
                                     (518, 392))  # fmt: skip
 
 
+def test_scale_intrinsics_to_full_res_inverts_landscape_and_portrait_crop() -> None:
+    # Landscape 1920x1080 -> 518x294 (no vertical crop, slight patch-14 aspect rounding)
+    crop_land, out_land = lingbot.observed_full_res_crop((1920, 1080))
+    assert crop_land is None and out_land == (1920, 1080)
+    k_land = [[400.0, 0.0, 259.0], [0.0, 405.0, 147.0], [0.0, 0.0, 1.0]]
+    scaled_land = lingbot.scale_intrinsics_to_full_res(
+        k_land, out_land, (518, 294), original_size=(1920, 1080)
+    )
+    assert scaled_land[0][0] == pytest.approx(400.0 * (1920 / 518))
+    assert scaled_land[1][1] == pytest.approx(405.0 * (1080 / 294))
+    assert scaled_land[0][2] == pytest.approx(960.0)
+    assert scaled_land[1][2] == pytest.approx(540.0)
+
+    # Portrait 1080x1920 -> 518x924 then center-cropped vertically to 518x518
+    crop_port, out_port = lingbot.observed_full_res_crop((1080, 1920))
+    assert crop_port is not None
+    assert out_port[0] == 1080 and 1070 <= out_port[1] <= 1085
+    k_port = [[500.0, 0.0, 259.0], [0.0, 500.0, 259.0], [0.0, 0.0, 1.0]]
+    scaled_port = lingbot.scale_intrinsics_to_full_res(
+        k_port, out_port, (518, 518), original_size=(1080, 1920)
+    )
+    assert scaled_port[0][0] == pytest.approx(500.0 * (out_port[0] / 518))
+    assert scaled_port[1][1] == pytest.approx(500.0 * (out_port[1] / 518))
+    assert scaled_port[0][2] == pytest.approx(out_port[0] / 2)
+    assert scaled_port[1][2] == pytest.approx(out_port[1] / 2)
+
+    # Per-frame sizes work in transforms_document
+    pose: list[list[float]] = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
+    doc = lingbot.transforms_document(
+        ["000000.jpg", "000001.jpg"],
+        [pose, pose],
+        [scaled_land, scaled_port],
+        [out_land, out_port],
+    )
+    frames = doc["frames"]
+    assert isinstance(frames, list)
+    assert (frames[0]["w"], frames[0]["h"]) == out_land
+    assert (frames[1]["w"], frames[1]["h"]) == out_port
+
+
 def test_status_names_what_is_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     empty = lingbot.Installation(tmp_path / "none")
     assert lingbot.status(empty) == lingbot.NOT_INSTALLED
@@ -127,6 +167,7 @@ def test_commands_are_offline_and_use_the_native_brush_presets(tmp_path: Path) -
     assert command[command.index("--checkpoint") + 1] == str(inst.checkpoint)
     brush = lingbot.brush_command(Path("brush.exe"), Path("d"), Path("o"), "balanced")
     assert brush[brush.index("--total-train-iters") + 1] == "15000"
+    assert brush[brush.index("--sh-degree") + 1] == "2"
     assert brush[brush.index("--max-resolution") + 1] == "1600"
     assert brush[brush.index("--max-splats") + 1] == "1500000"
     assert brush[brush.index("--refine-every") + 1] == "200"
@@ -135,6 +176,10 @@ def test_commands_are_offline_and_use_the_native_brush_presets(tmp_path: Path) -
     assert brush[brush.index("--growth-stop-iter") + 1] == "11250"
     assert brush[brush.index("--max-scene-batch-cache-size") + 1] == "2GiB"
     assert brush[-1] == "d"
+    fast = lingbot.brush_command(Path("brush.exe"), Path("d"), Path("o"), "fast")
+    assert fast[fast.index("--sh-degree") + 1] == "1"
+    high = lingbot.brush_command(Path("brush.exe"), Path("d"), Path("o"), "high")
+    assert high[high.index("--sh-degree") + 1] == "3"
     tight = lingbot.brush_command(
         Path("brush.exe"), Path("d"), Path("o"), "high", available_vram_mib=5000
     )

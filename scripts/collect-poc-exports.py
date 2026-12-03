@@ -55,6 +55,7 @@ def build_preview(
     *,
     panorama: bool,
     splat_count: int | None = None,
+    preview_format: str = "auto",
 ) -> dict[str, str]:
     text_model = workspace / "camera-model"
     text_model.mkdir()
@@ -71,11 +72,13 @@ def build_preview(
             str(text_model),
             str(preview),
             "--colmap-text",
+            "--preview-format",
+            preview_format,
             *(["--panorama-front"] if panorama else []),
             *(["--splat-count", str(splat_count)] if splat_count is not None else []),
         ],
         check=True,
-        timeout=90,
+        timeout=300,
     )
     return {"path": preview.name, "format": "offline-html", "sha256": sha256(preview)}
 
@@ -94,6 +97,12 @@ def main() -> None:
     )
     parser.add_argument(
         "--preview-upstream", type=Path, help="Verified checkout with offline viewer assets"
+    )
+    parser.add_argument(
+        "--preview-format",
+        choices=("auto", "sog", "compressed-ply", "ply"),
+        default="auto",
+        help="Embedded splat format for preview.html",
     )
     args = parser.parse_args()
     if args.outputs == "cloud" and args.preview_upstream is not None:
@@ -174,6 +183,7 @@ def main() -> None:
                 scene,
                 panorama=panorama,
                 splat_count=gaussian_info.vertices if gaussian_info is not None else None,
+                preview_format=args.preview_format,
             )
         (staged / "exports.json").write_text(
             json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8"

@@ -4,6 +4,7 @@ import argparse
 import base64
 import html
 import json
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -11,6 +12,7 @@ from splatvr_studio.local_files import local_path
 from splatvr_studio.ply import validate_ply
 from splatvr_studio.preview_camera import camera_view, lingbot_camera_view
 from splatvr_studio.preview_minimap import minimap_from_colmap, minimap_from_lingbot
+from splatvr_studio.splat_compress import PreviewFormat, prepare_preview_asset
 
 
 def main() -> None:
@@ -52,6 +54,20 @@ def main() -> None:
         type=int,
         help="Pre-validated vertex count from collect-poc-exports (skips re-validating scene.ply)",
     )
+    parser.add_argument(
+        "--preview-format",
+        choices=("auto", "sog", "compressed-ply", "ply"),
+        default="auto",
+        help=(
+            "Embedded splat format: auto (GPU .sog when VRAM >= 2.5 GiB, else CPU "
+            ".compressed.ply, else raw .ply), sog, compressed-ply, or ply"
+        ),
+    )
+    parser.add_argument(
+        "--splat-transform",
+        type=Path,
+        help="Optional explicit path to @playcanvas/splat-transform/bin/cli.mjs",
+    )
     args = parser.parse_args()
     if args.panorama_front and not args.colmap_text:
         parser.error("--panorama-front requires --colmap-text")
@@ -92,7 +108,6 @@ def main() -> None:
     }
     if minimap is not None:
         config_payload["minimap"] = minimap
-    settings = json.dumps(config_payload, allow_nan=False).replace("<", "\\u003c")
     style = local_path(upstream / "html-viewer/style.css").read_text("utf-8")
     body = local_path(upstream / "html-viewer/body.html").read_text("utf-8")
     runtime_path = local_path(args.runtime or upstream / ".cache/html-viewer/runtime.js")
@@ -102,13 +117,27 @@ def main() -> None:
         raise ValueError("Offline viewer runtime is empty or exceeds 16 MiB.")
     csp = (
         "default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline'; "
-        "img-src data: blob:; worker-src blob:; connect-src blob:; "
+        "img-src data: blob:; worker-src blob:; connect-src blob: data:; "
         "base-uri 'none'; form-action 'none'"
     )
     licenses = ["licenses/PlayCanvas-MIT.txt", "LICENSE", "NOTICE"]
+    preview_format: PreviewFormat = args.preview_format
     with TemporaryDirectory(prefix=".preview-", dir=output.parent) as work:
-        staged = Path(work) / "preview.html"
-        with staged.open("wb") as writer, scene.open("rb") as ply:
+        work_path = Path(work)
+        asset = prepare_preview_asset(
+            scene,
+            work_path,
+            upstream=upstream,
+            preview_format=preview_format,
+            splat_transform=args.splat_transform,
+        )
+        if asset.fallback_reason:
+            sys.stderr.write(f"[preview] using {asset.asset_format} ({asset.fallback_reason})\n")
+        config_payload["assetFilename"] = asset.filename
+        config_payload["assetFormat"] = asset.asset_format
+        settings = json.dumps(config_payload, allow_nan=False).replace("<", "\\u003c")
+        staged = work_path / "preview.html"
+        with staged.open("wb") as writer, asset.path.open("rb") as payload:
             writer.write(
                 (
                     '<!doctype html><html lang="en"><head><meta charset="utf-8">'
@@ -119,7 +148,7 @@ def main() -> None:
                     f'<script type="application/json" id="viewer-config">{settings}</script>'
                 ).encode()
             )
-            while block := ply.read(256 * 1024):
+            while block := payload.read(256 * 1024):
                 writer.write(b'<script type="application/octet-stream" data-ply-chunk>')
                 writer.write(base64.b64encode(block))
                 writer.write(b"</script>")
@@ -127,8 +156,11 @@ def main() -> None:
             writer.write(base64.b64encode(runtime))
             writer.write(
                 b"</script><script>const r=document.getElementById('viewer-runtime');"
-                b"const s=document.createElement('script');s.textContent=new TextDecoder()"
-                b".decode(Uint8Array.from(atob(r.textContent),c=>c.charCodeAt(0)));"
+                b"const s=document.createElement('script');"
+                b"const b=typeof Uint8Array.fromBase64==='function'"
+                b"?Uint8Array.fromBase64(r.textContent)"
+                b":Uint8Array.from(atob(r.textContent),c=>c.charCodeAt(0));"
+                b"s.textContent=new TextDecoder().decode(b);"
                 b"r.remove();document.body.append(s);</script>"
                 b"<details><summary>Licenses</summary><pre>"
             )
