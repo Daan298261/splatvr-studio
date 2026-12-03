@@ -105,6 +105,8 @@ APP_SCRIPTS = (
     # Optional LingBot-Map backend (ADR 0008); its environment and weights install on request.
     "lingbot_install.py",
     "lingbot_infer.py",
+    "lingbot_v2_install.py",
+    "lingbot_v2_infer.py",
     "auto_mask.py",
 )
 EXCLUDE_DIRS = {"site-packages", "__pycache__", "test", "tests", "ensurepip", "idlelib"}
@@ -246,6 +248,7 @@ def stage(upstream: Path, destination: Path, viewer_runtime: Path) -> None:
             encoding="ascii",
         )
         copy_tree(repo / "src/splatvr_studio", app / "splatvr_studio")
+        copy_tree(repo / "viewer/godot", payload / "viewer/godot")
         for script in APP_SCRIPTS:
             copy_file(repo / "scripts" / script, app / "scripts" / script)
         masking_vendor = copy_masking_wheels(repo, runtime, app)
