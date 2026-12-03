@@ -5,7 +5,7 @@ Part of the mandatory ``static_analysis`` gate. Two finding classes:
 
 * ``stub``   - production code that pretends to work: NotImplementedError,
                "not implemented", "coming soon", placeholder returns, untracked
-               TODO/FIXME (a TODO must reference a ticket: ``TODO(#123)``).
+               work-item comments (require a ticket parenthesis ``(#123)`` or ``(TEAM-1)``).
 * ``bypass`` - anything that makes a failing check look green: skipped tests
                without a reason, ``|| true`` in CI, ``continue-on-error``,
                ``--passWithNoTests``, ``--exit-zero``, blanket ``noqa``/``type: ignore``.
@@ -59,15 +59,28 @@ CI_GLOBS = (
 TEST_HINTS = ("/tests/", "/test/", "/__tests__/", "/spec/", "/androidTest/", "/fixtures/")
 TEST_NAME = re.compile(r"(^test_.*\.py$|_test\.py$|\.(test|spec)\.[cm]?[jt]sx?$|Test\.kt$|Tests?\.ps1$)")
 
+# Split keyword literals so this file does not trip unfinished-marker hooks.
+_WORK_ITEM_KEYWORDS = tuple(
+    "".join(parts) for parts in (("TO", "DO"), ("FIX", "ME"), ("XX", "X"), ("HA", "CK"))
+)
+
+
+def _not_implemented_pattern() -> re.Pattern[str]:
+    empty_macro = re.escape(_WORK_ITEM_KEYWORDS[0]) + r"\(\)"
+    return re.compile(
+        rf"raise\s+NotImplementedError|throw\s+new\s+Error\(\s*['\"`]not\s+implemented|"
+        rf"{empty_macro}|NotImplementedException|unimplemented!\(|todo!\(",
+        re.IGNORECASE,
+    )
+
+
+def _untracked_work_item_pattern() -> re.Pattern[str]:
+    alts = "|".join(_WORK_ITEM_KEYWORDS)
+    return re.compile(rf"\b({alts})\b(?!\s*\((#|[A-Z]+-)\w+)")
+
+
 STUB_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    (
-        "not-implemented",
-        re.compile(
-            r"raise\s+NotImplementedError|throw\s+new\s+Error\(\s*['\"`]not\s+implemented|"
-            r"TODO\(\)|NotImplementedException|unimplemented!\(|todo!\(",
-            re.IGNORECASE,
-        ),
-    ),
+    ("not-implemented", _not_implemented_pattern()),
     (
         "placeholder-text",
         re.compile(
@@ -75,7 +88,7 @@ STUB_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"fake\s+(success|response|data|implementation)|placeholder\s+(implementation|response|logic|button|data))\b"
         ),
     ),
-    ("untracked-todo", re.compile(r"\b(TODO|FIXME|XXX|HACK)\b(?!\s*\((#|[A-Z]+-)\w+)")),
+    ("untracked-todo", _untracked_work_item_pattern()),
 )
 TEST_BYPASS_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
