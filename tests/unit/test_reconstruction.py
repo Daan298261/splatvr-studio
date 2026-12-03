@@ -95,7 +95,7 @@ def test_reads_native_summary_and_checks_scope(tmp_path: Path) -> None:
     [
         ([], "version 1"),
         ({"schemaVersion": 4}, "version 1"),
-        ({"schemaVersion": 2}, "2 to 32 sources"),
+        ({"schemaVersion": 2}, "2 to 128 sources"),
         ({"schemaVersion": 1, "source": {"type": "images"}}, "local video"),
         ({"schemaVersion": 1, "source": {"type": "video"}}, "relative source path"),
         (
@@ -137,6 +137,21 @@ def test_multi_clip_projects_allow_360_only_for_all_panorama_clips() -> None:
     assert not clips_support_erp([a, Path("b.mov")], [erp, erp])
     assert not clips_support_erp([a], [erp])  # Single clips use supports_erp.
     assert not clips_support_erp([a, b], [erp])  # Missing capture metadata.
+
+
+def test_sources_support_erp_handles_schema3_videos_and_2to1_photo_sets(tmp_path: Path) -> None:
+    from splatvr_studio.reconstruction import sources_support_erp
+
+    erp_vid = {"width": 3840, "height": 1920, "rotationDegrees": 0}
+    erp_photos = {"imageCount": 4, "resolutions": ["3840x1920"]}
+    persp_photos = {"imageCount": 4, "resolutions": ["1920x1080"]}
+    photos_dir = tmp_path / "pano-photos"
+    photos_dir.mkdir()
+    a, b = tmp_path / "a.mp4", tmp_path / "b.mp4"
+    assert sources_support_erp([a, b], [erp_vid, erp_vid])
+    assert sources_support_erp([a, photos_dir], [erp_vid, erp_photos])
+    assert not sources_support_erp([a, photos_dir], [erp_vid, persp_photos])
+    assert not sources_support_erp([], [])
     validate_clip_projection(2, "perspective")
     validate_clip_projection(2, "equirectangular")
     validate_clip_projection(1, "auto")

@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 import struct
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -15,6 +16,8 @@ Vector = tuple[float, float, float]
 _SINGLE_FOCAL = {"SIMPLE_PINHOLE", "SIMPLE_RADIAL", "RADIAL"}
 _DUAL_FOCAL = {"PINHOLE", "OPENCV", "FULL_OPENCV"}
 _SPARSE_ROW = struct.Struct("<3f3B")
+_COLMAP_CLIP_PREFIX = re.compile(r"^b[0-9a-f]{32}_s(\d{4})_")
+_LINGBOT_CLIP_PREFIX = re.compile(r"^c(\d{3})_")
 
 
 def _records(path: Path) -> Iterator[list[str]]:
@@ -115,6 +118,33 @@ def colmap_camera_centers(model: Path) -> list[Vector]:
     return [center for _, center in ordered]
 
 
+def colmap_clip_camera_centers(
+    model: Path, clip_names: Sequence[str] | None = None
+) -> list[tuple[int, str, list[Vector]]]:
+    """Group COLMAP camera centers by OOOSplat multi-clip prefix ``b<hex32>_sNNNN_``."""
+    frames = _records(model / "images.txt")
+    grouped: dict[int, list[tuple[str, Vector]]] = {}
+    for pose, _ in zip(frames, frames, strict=True):
+        if len(pose) < 10:
+            continue
+        match = _COLMAP_CLIP_PREFIX.match(pose[9])
+        if not match:
+            continue
+        clip_idx = int(match.group(1))
+        center, _, _ = _axes(pose[1:8])
+        grouped.setdefault(clip_idx, []).append((pose[9], center))
+    result: list[tuple[int, str, list[Vector]]] = []
+    for clip_idx in sorted(grouped):
+        entries = sorted(grouped[clip_idx], key=lambda item: item[0])
+        label = (
+            clip_names[clip_idx]
+            if clip_names is not None and 0 <= clip_idx < len(clip_names)
+            else f"Clip {clip_idx + 1}"
+        )
+        result.append((clip_idx, label, [center for _, center in entries]))
+    return result
+
+
 def colmap_points_rgb(model: Path) -> list[tuple[float, float, float, int, int, int]]:
     """Return COLMAP points3D.txt XYZ/RGB transformed into viewer world coordinates."""
     points: list[tuple[float, float, float, int, int, int]] = []
@@ -177,6 +207,61 @@ def lingbot_camera_centers(dataset: Path) -> list[Vector]:
         center, _, _ = _lingbot_axes(frame["transform_matrix"])
         centers.append(center)
     return centers
+
+
+def lingbot_clip_camera_centers(
+    dataset: Path, clip_names: Sequence[str] | None = None
+) -> list[tuple[int, str, list[Vector]]]:
+    """Group LingBot-Map camera centers by ``clipRanges`` or ``cNNN_`` frame prefix."""
+    document, frames = _load_lingbot_transforms(dataset)
+    centers: list[tuple[str, Vector]] = []
+    for frame in frames:
+        if not isinstance(frame, dict) or "transform_matrix" not in frame:
+            continue
+        center, _, _ = _lingbot_axes(frame["transform_matrix"])
+        name = Path(str(frame.get("file_path", ""))).name
+        centers.append((name, center))
+
+    ranges = document.get("clipRanges")
+    if isinstance(ranges, list) and len(ranges) > 1:
+        tracks: list[tuple[int, str, list[Vector]]] = []
+        for idx, row in enumerate(ranges):
+            if not isinstance(row, dict):
+                continue
+            start = int(row.get("start", 0))
+            count = int(row.get("count", 0))
+            clip_idx = int(row.get("clipIndex", idx))
+            label = str(
+                row.get("clip")
+                or (
+                    clip_names[clip_idx]
+                    if clip_names is not None and 0 <= clip_idx < len(clip_names)
+                    else f"Clip {clip_idx + 1}"
+                )
+            )
+            seg = [center for _, center in centers[start : start + count]]
+            if seg:
+                tracks.append((clip_idx, label, seg))
+        if len(tracks) > 1:
+            return tracks
+
+    grouped: dict[int, list[Vector]] = {}
+    for name, center in centers:
+        match = _LINGBOT_CLIP_PREFIX.match(name)
+        if not match:
+            continue
+        grouped.setdefault(int(match.group(1)), []).append(center)
+    if len(grouped) <= 1:
+        return []
+    result: list[tuple[int, str, list[Vector]]] = []
+    for clip_idx in sorted(grouped):
+        label = (
+            clip_names[clip_idx]
+            if clip_names is not None and 0 <= clip_idx < len(clip_names)
+            else f"Clip {clip_idx + 1}"
+        )
+        result.append((clip_idx, label, grouped[clip_idx]))
+    return result
 
 
 def _read_ply_viewer_xyz(path: Path) -> list[Vector]:

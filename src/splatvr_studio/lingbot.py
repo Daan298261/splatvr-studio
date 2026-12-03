@@ -146,8 +146,8 @@ def check_request(sources: Sequence[tuple[Path, str]], projection: str, fps: flo
             "LingBot-Map supports perspective video and photos only (ADR 0003); use OOOSplat"
             " for 360° panoramas."
         )
-    if len(sources) != 1:
-        raise ValueError("LingBot-Map reconstructs one video or photo set at a time.")
+    if not sources:
+        raise ValueError("LingBot-Map needs at least one video or photo set.")
     if not math.isfinite(fps) or not 0.1 <= fps <= 30:
         raise ValueError("Choose a frame sampling rate from 0.1 to 30 FPS.")
 
@@ -402,6 +402,150 @@ def stage_frames(
     return names
 
 
+def stage_sources_frames(
+    sources: Sequence[tuple[Path, str]],
+    frames: Path,
+    fps: float,
+    ffmpeg: Path,
+    step: Callable[[list[str]], None],
+    *,
+    ffprobe: Path | None = None,
+    quality: str = "balanced",
+    max_total_frames: int | None = None,
+) -> tuple[list[str], list[dict[str, object]]]:
+    """Stage frames for one or more videos/photo sets within LingBot-Map's MAX_FRAMES cap.
+
+    Single-source projects keep the existing ``%06d`` layout. Multi-source projects
+    proportionally allocate the frame budget (capped at ``MAX_FRAMES``) across clips
+    and prefix frame filenames with ``c{clip_index:03d}_{frame_index:06d}.{ext}`` so
+    downstream minimap builders can render color-coded per-clip trajectories.
+    """
+    if len(sources) == 1:
+        source = local_path(sources[0][0])
+        names = stage_frames(source, frames, fps, ffmpeg, step)
+        return names, [{"clip": source.name, "clipIndex": 0, "start": 0, "count": len(names)}]
+
+    from .frame_budget import (
+        ClipSpec,
+        allocate_frame_budget,
+        parse_frame_rate,
+        quality_frame_budget,
+    )
+    from .media import probe_video
+
+    frames.mkdir(parents=True)
+    budget_cap = min(
+        max_total_frames if max_total_frames is not None else quality_frame_budget(quality),
+        MAX_FRAMES,
+    )
+    resolved_sources = [local_path(src) for src, _ in sources]
+    photo_sets: dict[int, list[Path]] = {}
+    video_specs: list[ClipSpec] = []
+    probe_exe = str(ffprobe) if ffprobe is not None and ffprobe.is_file() else None
+    for idx, src in enumerate(resolved_sources):
+        if src.is_dir():
+            photo_sets[idx] = sorted(
+                path
+                for path in src.iterdir()
+                if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES
+            )
+        else:
+            duration_s, src_fps = 10.0, 30.0
+            try:
+                meta = probe_video(src, executable=probe_exe)
+                if meta.duration is not None and meta.duration > 0:
+                    duration_s = meta.duration
+                src_fps = parse_frame_rate(meta.frame_rate, default=30.0)
+            except (OSError, ValueError):
+                pass
+            video_specs.append(
+                ClipSpec(index=idx, name=src.name, duration_s=duration_s, fps=src_fps)
+            )
+
+    total_photos = sum(len(items) for items in photo_sets.values())
+    # Cap photo sets if combined with videos they would leave <4 frames per video.
+    max_photos_allowed = max(0, budget_cap - len(video_specs) * 4) if video_specs else budget_cap
+    if total_photos > max_photos_allowed and total_photos > 0:
+        scale = max_photos_allowed / total_photos
+        for idx, items in list(photo_sets.items()):
+            keep = max(2, round(len(items) * scale))
+            if len(items) > keep:
+                stride = (len(items) - 1) / (keep - 1)
+                photo_sets[idx] = [items[round(i * stride)] for i in range(keep)]
+        total_photos = sum(len(items) for items in photo_sets.values())
+
+    plan = allocate_frame_budget(
+        video_specs,
+        quality=quality,
+        max_total_frames=budget_cap,
+        existing_photo_frames=total_photos,
+    )
+    alloc_by_idx = {item.index: item for item in plan.allocations}
+
+    staged_names: list[str] = []
+    clip_ranges: list[dict[str, object]] = []
+    staging_root = frames.parent / ".clip-frames"
+    staging_root.mkdir(parents=True, exist_ok=True)
+    try:
+        for idx, src in enumerate(resolved_sources):
+            start = len(staged_names)
+            if src.is_dir():
+                selected = photo_sets.get(idx, [])
+                for frame_idx, image in enumerate(selected, 1):
+                    out_name = f"c{idx:03d}_{frame_idx:06d}{image.suffix.lower()}"
+                    shutil.copyfile(image, frames / out_name)
+                    staged_names.append(out_name)
+            else:
+                clip_dir = staging_root / f"c{idx:03d}"
+                clip_dir.mkdir(parents=True, exist_ok=True)
+                alloc = alloc_by_idx[idx]
+                step(frame_command(ffmpeg, src, clip_dir, alloc.target_fps))
+                extracted = sorted(p for p in clip_dir.iterdir() if p.is_file())
+                # Trim gently if ffmpeg produced 1-2 extra boundary frames over target.
+                if len(extracted) > alloc.target_frames + 2 and alloc.target_frames >= 2:
+                    stride = (len(extracted) - 1) / (alloc.target_frames - 1)
+                    extracted = [extracted[round(i * stride)] for i in range(alloc.target_frames)]
+                for frame_idx, frame_path in enumerate(extracted, 1):
+                    out_name = f"c{idx:03d}_{frame_idx:06d}{frame_path.suffix.lower()}"
+                    shutil.move(str(frame_path), str(frames / out_name))
+                    staged_names.append(out_name)
+            clip_ranges.append(
+                {
+                    "clip": src.name,
+                    "clipIndex": idx,
+                    "start": start,
+                    "count": len(staged_names) - start,
+                }
+            )
+    finally:
+        shutil.rmtree(staging_root, ignore_errors=True)
+
+    # Final hard guard against exceeding MAX_FRAMES due to rounding across many clips.
+    if len(staged_names) > MAX_FRAMES:
+        stride = (len(staged_names) - 1) / (MAX_FRAMES - 1)
+        keep_indices = {round(i * stride) for i in range(MAX_FRAMES)}
+        kept: list[str] = []
+        for idx_name, name in enumerate(staged_names):
+            if idx_name in keep_indices:
+                kept.append(name)
+            else:
+                (frames / name).unlink(missing_ok=True)
+        staged_names = kept
+        # Recompute clip_ranges from remaining prefixed filenames.
+        recomputed: list[dict[str, object]] = []
+        cursor = 0
+        for row in clip_ranges:
+            prefix = f"c{int(str(row['clipIndex'])):03d}_"
+            cnt = sum(1 for n in staged_names if n.startswith(prefix))
+            recomputed.append({**row, "start": cursor, "count": cnt})
+            cursor += cnt
+        clip_ranges = recomputed
+
+    if len(staged_names) < 2:
+        raise ValueError("LingBot-Map needs at least two frames; raise the sampling rate.")
+    return staged_names, clip_ranges
+
+
 def _link_or_copy(source: Path, target: Path) -> None:
     try:
         os.link(source, target)
@@ -498,12 +642,26 @@ def run(
     if warning:
         with log.open("a", encoding="utf-8") as stream:
             stream.write(f"Preflight warning: {warning}\n")
-    source = local_path(sources[0][0])
     note(2, "ExtractingFrames", "Extracting frames for LingBot-Map")
-    names = stage_frames(source, work / "frames", fps, tools["ffmpeg"], step)
+    names, clip_ranges = stage_sources_frames(
+        sources,
+        work / "frames",
+        fps,
+        tools["ffmpeg"],
+        step,
+        ffprobe=tools.get("ffprobe"),
+        quality=quality,
+    )
     note(15, "Reconstructing", f"LingBot-Map is estimating {len(names)} camera poses")
     step(infer_command(inst, scripts / "lingbot_infer.py", package, work / "frames", dataset))
     summary = json.loads((work / "lingbot.json").read_text("utf-8"))
+    if len(sources) > 1:
+        transforms_path = dataset / "transforms.json"
+        if transforms_path.is_file():
+            doc = json.loads(transforms_path.read_text("utf-8"))
+            if isinstance(doc, dict):
+                doc["clipRanges"] = clip_ranges
+                transforms_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
     available_vram = vram_mib_probe()
     note(35, "TrainingSplats", "Training Gaussian splats with Brush from LingBot-Map poses")
     step(brush_command(tools["brush"], dataset, staged, quality, available_vram_mib=available_vram))
@@ -535,20 +693,21 @@ def run(
         if python.name.lower() == "pythonw.exe":
             python = python.with_name("python.exe")
         preview_path = staged / "preview.html"
-        step(
-            [
-                str(python),
-                "-B",
-                str(scripts / "build-poc-preview.py"),
-                str(preview_upstream),
-                str(staged / "scene.ply"),
-                str(dataset),
-                str(preview_path),
-                "--lingbot-dataset",
-                "--splat-count",
-                str(scene_info.vertices),
-            ]
-        )
+        preview_cmd = [
+            str(python),
+            "-B",
+            str(scripts / "build-poc-preview.py"),
+            str(preview_upstream),
+            str(staged / "scene.ply"),
+            str(dataset),
+            str(preview_path),
+            "--lingbot-dataset",
+            "--splat-count",
+            str(scene_info.vertices),
+        ]
+        if len(sources) > 1:
+            preview_cmd.extend(f"--clip-name={local_path(src).name}" for src, _ in sources)
+        step(preview_cmd)
         exports["preview"] = {
             "path": preview_path.name,
             "format": "offline-html",
@@ -558,7 +717,16 @@ def run(
         "schemaVersion": 1,
         "backend": "lingbot-map",
         "completedAt": datetime.now(UTC).isoformat(),
-        "sourceSha256": sources[0][1],
+        **(
+            {"sourceSha256": sources[0][1]}
+            if len(sources) == 1
+            else {
+                "sources": [
+                    {"clip": local_path(src).name, "sha256": digest} for src, digest in sources
+                ],
+                "clipRanges": clip_ranges,
+            }
+        ),
         "requestedOutputs": "both",
         "quality": quality,
         "projection": projection,

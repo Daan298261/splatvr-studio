@@ -174,3 +174,80 @@ def test_desktop_summary_mentions_photos_left_out(
     assert sets == 1
     assert "2 photos in 1 set(s)" in detail
     assert "1 photo(s) left out" in detail
+
+
+def test_folder_scan_natural_sort_ignores_non_media_and_handles_mixed_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 4: folder scanning discovers videos + photos, natural-sorts, and ignores junk files."""
+    from splatvr_studio.media import VideoMetadata
+    from splatvr_studio.sources import MAX_SETS, scan_folder
+
+    assert MAX_SETS == 128
+    root = tmp_path / "site-capture"
+    root.mkdir()
+    (root / "clip10.mp4").write_bytes(b"video-10")
+    (root / "clip2.mp4").write_bytes(b"video-02")
+    (root / "clip1.mp4").write_bytes(b"video-01")
+    (root / "notes.txt").write_text("field notes", encoding="utf-8")
+    (root / ".DS_Store").write_bytes(b"junk")
+    (root / "Thumbs.db").write_bytes(b"junk")
+    sub = root / "photo set"
+    png(sub / "img10.png", 16, 8, seed=10)
+    png(sub / "img2.png", 16, 8, seed=2)
+    (sub / "readme.md").write_text("ignore", encoding="utf-8")
+
+    scan = scan_folder(root, recursive=True)
+    assert [p.name for p in scan.videos] == ["clip1.mp4", "clip2.mp4", "clip10.mp4"]
+    assert [p.name for p in scan.images] == ["img2.png", "img10.png"]
+    assert sorted(p.name for p in scan.ignored) == [
+        ".DS_Store",
+        "Thumbs.db",
+        "notes.txt",
+        "readme.md",
+    ]
+
+    def fake_probe(path: Path, executable: str | None = None) -> VideoMetadata:
+        return VideoMetadata(3840, 1920, "h264", 15.0, "30/1", 0, "ffprobe-stub")
+
+    monkeypatch.setattr("splatvr_studio.sources.probe_video", fake_probe)
+    # Duplicate video inside folder is cleanly skipped in schema 3 without failing import
+    (root / "clip1_copy.mp4").write_bytes(b"video-01")
+    created = import_sources([root], tmp_path / "proj", recursive=True)
+    manifest = json.loads(created.read_text("utf-8"))
+    assert manifest["schemaVersion"] == 3
+    assert [s["type"] for s in manifest["sources"]] == ["video", "video", "video", "images"]
+    assert [Path(s["relativePath"]).name for s in manifest["sources"][:3]] == [
+        "clip1.mp4",
+        "clip2.mp4",
+        "clip10.mp4",
+    ]
+    assert manifest["skippedDuplicates"] == [{"name": "clip1_copy.mp4", "duplicateOf": "clip1.mp4"}]
+    assert len(project_sources(tmp_path / "proj")) == 4
+
+
+def test_schema3_multi_video_360_folder_enables_erp_in_desktop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 4 regression: schema 3 folder of 2:1 360° videos must enable 360° ERP mode."""
+    import importlib
+
+    from splatvr_studio.media import VideoMetadata
+
+    folder = tmp_path / "erp-folder"
+    folder.mkdir()
+    (folder / "a.mp4").write_bytes(b"erp-a")
+    (folder / "b.mp4").write_bytes(b"erp-b")
+
+    monkeypatch.setattr(
+        "splatvr_studio.sources.probe_video",
+        lambda path, executable=None: VideoMetadata(3840, 1920, "h264", 15.0, "30/1", 0, "stub"),
+    )
+    import_sources([folder], tmp_path / "erp-proj", recursive=True)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    desktop = importlib.import_module("desktop")
+    _, _, detail, erp, count = desktop.CaseWorkspace.read_project(tmp_path / "erp-proj")
+    assert erp is True
+    assert count == 2
+    assert "2 video(s)" in detail
+    assert "all 2:1 panoramas" in detail

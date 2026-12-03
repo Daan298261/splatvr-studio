@@ -21,10 +21,29 @@ from pathlib import Path
 
 from .local_files import local_path
 from .ply import validate_ply_header
-from .preview_camera import colmap_camera_centers, colmap_points_rgb, lingbot_camera_centers
+from .preview_camera import (
+    colmap_camera_centers,
+    colmap_clip_camera_centers,
+    colmap_points_rgb,
+    lingbot_camera_centers,
+    lingbot_clip_camera_centers,
+)
 
 DEFAULT_MAP_SIZE = 180
 MAX_CAMERA_PATH = 200
+# High-contrast, colorblind-friendly trajectory palette for dark minimap cards.
+CLIP_TRAJECTORY_PALETTE: tuple[str, ...] = (
+    "#5ea2ff",
+    "#34d399",
+    "#fbbf24",
+    "#f472b6",
+    "#a78bfa",
+    "#38bdf8",
+    "#fb923c",
+    "#e879f9",
+    "#2dd4bf",
+    "#f87171",
+)
 _SPARSE_ROW = struct.Struct("<3f3B")
 _MIN_SPAN = 1e-3
 _BOUNDS_PAD_RATIO = 0.10
@@ -71,25 +90,35 @@ def _square_bounds(
 ) -> tuple[float, float, float, float]:
     xs = sorted(point[0] for point in points)
     zs = sorted(point[2] for point in points)
+    cam_xs = sorted(camera[0] for camera in cameras)
+    cam_zs = sorted(camera[2] for camera in cameras)
+    if len(cam_xs) >= 20:
+        trim = max(1, round(0.02 * (len(cam_xs) - 1)))
+        cam_min_x, cam_max_x = cam_xs[trim], cam_xs[-1 - trim]
+        cam_min_z, cam_max_z = cam_zs[trim], cam_zs[-1 - trim]
+    elif cam_xs:
+        cam_min_x, cam_max_x = cam_xs[0], cam_xs[-1]
+        cam_min_z, cam_max_z = cam_zs[0], cam_zs[-1]
+    else:
+        cam_min_x = cam_max_x = cam_min_z = cam_max_z = 0.0
+
     if len(xs) >= 20:
         min_x, max_x = _quantile(xs, 0.02), _quantile(xs, 0.98)
         min_z, max_z = _quantile(zs, 0.02), _quantile(zs, 0.98)
     elif xs:
         min_x, max_x = xs[0], xs[-1]
         min_z, max_z = zs[0], zs[-1]
-    elif cameras:
-        cam_xs = [camera[0] for camera in cameras]
-        cam_zs = [camera[2] for camera in cameras]
-        min_x, max_x = min(cam_xs), max(cam_xs)
-        min_z, max_z = min(cam_zs), max(cam_zs)
+    elif cam_xs:
+        min_x, max_x = cam_min_x, cam_max_x
+        min_z, max_z = cam_min_z, cam_max_z
     else:
         raise ValueError("Minimap requires at least one finite point or camera position.")
 
-    for cx, _, cz in cameras:
-        min_x = min(min_x, cx)
-        max_x = max(max_x, cx)
-        min_z = min(min_z, cz)
-        max_z = max(max_z, cz)
+    if cam_xs:
+        min_x = min(min_x, cam_min_x)
+        max_x = max(max_x, cam_max_x)
+        min_z = min(min_z, cam_min_z)
+        max_z = max(max_z, cam_max_z)
 
     span = max(max_x - min_x, max_z - min_z, _MIN_SPAN)
     padded_span = span * (1.0 + 2.0 * _BOUNDS_PAD_RATIO)
@@ -100,15 +129,30 @@ def _square_bounds(
 
 
 def _downsample_path(
-    cameras: Sequence[tuple[float, float, float]], limit: int = MAX_CAMERA_PATH
+    cameras: Sequence[tuple[float, float, float]],
+    limit: int = MAX_CAMERA_PATH,
+    *,
+    bounds: tuple[float, float, float, float] | None = None,
 ) -> list[list[float]]:
     if not cameras:
         return []
-    if len(cameras) <= limit:
-        selected = cameras
+    filtered = cameras
+    if bounds is not None and len(cameras) >= 20:
+        min_x, max_x, min_z, max_z = bounds
+        margin = max(max_x - min_x, max_z - min_z, _MIN_SPAN) * 0.5
+        inliers = [
+            cam
+            for cam in cameras
+            if (min_x - margin) <= cam[0] <= (max_x + margin)
+            and (min_z - margin) <= cam[2] <= (max_z + margin)
+        ]
+        if inliers:
+            filtered = inliers
+    if len(filtered) <= limit:
+        selected = filtered
     else:
-        step = (len(cameras) - 1) / (limit - 1)
-        selected = [cameras[round(index * step)] for index in range(limit)]
+        step = (len(filtered) - 1) / (limit - 1)
+        selected = [filtered[round(index * step)] for index in range(limit)]
     return [[round(camera[0], 4), round(camera[2], 4)] for camera in selected]
 
 
@@ -216,6 +260,8 @@ def _build_minimap(
     source: str,
     label: str,
     size: int = DEFAULT_MAP_SIZE,
+    clip_trajectories: Sequence[tuple[int, str, Sequence[tuple[float, float, float]]]]
+    | None = None,
 ) -> dict[str, object]:
     if not 64 <= size <= 512:
         raise ValueError("Minimap size must be between 64 and 512 pixels.")
@@ -235,7 +281,7 @@ def _build_minimap(
     png_bytes = _rasterize_top_down(point_list, bounds, size, splat_radius=splat_radius)
     encoded = base64.b64encode(png_bytes).decode("ascii")
     min_x, max_x, min_z, max_z = bounds
-    return {
+    payload: dict[str, object] = {
         "schemaVersion": 1,
         "source": source,
         "label": label,
@@ -248,10 +294,33 @@ def _build_minimap(
             "maxZ": round(max_z, 6),
         },
         "imageDataUrl": f"data:image/png;base64,{encoded}",
-        "cameraPath": _downsample_path(camera_list),
+        "cameraPath": _downsample_path(camera_list, bounds=bounds),
         "pointCount": len(point_list),
         "cameraCount": len(camera_list),
     }
+    if clip_trajectories and len(clip_trajectories) > 1:
+        per_clip_limit = max(24, MAX_CAMERA_PATH // max(1, len(clip_trajectories)))
+        tracks: list[dict[str, object]] = []
+        for idx, (clip_index, clip_label, clip_cameras) in enumerate(clip_trajectories):
+            valid_cams = [
+                cam
+                for cam in clip_cameras
+                if math.isfinite(cam[0]) and math.isfinite(cam[1]) and math.isfinite(cam[2])
+            ]
+            if not valid_cams:
+                continue
+            tracks.append(
+                {
+                    "clipIndex": clip_index,
+                    "label": clip_label,
+                    "color": CLIP_TRAJECTORY_PALETTE[idx % len(CLIP_TRAJECTORY_PALETTE)],
+                    "cameraCount": len(valid_cams),
+                    "path": _downsample_path(valid_cams, limit=per_clip_limit, bounds=bounds),
+                }
+            )
+        if len(tracks) > 1:
+            payload["clipTrajectories"] = tracks
+    return payload
 
 
 def _resolve_lingbot_points(dataset: Path) -> Path:
@@ -272,31 +341,49 @@ def _resolve_lingbot_points(dataset: Path) -> Path:
     return points_path
 
 
-def minimap_from_lingbot(dataset: Path, *, size: int = DEFAULT_MAP_SIZE) -> dict[str, object]:
+def minimap_from_lingbot(
+    dataset: Path,
+    *,
+    size: int = DEFAULT_MAP_SIZE,
+    clip_names: Sequence[str] | None = None,
+) -> dict[str, object]:
     """Build a top-down minimap payload from a LingBot-Map dataset."""
     dataset = local_path(dataset)
     points_path = _resolve_lingbot_points(dataset)
     points = _read_sparse_ply_viewer_points(points_path)
     transforms_path = local_path(dataset / "transforms.json")
     cameras = lingbot_camera_centers(dataset) if transforms_path.is_file() else []
+    tracks = (
+        lingbot_clip_camera_centers(dataset, clip_names=clip_names)
+        if transforms_path.is_file()
+        else []
+    )
     return _build_minimap(
         points,
         cameras,
         source="lingbot-map",
         label="LingBot-Map",
         size=size,
+        clip_trajectories=tracks,
     )
 
 
-def minimap_from_colmap(model: Path, *, size: int = DEFAULT_MAP_SIZE) -> dict[str, object]:
+def minimap_from_colmap(
+    model: Path,
+    *,
+    size: int = DEFAULT_MAP_SIZE,
+    clip_names: Sequence[str] | None = None,
+) -> dict[str, object]:
     """Build a top-down minimap payload from a COLMAP text model (points3D.txt + images.txt)."""
     model = local_path(model)
     points = colmap_points_rgb(model)
     cameras = colmap_camera_centers(model)
+    tracks = colmap_clip_camera_centers(model, clip_names=clip_names)
     return _build_minimap(
         points,
         cameras,
         source="colmap",
         label="Map",
         size=size,
+        clip_trajectories=tracks,
     )

@@ -71,5 +71,5 @@ def refusal_text(refused: list[Path]) -> str:
     more = f" and {len(refused) - 5} more" if len(refused) > 5 else ""
     return (
         f"These can't be used as sources: {names}{more}. "
-        "Drop MP4 or MOV videos, JPG or PNG photos, or folders of photos."
+        "Drop MP4 or MOV videos, JPG or PNG photos, or folders of videos and photos."
     )

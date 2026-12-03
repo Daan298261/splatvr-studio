@@ -399,7 +399,7 @@ def test_dropped_files_start_a_new_project_and_unsupported_files_are_named(
     try:
         app = desktop.CaseWorkspace(root, upstream=str(tmp_path))
         assert app.drop_enabled, "tkdnd did not load"
-        assert "drop videos, photos or photo folders" in app.drop_hint.get()
+        assert "drop videos, photos or folders" in app.drop_hint.get()
         assert app.view == "start"
         # Exactly what tkdnd runs on a drop: the bound script with %D as a Tcl list.
         command = root.bind("<<Drop>>").split()[0]

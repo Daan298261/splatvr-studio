@@ -34,6 +34,14 @@ from splatvr_studio.checkpoints import (
     utc_now,
     write_json_atomic,
 )
+from splatvr_studio.frame_budget import (
+    ClipSpec,
+    FrameBudgetPlan,
+    ImageOrder,
+    allocate_frame_budget,
+    build_ooosplat_input_manifest,
+    parse_frame_rate,
+)
 from splatvr_studio.local_files import local_path
 from splatvr_studio.media import probe_video
 from splatvr_studio.native_process import (
@@ -228,14 +236,27 @@ def stage_sources(
     sources: list[tuple[Path, str]], work: Path, ffprobe: Path, projection: str
 ) -> list[str]:
     """Snapshot imported sources into the durable work root, reusing verified hardlinks/copies."""
+    staged, _, _ = stage_sources_with_specs(sources, work, ffprobe, projection)
+    return staged
+
+
+def stage_sources_with_specs(
+    sources: list[tuple[Path, str]], work: Path, ffprobe: Path, projection: str
+) -> tuple[list[str], list[ClipSpec], int]:
+    """Snapshot imported sources and return ``(staged_paths, video_specs, photo_count)``."""
     folder = work / "sources"
     folder.mkdir(parents=True, exist_ok=True)
-    staged = []
+    staged: list[str] = []
+    specs: list[ClipSpec] = []
+    photo_count = 0
     for index, (source, digest) in enumerate(sources, 1):
         if source.is_dir():
-            staged.append(str(stage_image_set(source, folder / f"{index:04d}-{source.name}")))
+            staged_dir = stage_image_set(source, folder / f"{index:04d}-{source.name}")
+            staged.append(str(staged_dir))
+            images = sorted(p for p in staged_dir.iterdir() if p.is_file())
+            photo_count += len(images)
             if projection == "equirectangular":
-                for image in sorted(Path(staged[-1]).iterdir()):
+                for image in images:
                     width, height = image_size(image)
                     if width != 2 * height:
                         raise ValueError(
@@ -250,8 +271,22 @@ def stage_sources(
         metadata = probe_video(target, executable=str(ffprobe))
         if projection == "equirectangular":
             validate_erp_video(target, metadata)
+        if metadata is not None:
+            specs.append(
+                ClipSpec(
+                    index=index - 1,
+                    name=source.name,
+                    duration_s=metadata.duration if metadata.duration is not None else 10.0,
+                    fps=parse_frame_rate(metadata.frame_rate),
+                    width=metadata.width,
+                    height=metadata.height,
+                    rotation=metadata.rotation,
+                )
+            )
+        else:
+            specs.append(ClipSpec(index=index - 1, name=source.name, duration_s=10.0, fps=30.0))
         staged.append(str(target))
-    return staged
+    return staged, specs, photo_count
 
 
 def stage_image_set(source: Path, target: Path) -> Path:
@@ -304,7 +339,9 @@ def reconstruct(
     control: RunControl | None = None,
     resume: bool = False,
     idle_limit_s: float = DEFAULT_IDLE_LIMIT_S,
-    image_order: str = "auto",
+    image_order: ImageOrder = "auto",
+    auto_budget: bool = True,
+    max_total_frames: int | None = None,
 ) -> Path:
     project, upstream = local_path(project), local_path(upstream)
     sources = project_sources(project)
@@ -329,7 +366,12 @@ def reconstruct(
             str(saved["requestedOutputs"]),
             bool(saved["preview"]),
         )
-        image_order = str(saved.get("imageOrder", "auto"))
+        saved_order = str(saved.get("imageOrder", "auto"))
+        if saved_order in {"auto", "sequential", "exhaustive"}:
+            image_order = saved_order  # type: ignore[assignment]
+        auto_budget = bool(saved.get("autoBudget", True))
+        saved_max = saved.get("maxTotalFrames")
+        max_total_frames = int(saved_max) if isinstance(saved_max, int) else None
         resumed_from = check.attempt
     if not math.isfinite(fps) or not 0.1 <= fps <= 30:
         raise ValueError("Choose a frame sampling rate from 0.1 to 30 FPS.")
@@ -338,16 +380,18 @@ def reconstruct(
     validate_clip_projection(len(sources), projection)
     if preview and not local_path(upstream / ".cache/html-viewer/runtime.js").is_file():
         raise FileNotFoundError("Build the offline viewer with npm run build:html-viewer.")
-    settings = {
+    if image_order not in {"auto", "sequential", "exhaustive"}:
+        raise ValueError("Choose photo order auto, sequential or exhaustive.")
+    settings: dict[str, object] = {
         "samplingFps": fps,
         "quality": quality,
         "projection": projection,
         "requestedOutputs": outputs,
         "preview": preview,
         "imageOrder": image_order,
+        "autoBudget": auto_budget,
+        **({"maxTotalFrames": max_total_frames} if max_total_frames is not None else {}),
     }
-    if image_order not in {"auto", "sequential", "exhaustive"}:
-        raise ValueError("Choose photo order auto, sequential or exhaustive.")
     jobs = local_path(project / "runs")
     job = local_path(jobs / uuid4().hex[:12])
     job.mkdir(parents=True)
@@ -395,9 +439,12 @@ def reconstruct(
         save_attempt(project, attempt)
 
     supervision: SupervisionReport | None = None
+    budget_plan: FrameBudgetPlan | None = None
     try:
         native.mkdir(parents=True, exist_ok=True)
-        staged_sources = stage_sources(sources, work, ffprobe, projection)
+        staged_sources, clip_specs, photo_count = stage_sources_with_specs(
+            sources, work, ffprobe, projection
+        )
         scratch = work / "tmp"
         scratch.mkdir(exist_ok=True)
         native_env = {**os.environ, "TMP": str(scratch), "TEMP": str(scratch)}
@@ -411,6 +458,37 @@ def reconstruct(
                 str(native),
                 "--task-id",
                 str(resumed_from["nativeTaskId"]),
+            ]
+        elif len(sources) > 1 and clip_specs and (auto_budget or max_total_frames is not None):
+            budget_plan = allocate_frame_budget(
+                clip_specs,
+                quality=quality,
+                max_total_frames=max_total_frames,
+                existing_photo_frames=photo_count,
+            )
+            manifest_doc = build_ooosplat_input_manifest(
+                [Path(p) for p in staged_sources],
+                budget_plan,
+                projection=projection,
+                image_order=image_order,
+            )
+            manifest_path = work / "input-manifest.json"
+            write_json_atomic(manifest_path, manifest_doc)
+            with log.open("a", encoding="utf-8") as stream:
+                stream.write(f"Frame budget: {budget_plan.summary()}\n")
+            command = [
+                str(cli),
+                "--engine-dir",
+                str(engines),
+                "generate",
+                "--projects-root",
+                str(native),
+                "--quality",
+                quality,
+                "--video-projection",
+                projection,
+                "--input-manifest",
+                str(manifest_path),
             ]
         else:
             command = [
@@ -522,6 +600,30 @@ def reconstruct(
                 "quality": quality,
                 "projection": projection,
                 "samplingFps": fps,
+                **(
+                    {
+                        "frameBudget": {
+                            "totalBudget": budget_plan.total_budget,
+                            "videoBudget": budget_plan.video_budget,
+                            "photoFrames": budget_plan.photo_frames,
+                            "plannedVideoFrames": budget_plan.total_video_frames,
+                            "summary": budget_plan.summary(),
+                            "clips": [
+                                {
+                                    "clip": item.name,
+                                    "durationSeconds": round(item.duration_s, 3),
+                                    "sourceFps": round(item.source_fps, 4),
+                                    "targetFrames": item.target_frames,
+                                    "targetFps": item.target_fps,
+                                    "frameRemovalFps": item.frame_removal_fps,
+                                }
+                                for item in budget_plan.allocations
+                            ],
+                        }
+                    }
+                    if budget_plan is not None
+                    else {}
+                ),
                 "nativeDurationMs": result.duration_ms,
                 "executionPlan": {
                     "gaussianTraining": "skipped" if result.splats == 0 else "completed",
@@ -630,8 +732,29 @@ def watch_requests(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=Path, help="Directory created by splatvr-studio import")
+    parser.add_argument(
+        "--input-folder",
+        type=Path,
+        help=("Import an entire folder of videos and/or photos into PROJECT before reconstructing"),
+    )
+    parser.add_argument(
+        "--recursive",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="When using --input-folder, scan sub-folders recursively (default: true)",
+    )
     parser.add_argument("--upstream", type=Path, help="Verified local OOOSplat checkout")
     parser.add_argument("--fps", default=3.0, type=float)
+    parser.add_argument(
+        "--fixed-fps",
+        action="store_true",
+        help="Disable proportional cross-clip frame budgeting and sample every clip at --fps",
+    )
+    parser.add_argument(
+        "--max-total-frames",
+        type=int,
+        help="Override the total video+photo frame budget for multi-source projects",
+    )
     parser.add_argument("--quality", choices=("fast", "balanced", "high"), default="fast")
     parser.add_argument("--outputs", choices=("both", "cloud", "splat"), default="both")
     parser.add_argument(
@@ -680,6 +803,20 @@ def main() -> int:
         return 0
     if args.upstream is None:
         parser.error("--upstream is required to run a reconstruction")
+    if args.input_folder is not None:
+        from splatvr_studio.sources import import_collection
+
+        try:
+            tools = engine_tools(local_path(args.upstream))
+            import_collection(
+                [args.input_folder],
+                args.project,
+                recursive=args.recursive,
+                executable=str(tools["ffprobe"]),
+            )
+        except (OSError, ValueError) as error:
+            sys.stderr.write(f"{error}\n")
+            return 1
     control, done = RunControl(), threading.Event()
     with contextlib.suppress(OSError):
         clear_requests(args.project)
@@ -696,6 +833,8 @@ def main() -> int:
             resume=args.resume,
             idle_limit_s=args.idle_limit,
             control=control,
+            auto_budget=not args.fixed_fps,
+            max_total_frames=args.max_total_frames,
         )
         sys.stdout.write(f"{result}\n")
     except RunInterrupted as error:

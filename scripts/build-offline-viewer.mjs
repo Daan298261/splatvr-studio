@@ -29,6 +29,13 @@ const configTypeWithMinimap = `const config = JSON.parse(document.getElementById
         bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
         imageDataUrl: string;
         cameraPath?: [number, number][];
+        clipTrajectories?: {
+            clipIndex: number;
+            label: string;
+            color: string;
+            cameraCount?: number;
+            path: [number, number][];
+        }[];
         pointCount?: number;
         cameraCount?: number;
     };
@@ -205,8 +212,14 @@ const navigation = `
             "gap:8px;font-size:11px;line-height:1.2;color:#cbd5e4;letter-spacing:0.01em}" +
             "#minimap-meta .mm-source{font-weight:600;color:#e8edf6}" +
             "#minimap-meta .mm-state{color:#aab6ca;font-variant-numeric:tabular-nums}" +
+            "#minimap-legend{display:flex;flex-wrap:wrap;gap:4px 8px;max-width:168px;" +
+            "font-size:10px;line-height:1.2;color:#cbd5e4;padding-top:2px;" +
+            "border-top:1px solid rgba(170,182,202,0.16)}" +
+            "#minimap-legend .mm-item{display:inline-flex;align-items:center;gap:4px;max-width:78px}" +
+            "#minimap-legend .mm-swatch{width:7px;height:7px;border-radius:50%;flex:none}" +
+            "#minimap-legend .mm-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
             "@media(max-width:600px){#minimap{top:56px;left:12px;padding:4px}" +
-            "#minimap-canvas{width:128px;height:128px}}";
+            "#minimap-canvas{width:128px;height:128px}#minimap-legend{max-width:128px}}";
         document.head.appendChild(minimapStyle);
 
         const minimapEl = document.createElement("div");
@@ -214,6 +227,10 @@ const navigation = `
         minimapEl.setAttribute("role", "region");
         minimapEl.setAttribute("aria-label", \`\${minimapConfig.label} minimap\`);
         minimapEl.dataset.source = minimapConfig.source;
+        const clipTracks = Array.isArray(minimapConfig.clipTrajectories) && minimapConfig.clipTrajectories.length > 1
+            ? minimapConfig.clipTrajectories
+            : null;
+        minimapEl.dataset.clipCount = String(clipTracks ? clipTracks.length : 1);
 
         const mapCanvas = document.createElement("canvas");
         mapCanvas.id = "minimap-canvas";
@@ -226,12 +243,38 @@ const navigation = `
         meta.id = "minimap-meta";
         const sourceTag = document.createElement("span");
         sourceTag.className = "mm-source";
-        sourceTag.textContent = minimapConfig.label;
+        sourceTag.textContent = clipTracks
+            ? \`\${minimapConfig.label} · \${clipTracks.length} clips\`
+            : minimapConfig.label;
         const stateTag = document.createElement("span");
         stateTag.className = "mm-state";
         stateTag.textContent = "Live";
         meta.append(sourceTag, stateTag);
         minimapEl.append(mapCanvas, meta);
+        if (clipTracks) {
+            const legend = document.createElement("div");
+            legend.id = "minimap-legend";
+            const maxVisible = 6;
+            for (const track of clipTracks.slice(0, maxVisible)) {
+                const item = document.createElement("span");
+                item.className = "mm-item";
+                const swatch = document.createElement("span");
+                swatch.className = "mm-swatch";
+                swatch.style.background = track.color;
+                const name = document.createElement("span");
+                name.className = "mm-name";
+                name.textContent = track.label;
+                item.append(swatch, name);
+                legend.append(item);
+            }
+            if (clipTracks.length > maxVisible) {
+                const extra = document.createElement("span");
+                extra.className = "mm-item";
+                extra.textContent = \`+\${clipTracks.length - maxVisible} more\`;
+                legend.append(extra);
+            }
+            minimapEl.append(legend);
+        }
         document.body.appendChild(minimapEl);
 
         const ctx = mapCanvas.getContext("2d");
@@ -289,7 +332,30 @@ const navigation = `
                 ctx.drawImage(mapImg, 0, 0, displaySize, displaySize);
             }
 
-            if (minimapConfig.cameraPath && minimapConfig.cameraPath.length >= 2) {
+            if (clipTracks) {
+                ctx.lineWidth = 1.75;
+                ctx.lineJoin = "round";
+                ctx.lineCap = "round";
+                for (const track of clipTracks) {
+                    if (!track.path || track.path.length === 0) continue;
+                    ctx.strokeStyle = track.color;
+                    ctx.fillStyle = track.color;
+                    if (track.path.length >= 2) {
+                        ctx.beginPath();
+                        track.path.forEach(([cx, cz], idx) => {
+                            const [pu, pv] = toPixel(cx, cz);
+                            if (idx === 0) ctx.moveTo(pu, pv);
+                            else ctx.lineTo(pu, pv);
+                        });
+                        ctx.stroke();
+                    } else {
+                        const [pu, pv] = toPixel(track.path[0][0], track.path[0][1]);
+                        ctx.beginPath();
+                        ctx.arc(pu, pv, 2.2, 0, Math.PI * 2);
+                        ctx.fill();
+                    }
+                }
+            } else if (minimapConfig.cameraPath && minimapConfig.cameraPath.length >= 2) {
                 ctx.strokeStyle = "rgba(104, 150, 255, 0.55)";
                 ctx.lineWidth = 1.5;
                 ctx.lineJoin = "round";

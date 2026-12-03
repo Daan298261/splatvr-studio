@@ -271,3 +271,113 @@ def test_build_poc_preview_embeds_lingbot_minimap_and_honors_no_minimap(tmp_path
     )
     config_no_map = _extract_viewer_config(out_no_map)
     assert "minimap" not in config_no_map
+
+
+def test_minimap_from_colmap_emits_color_coded_clip_trajectories(tmp_path: Path) -> None:
+    model = tmp_path / "colmap"
+    model.mkdir()
+    (model / "cameras.txt").write_text("1 PINHOLE 640 480 500 500 320 240\n", encoding="utf-8")
+    prefix = "b" + "0" * 32
+    (model / "images.txt").write_text(
+        f"1 1 0 0 0 0 0 0 1 {prefix}_s0000_frame_000001.jpg\n\n"
+        f"2 1 0 0 0 1 0 0 1 {prefix}_s0000_frame_000002.jpg\n\n"
+        f"3 1 0 0 0 0 0 1 1 {prefix}_s0001_frame_000001.jpg\n\n"
+        f"4 1 0 0 0 1 0 2 1 {prefix}_s0001_frame_000002.jpg\n\n",
+        encoding="utf-8",
+    )
+    (model / "points3D.txt").write_text("1 0 0 3 200 180 160 0.5\n", encoding="utf-8")
+
+    payload = minimap_from_colmap(model, clip_names=["clip-a.mp4", "clip-b.mp4"])
+    tracks = payload.get("clipTrajectories")
+    assert isinstance(tracks, list) and len(tracks) == 2
+    assert [t["label"] for t in tracks] == ["clip-a.mp4", "clip-b.mp4"]
+    assert tracks[0]["color"] != tracks[1]["color"]
+    assert tracks[0]["cameraCount"] == 2
+    assert tracks[1]["cameraCount"] == 2
+
+
+def test_minimap_from_lingbot_emits_color_coded_clip_trajectories(tmp_path: Path) -> None:
+    dataset = tmp_path / "lb"
+    dataset.mkdir()
+    _write_sparse_ply(dataset / "points.ply", [(0.0, 0.0, 3.0, 200, 150, 100)])
+    eye = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+    moved = [[1, 0, 0, 1], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+    doc = {
+        "ply_file_path": "points.ply",
+        "clipRanges": [
+            {"clip": "north.mp4", "clipIndex": 0, "start": 0, "count": 2},
+            {"clip": "south.mp4", "clipIndex": 1, "start": 2, "count": 2},
+        ],
+        "frames": [
+            {
+                "file_path": "images/c000_000001.jpg",
+                "transform_matrix": eye,
+                "fl_x": 500,
+                "fl_y": 500,
+                "cx": 250,
+                "cy": 250,
+                "w": 500,
+                "h": 500,
+            },
+            {
+                "file_path": "images/c000_000002.jpg",
+                "transform_matrix": moved,
+                "fl_x": 500,
+                "fl_y": 500,
+                "cx": 250,
+                "cy": 250,
+                "w": 500,
+                "h": 500,
+            },
+            {
+                "file_path": "images/c001_000001.jpg",
+                "transform_matrix": eye,
+                "fl_x": 500,
+                "fl_y": 500,
+                "cx": 250,
+                "cy": 250,
+                "w": 500,
+                "h": 500,
+            },
+            {
+                "file_path": "images/c001_000002.jpg",
+                "transform_matrix": moved,
+                "fl_x": 500,
+                "fl_y": 500,
+                "cx": 250,
+                "cy": 250,
+                "w": 500,
+                "h": 500,
+            },
+        ],
+    }
+    (dataset / "transforms.json").write_text(json.dumps(doc), encoding="utf-8")
+    payload = minimap_from_lingbot(dataset)
+    tracks = payload.get("clipTrajectories")
+    assert isinstance(tracks, list) and len(tracks) == 2
+    assert [t["label"] for t in tracks] == ["north.mp4", "south.mp4"]
+    assert tracks[0]["color"] != tracks[1]["color"]
+
+
+def test_minimap_ignores_extreme_outlier_camera_poses(tmp_path: Path) -> None:
+    model = tmp_path / "colmap"
+    model.mkdir()
+    (model / "cameras.txt").write_text("1 PINHOLE 640 480 500 500 320 240\n", encoding="utf-8")
+    lines: list[str] = []
+    for idx in range(1, 26):
+        tx = float(idx) * 0.2
+        lines.append(f"{idx} 1 0 0 0 {-tx} 0 0 1 frame_{idx:04d}.jpg\n\n")
+    # Single wild outlier pose far away from the scene
+    lines.append("26 1 0 0 0 -9000 0 30000 1 frame_0026.jpg\n\n")
+    (model / "images.txt").write_text("".join(lines), encoding="utf-8")
+    (model / "points3D.txt").write_text(
+        "".join(f"{i} {i * 0.1} 0 3 200 180 160 0.5\n" for i in range(1, 30)),
+        encoding="utf-8",
+    )
+    payload = minimap_from_colmap(model)
+    bounds = payload["bounds"]
+    assert isinstance(bounds, dict)
+    span = float(bounds["maxX"]) - float(bounds["minX"])
+    assert span < 50.0
+    path = payload["cameraPath"]
+    assert isinstance(path, list) and len(path) == 25

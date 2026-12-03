@@ -45,6 +45,17 @@ def main() -> None:
         help="Optional LingBot-Map dataset directory for the top-left minimap",
     )
     parser.add_argument(
+        "--minimap-colmap",
+        type=Path,
+        help="Optional COLMAP text model directory (with clip prefixes) for the top-left minimap",
+    )
+    parser.add_argument(
+        "--clip-name",
+        action="append",
+        default=[],
+        help="Ordered source clip names for multi-clip minimap trajectory labels",
+    )
+    parser.add_argument(
         "--no-minimap",
         action="store_true",
         help="Omit the top-left minimap from the generated HTML preview",
@@ -71,8 +82,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.panorama_front and not args.colmap_text:
         parser.error("--panorama-front requires --colmap-text")
-    if args.minimap_lingbot is not None and args.no_minimap:
-        parser.error("--minimap-lingbot cannot be combined with --no-minimap")
+    if (args.minimap_lingbot is not None or args.minimap_colmap is not None) and args.no_minimap:
+        parser.error("--minimap-lingbot/--minimap-colmap cannot be combined with --no-minimap")
     if args.splat_count is not None and args.splat_count <= 0:
         parser.error("--splat-count must be a positive integer")
     upstream, scene, view, output = map(
@@ -92,14 +103,17 @@ def main() -> None:
     else:
         camera = json.loads(view.read_text("utf-8"))
 
+    clip_names = args.clip_name or None
     minimap: dict[str, object] | None = None
     if not args.no_minimap:
         if args.minimap_lingbot is not None:
-            minimap = minimap_from_lingbot(local_path(args.minimap_lingbot))
+            minimap = minimap_from_lingbot(local_path(args.minimap_lingbot), clip_names=clip_names)
+        elif args.minimap_colmap is not None:
+            minimap = minimap_from_colmap(local_path(args.minimap_colmap), clip_names=clip_names)
         elif args.lingbot_dataset:
-            minimap = minimap_from_lingbot(view)
+            minimap = minimap_from_lingbot(view, clip_names=clip_names)
         elif args.colmap_text:
-            minimap = minimap_from_colmap(view)
+            minimap = minimap_from_colmap(view, clip_names=clip_names)
 
     config_payload: dict[str, object] = {
         "locale": "en",

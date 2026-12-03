@@ -51,6 +51,8 @@ try {
       const rect = el.getBoundingClientRect();
       return {
         source: el.dataset.source ?? "",
+        clipCount: Number(el.dataset.clipCount ?? "1"),
+        hasLegend: document.getElementById("minimap-legend") !== null,
         x: Number(el.dataset.userX),
         y: Number(el.dataset.userY),
         z: Number(el.dataset.userZ),
@@ -89,6 +91,9 @@ try {
       return false;
     });
     assert(hasRedDot, "Minimap canvas must render a red user position dot");
+    if (startMap.clipCount > 1) {
+      assert(startMap.hasLegend, "Multi-clip minimap must render color-coded clip legend");
+    }
   }
 
   await page.getByRole("button", { name: "Zoom in", exact: true }).click();
@@ -205,7 +210,9 @@ try {
 
   assert.deepEqual(requests, []);
   assert.deepEqual(errors, []);
-  const mapSummary = startMap ? ` | minimap=${startMap.source}` : "";
+  const mapSummary = startMap
+    ? ` | minimap=${startMap.source}${startMap.clipCount > 1 ? `(${startMap.clipCount} clips)` : ""}`
+    : "";
   console.log(renderer + mapSummary + " | zoom, orbit, pan, WASD/QE, input-guard, minimap and reset passed; no external requests or page errors");
 } finally {
   await browser.close();

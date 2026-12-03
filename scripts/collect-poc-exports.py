@@ -56,6 +56,8 @@ def build_preview(
     panorama: bool,
     splat_count: int | None = None,
     preview_format: str = "auto",
+    minimap_colmap: Path | None = None,
+    clip_names: list[str] | None = None,
 ) -> dict[str, str]:
     text_model = workspace / "camera-model"
     text_model.mkdir()
@@ -76,6 +78,8 @@ def build_preview(
             preview_format,
             *(["--panorama-front"] if panorama else []),
             *(["--splat-count", str(splat_count)] if splat_count is not None else []),
+            *(["--minimap-colmap", str(minimap_colmap)] if minimap_colmap is not None else []),
+            *(f"--clip-name={name}" for name in (clip_names or [])),
         ],
         check=True,
         timeout=300,
@@ -162,6 +166,7 @@ def main() -> None:
             }
         else:
             sparse.unlink()
+        authority_text: Path | None = None
         if len(args.clip_name) > 1:
             authority_text = Path(work) / "authoritative"
             authority_text.mkdir()
@@ -184,6 +189,8 @@ def main() -> None:
                 panorama=panorama,
                 splat_count=gaussian_info.vertices if gaussian_info is not None else None,
                 preview_format=args.preview_format,
+                minimap_colmap=authority_text,
+                clip_names=args.clip_name if len(args.clip_name) > 1 else None,
             )
         (staged / "exports.json").write_text(
             json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8"

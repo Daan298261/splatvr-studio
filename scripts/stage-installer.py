@@ -16,7 +16,8 @@ UPSTREAM_COMMIT = "d6ae37b46d507f67889a8da66070ae7f69556769"
 # splatstudio.exe is the d6ae37b debug CLI rebuilt with these reviewed patches, applied in
 # order (ADR 0004 resume, ADR 0005 optimised parallel ERP conversion, ADR 0007 checkpoints,
 # ADR 0009 Wave 1 processing speed, ADR 0010 Wave 2 panorama training & ERP LUT/JPEG speed,
-# ADR 0011 Wave 3 global_mapper, Caspar/BA tuning, fixed-point ERP LUT, packet ffprobe & hardlinks).
+# ADR 0011 Wave 3 global_mapper, Caspar/BA tuning, fixed-point ERP LUT, packet ffprobe & hardlinks,
+# ADR 0012 Wave 4 multi-input folder cross-clip pair cap, vocab-tree retrieval & collection budget).
 UPSTREAM_PATCHES = {
     "upstream-patches/ooosplat/0001-cli-resume.patch": (
         "6f53c0b5d7eee22a10ef6151019ae9f1926e70eef6342f39b844bce172198c0f"
@@ -36,14 +37,17 @@ UPSTREAM_PATCHES = {
     "upstream-patches/ooosplat/0006-wave3-conversion-speed.patch": (
         "d8d3f550fbfd866dc0f677dc80254c463c9903b2d3ef5a77010d5b74111956e8"
     ),
+    "upstream-patches/ooosplat/0007-wave4-multi-input.patch": (
+        "7c1376ab208eaa6b7344b795b13550cf232707e0a025e7a9cab1ea2845c8d70c"
+    ),
 }
 PINNED = {
     "engines/manifest.json": "6e12d2004af9c075a1f76789a32aea94e2c62c9a2dd54dc08c4eb2e5f81355cd",
     "src-tauri/target/debug/splatstudio.exe": (
-        "676f5df55a589405e5fd33d49e87adae43c746609844fae13b5a3e9a52c6536b"
+        "7b919cee571005c8fec30337e88f50f18a02b36a7ed5b98afd4877c39da945c7"
     ),
     ".cache/html-viewer/runtime.js": (
-        "3954a7e81cc618497c0fe5edb648186a6602173aaab868eaa3eb6ae3e64be411"
+        "dafdf25da97299dc6135c3000c15f64b3f64b250d5f40ebeb989d2af28460b05"
     ),
     "html-viewer/body.html": "e96ef8e249bb904364355a71583be9acd86788f7f91ffd498cb1287f0fb658a6",
     "html-viewer/style.css": "cc6640e96d981e502d3e8047e96d5fa9c2519087637fa9fcf7395bbfab089d74",

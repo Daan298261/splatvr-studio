@@ -152,10 +152,11 @@ def test_status_names_what_is_missing(tmp_path: Path, monkeypatch: pytest.Monkey
 def test_requests_outside_the_validated_scope_are_refused() -> None:
     one = [(Path("a.mp4"), "0" * 64)]
     lingbot.check_request(one, "perspective", 2)
+    lingbot.check_request(one * 3, "perspective", 2)
     with pytest.raises(ValueError, match="360"):
         lingbot.check_request(one, "equirectangular", 2)
-    with pytest.raises(ValueError, match="one video"):
-        lingbot.check_request(one * 2, "perspective", 2)
+    with pytest.raises(ValueError, match="at least one"):
+        lingbot.check_request([], "perspective", 2)
     with pytest.raises(ValueError, match="FPS"):
         lingbot.check_request(one, "perspective", 0)
 
@@ -386,3 +387,40 @@ def test_install_download_resumes_after_a_dropped_connection(
     target = tmp_path / "weights.pt"
     module.download(payload.as_uri(), target, 10_000, digest, "test")
     assert target.read_bytes() == payload.read_bytes() and len(calls) == 2
+
+
+def test_stage_sources_frames_budgets_multiple_clips_with_prefixes(tmp_path: Path) -> None:
+    clip_a = tmp_path / "a.mp4"
+    clip_b = tmp_path / "b.mp4"
+    clip_a.write_bytes(b"a")
+    clip_b.write_bytes(b"b")
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    for i in range(4):
+        (photos / f"img_{i:02d}.jpg").write_bytes(b"jpg")
+
+    commands: list[list[str]] = []
+
+    def fake_step(cmd: list[str]) -> None:
+        commands.append(cmd)
+        out_pattern = Path(cmd[-1])
+        out_pattern.parent.mkdir(parents=True, exist_ok=True)
+        for idx in range(1, 11):
+            (out_pattern.parent / f"{idx:06d}.jpg").write_bytes(b"frame")
+
+    names, ranges = lingbot.stage_sources_frames(
+        [(clip_a, "1" * 64), (clip_b, "2" * 64), (photos, "3" * 64)],
+        tmp_path / "frames",
+        3.0,
+        Path("ffmpeg.exe"),
+        fake_step,
+        quality="fast",
+        max_total_frames=24,
+    )
+    assert len(commands) == 2
+    assert len(names) <= lingbot.MAX_FRAMES
+    assert any(n.startswith("c000_") for n in names)
+    assert any(n.startswith("c001_") for n in names)
+    assert any(n.startswith("c002_") for n in names)
+    assert [row["clip"] for row in ranges] == ["a.mp4", "b.mp4", "photos"]
+    assert sum(int(str(row["count"])) for row in ranges) == len(names)
