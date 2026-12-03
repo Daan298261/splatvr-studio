@@ -20,6 +20,8 @@ from reconstruct import ContinueCheck, RunInterrupted, continue_check, engine_to
 
 from splatvr_studio import dnd, lingbot
 from splatvr_studio.checkpoints import RESUMABLE, attempts, set_aside_work
+from splatvr_studio.frame_budget import ClipSpec, allocate_frame_budget, parse_frame_rate
+from splatvr_studio.masking import DESKTOP_MASK_CHOICES, DESKTOP_VALUES, MaskMode, parse_mask_settings, preview_overlay
 from splatvr_studio.local_files import local_path
 from splatvr_studio.native_process import NativeHung, NativeStopped, RunControl, run_supervised
 from splatvr_studio.progress import (
@@ -31,10 +33,15 @@ from splatvr_studio.progress import (
     tail,
     timing_history_path,
 )
-from splatvr_studio.reconstruction import clips_support_erp, project_sources, supports_erp
+from splatvr_studio.reconstruction import (
+    clips_support_erp,
+    project_sources,
+    sources_support_erp,
+    supports_erp,
+)
 from splatvr_studio.resources import ResourceMonitor, Snapshot
 from splatvr_studio.scene_package import export_package
-from splatvr_studio.sources import import_collection, revise_sources, source_inventory
+from splatvr_studio.sources import import_collection, revise_sources, scan_folder, source_inventory
 from splatvr_studio.workspace import RunSummary, last_run, recent, remember
 
 NAVY = "#062745"
@@ -51,14 +58,20 @@ PROJECTIONS = {
     "Perspective (standard video)": "perspective",
     "360° (stitched ERP)": "equirectangular",
 }
-PRESETS = {"Quick": "fast", "Balanced": "balanced", "Quality": "high"}
+PRESETS = {
+    "Quick": "fast",
+    "Balanced": "balanced",
+    "Quality": "high",
+    "Ultra detail": "ultra",
+}
 # Reconstruction backends; a non-empty reason means the backend can't be chosen yet (ADR 0003).
 # LingBot-Map is optional: available once installed (ADR 0008), otherwise it offers the install.
 LINGBOT = "LingBot-Map (experimental) \u00b7 learned poses + Brush"
 LINGBOT_NOTE = (
     "LingBot-Map (experimental, ADR 0008): learned camera poses and a predicted point cloud,"
-    " then Brush splats. Perspective video or photos, one source. Its poses have no SfM"
-    " evidence, so inspect the scene; OOOSplat stays the reference pipeline."
+    " then Brush splats. Perspective videos and/or photos (proportional frame budget up to 400"
+    " frames). Its poses have no SfM evidence, so inspect the scene; OOOSplat stays the reference"
+    " pipeline."
 )
 LINGBOT_INSTALL = (
     "LingBot-Map is not installed yet. Download it now? This is a one-time download of about"
@@ -166,7 +179,16 @@ class CaseWorkspace:
             pass  # Keep project tools available and show the engine recovery message.
         self.projection = tk.StringVar(value=next(iter(PROJECTIONS)))
         self.erp_available = False
-        self.recursive = tk.BooleanVar(value=False)
+        self.recursive = tk.BooleanVar(value=True)
+        self.auto_budget = tk.BooleanVar(value=True)
+        self.budget_hint = tk.StringVar(value="")
+        self.mask_mode = tk.StringVar(value="Off")
+        self.nadir_angle = tk.StringVar(value="22")
+        self.mask_model = tk.StringVar(value="fast")
+        self.mask_dilation = tk.StringVar(value="16")
+        self.loaded_clip_specs: tuple[ClipSpec, ...] = ()
+        self.loaded_photo_count = 0
+        self.loaded_source_count = 0
         self.projection_hint = tk.StringVar()
         self.preset = tk.StringVar(value="Quick")
         self.fps = tk.StringVar(value="3")
@@ -220,6 +242,8 @@ class CaseWorkspace:
         self.layout()
         self.source.trace_add("write", lambda *_: self.refresh_controls())
         self.destination.trace_add("write", lambda *_: self.refresh_controls())
+        self.preset.trace_add("write", lambda *_: self.update_budget_hint())
+        self.auto_budget.trace_add("write", lambda *_: self.update_budget_hint())
         self.refresh_controls()
         self.show_start()
         self.root.after(250, self.poll)
@@ -236,7 +260,9 @@ class CaseWorkspace:
         self.drop_enabled = dnd.enable(root)
         if self.drop_enabled:
             dnd.register(root, self.on_drop)
-            self.drop_hint.set("Tip: drop videos, photos or photo folders onto this window.")
+            self.drop_hint.set(
+                "Tip: drop videos, photos or folders of videos/photos onto this window."
+            )
 
     def field(
         self, parent: tk.Widget, label: str, value: tk.StringVar, browse: Callable[[], None]
@@ -311,7 +337,9 @@ class CaseWorkspace:
         self.field(form, "Videos (MP4/MOV) or photos (JPEG/PNG)", self.source, self.choose_source)
         folder_row = tk.Frame(form, bg=PAPER)
         folder_row.pack(fill="x", pady=(0, 8))
-        folder_button = ttk.Button(folder_row, text="Add image folder…", command=self.choose_folder)
+        folder_button = ttk.Button(
+            folder_row, text="Add folder (videos & photos)…", command=self.choose_folder
+        )
         folder_button.pack(side="left")
         recursive = ttk.Checkbutton(folder_row, text="Include sub-folders", variable=self.recursive)
         recursive.pack(side="left", padx=(10, 0))
@@ -384,7 +412,49 @@ class CaseWorkspace:
             font=(FONT, 9),
             justify="left",
             wraplength=450,
-        ).pack(anchor="w", pady=(0, 8))
+        ).pack(anchor="w", pady=(0, 4))
+        budget_row = tk.Frame(fields, bg=PAPER)
+        budget_row.pack(fill="x", pady=(0, 6))
+        self.auto_budget_check = ttk.Checkbutton(
+            budget_row,
+            text="Auto cross-clip frame budget",
+            variable=self.auto_budget,
+        )
+        self.auto_budget_check.pack(side="left")
+        self.inputs.append(self.auto_budget_check)
+        tk.Label(
+            budget_row,
+            textvariable=self.budget_hint,
+            bg=PAPER,
+            fg=BLUE,
+            font=(FONT, 9),
+            justify="left",
+            wraplength=340,
+        ).pack(side="left", padx=(10, 0))
+        mask_row = tk.Frame(fields, bg=PAPER)
+        mask_row.pack(fill="x", pady=(0, 6))
+        tk.Label(mask_row, text="Auto-mask people", bg=PAPER, fg=INK, font=(FONT, 10, "bold")).pack(
+            side="left"
+        )
+        self.mask_box = ttk.Combobox(
+            mask_row,
+            textvariable=self.mask_mode,
+            values=DESKTOP_MASK_CHOICES,
+            state="readonly",
+            width=28,
+        )
+        self.mask_box.pack(side="left", padx=(8, 0))
+        self.mask_box.bind("<<ComboboxSelected>>", lambda _: self.refresh_mask_controls())
+        self.nadir_spin = ttk.Spinbox(
+            mask_row, from_=10, to=45, textvariable=self.nadir_angle, width=5, justify="center"
+        )
+        self.nadir_spin.pack(side="left", padx=(12, 0))
+        tk.Label(mask_row, text="nadir °", bg=PAPER, fg=MUTED, font=(FONT, 9)).pack(side="left", padx=(4, 0))
+        self.mask_preview = ttk.Button(
+            mask_row, text="Preview sample mask", command=self.preview_mask_sample
+        )
+        self.mask_preview.pack(side="right")
+        self.inputs.extend((self.mask_box, self.nadir_spin, self.mask_preview))
         export_choices = tk.Frame(fields, bg=PAPER)
         export_choices.pack(fill="x", pady=(0, 8))
         for label, value in (
@@ -655,6 +725,10 @@ class CaseWorkspace:
         self.continue_result = None
         self.continue_problems = ()
         self.metadata.set("Select video clips or photos from the same static scene.")
+        self.loaded_clip_specs = ()
+        self.loaded_photo_count = 0
+        self.loaded_source_count = 0
+        self.budget_hint.set("")
         self.stage.configure(fg=BLUE)
         self.activity.set("Ready")
         self.percent.set(0)
@@ -770,7 +844,9 @@ class CaseWorkspace:
             self.set_pending(tuple(paths))
 
     def choose_folder(self) -> None:
-        path = filedialog.askdirectory(parent=self.root, title="Add a folder of photos")
+        path = filedialog.askdirectory(
+            parent=self.root, title="Add a folder of videos and/or photos"
+        )
         if path:
             keep = self.pending_clips if self.source.get() == self.selection_text else ()
             self.set_pending((*keep, path))
@@ -787,6 +863,91 @@ class CaseWorkspace:
         ]
         self.selection_text = paths[0] if len(paths) == 1 else " + ".join(parts) + " selected"
         self.source.set(self.selection_text)
+        if folders:
+            found_videos = 0
+            found_photos = 0
+            ignored = 0
+            for name in paths:
+                candidate = Path(name)
+                if candidate.is_dir():
+                    with contextlib.suppress(OSError, ValueError):
+                        scan = scan_folder(candidate, recursive=self.recursive.get())
+                        found_videos += len(scan.videos)
+                        found_photos += len(scan.images)
+                        ignored += len(scan.ignored)
+            summary_parts = []
+            if found_videos:
+                summary_parts.append(f"{found_videos} video(s)")
+            if found_photos:
+                summary_parts.append(f"{found_photos} photo(s)")
+            if summary_parts:
+                note = "Folder scan: " + " + ".join(summary_parts) + " ready to import"
+                if ignored:
+                    note += f" ({ignored} non-media file(s) ignored)"
+                self.metadata.set(note + ".")
+
+    def mask_settings_for_ui(self):
+        mode = DESKTOP_VALUES.get(self.mask_mode.get(), MaskMode.OFF.value)
+        return parse_mask_settings(
+            mode=mode,
+            nadir_angle=float(self.nadir_angle.get() or "22"),
+            mask_model=self.mask_model.get(),
+            dilation=int(self.mask_dilation.get() or "16"),
+        )
+
+    def refresh_mask_controls(self) -> None:
+        mode = DESKTOP_VALUES.get(self.mask_mode.get(), MaskMode.OFF.value)
+        needs_nadir = mode in {"filmer-cone", "filmer", "both"} and PROJECTIONS[self.projection.get()] == "equirectangular"
+        state = "normal" if needs_nadir else "disabled"
+        self.nadir_spin.configure(state=state)
+        self.mask_preview.configure(
+            state="normal" if mode != MaskMode.OFF.value else "disabled"
+        )
+
+    def preview_mask_sample(self) -> None:
+        if self.project is None:
+            messagebox.showinfo("Preview sample mask", "Open a project first.", parent=self.root)
+            return
+        try:
+            settings = self.mask_settings_for_ui()
+            if not settings.mode.active:
+                messagebox.showinfo("Preview sample mask", "Choose an auto-mask mode first.", parent=self.root)
+                return
+            sources = project_sources(self.project)
+            sample = next((path for path, _ in sources if path.is_file()), None)
+            if sample is None:
+                for path, _ in sources:
+                    if path.is_dir():
+                        images = sorted(p for p in path.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png"})
+                        sample = images[len(images) // 2] if images else None
+                        break
+            if sample is None:
+                raise ValueError("No still frame or photo is available for a mask preview yet.")
+            projection = PROJECTIONS[self.projection.get()]
+            temp = Path(os.environ.get("TEMP", ".")) / "splatvr-mask-preview.png"
+            preview_overlay(sample, settings, projection, temp)
+            messagebox.showinfo(
+                "Preview sample mask",
+                f"Wrote overlay preview to\n{temp}",
+                parent=self.root,
+            )
+        except (OSError, ValueError, RuntimeError) as error:
+            messagebox.showerror("Preview sample mask", str(error), parent=self.root)
+
+    def update_budget_hint(self) -> None:
+        if self.loaded_source_count <= 1 or not self.loaded_clip_specs:
+            self.budget_hint.set("")
+            return
+        if not self.auto_budget.get():
+            self.budget_hint.set("Using fixed Sample FPS on every clip.")
+            return
+        quality = PRESETS.get(self.preset.get(), "balanced")
+        plan = allocate_frame_budget(
+            self.loaded_clip_specs,
+            quality=quality,
+            existing_photo_frames=self.loaded_photo_count,
+        )
+        self.budget_hint.set(plan.summary())
 
     def choose_destination(self) -> None:
         path = filedialog.asksaveasfilename(
@@ -803,40 +964,72 @@ class CaseWorkspace:
             self.open_project(Path(path))
 
     @staticmethod
+    def _clip_specs_for_project(project: Path) -> tuple[tuple[ClipSpec, ...], int]:
+        project = local_path(project)
+        sources = project_sources(project)
+        manifest = json.loads(local_path(project / "project.json").read_text("utf-8"))
+        captures = manifest.get("captures")
+        if not isinstance(captures, list) or len(captures) != len(sources):
+            return (), 0
+        specs: list[ClipSpec] = []
+        photo_count = 0
+        for idx, ((source, _), capture) in enumerate(zip(sources, captures, strict=True)):
+            if not isinstance(capture, dict):
+                continue
+            if source.is_dir():
+                photo_count += int(capture.get("imageCount") or 0)
+            else:
+                duration = capture.get("durationSeconds")
+                frame_rate = capture.get("frameRate")
+                specs.append(
+                    ClipSpec(
+                        index=idx,
+                        name=source.name,
+                        duration_s=float(duration) if duration is not None else 10.0,
+                        fps=parse_frame_rate(frame_rate),
+                        width=int(capture.get("width") or 0),
+                        height=int(capture.get("height") or 0),
+                        rotation=int(capture.get("rotationDegrees") or 0),
+                    )
+                )
+        return tuple(specs), photo_count
+
+    @staticmethod
     def read_project(project: Path) -> tuple[Path, str, str, bool, int]:
         project = local_path(project)
         sources = project_sources(project)
         manifest = json.loads(local_path(project / "project.json").read_text("utf-8"))
         if manifest.get("schemaVersion") == 3:
             sets = manifest["sources"]
+            captures = list(manifest.get("captures", []))
             photos = sum(len(row.get("images", [])) for row in sets if row["type"] == "images")
             videos = sum(1 for row in sets if row["type"] == "video")
+            image_sets = len(sets) - videos
             sizes = {
                 size
-                for row in manifest["captures"]
+                for row in captures
                 for size in row.get("resolutions", [f"{row.get('width')}x{row.get('height')}"])
             }
-            erp = (
-                len(sets) == 1
-                and videos == 0
-                and all(int(w) == 2 * int(h) for w, h in (s.split("x") for s in sizes))
-            )
+            erp = sources_support_erp([source for source, _ in sources], captures)
             skipped = len(manifest.get("skippedDuplicates", []))
-            detail = f"{photos} photos in {len(sets) - videos} set(s)" + (
-                f" · {videos} video(s)" if videos else ""
-            )
+            parts = []
+            if videos:
+                parts.append(f"{videos} video(s)")
+            if image_sets:
+                parts.append(f"{photos} photos in {image_sets} set(s)")
+            detail = " · ".join(parts) if parts else f"{len(sets)} source(s)"
+            if erp and len(sets) > 1:
+                detail += " · all 2:1 panoramas"
             if skipped:
-                detail += f" · {skipped} duplicate photo(s) skipped"
+                detail += f" · {skipped} duplicate(s) skipped"
             left_out = len(manifest.get("skippedImages", []))
             if left_out:
                 detail += f" · {left_out} photo(s) left out (no other photo at that size)"
             detail += f" · {', '.join(sorted(sizes))}"
             return project, f"{len(sets)} verified source set(s)", detail, erp, len(sets)
         if len(sources) > 1:
-            manifest = json.loads(local_path(project / "project.json").read_text("utf-8"))
-            erp = clips_support_erp(
-                [source for source, _ in sources], list(manifest.get("captures", []))
-            )
+            captures = list(manifest.get("captures", []))
+            erp = clips_support_erp([source for source, _ in sources], captures)
             return (
                 project,
                 f"{len(sources)} verified clips",
@@ -845,7 +1038,7 @@ class CaseWorkspace:
                 len(sources),
             )
         source, _ = sources[0]
-        capture = json.loads(local_path(project / "project.json").read_text("utf-8"))["capture"]
+        capture = manifest["capture"]
         resolution = f"{capture['width']} x {capture['height']}"
         duration = capture["durationSeconds"]
         runtime = "Unknown duration" if duration is None else f"{duration:.1f} s"
@@ -895,7 +1088,8 @@ class CaseWorkspace:
             return
         outputs = "both" if cloud and splats else "cloud" if cloud else "splat"
         if self.backend.get() == LINGBOT:
-            self.run_lingbot(project, upstream, fps, quality, projection)
+            preview = splats and self.preview.get()
+            self.run_lingbot(project, upstream, fps, quality, projection, preview=preview)
             return
         preview = splats and self.preview.get()
         if (
@@ -913,6 +1107,7 @@ class CaseWorkspace:
             return
         self.history_key = history_key(projection, quality)
 
+        auto_budget = self.auto_budget.get()
         self.launch(
             "Preparing reconstruction",
             "Starting the local engine.",
@@ -926,40 +1121,51 @@ class CaseWorkspace:
                 preview=preview,
                 on_log=lambda path: self.events.put(("log", path)),
                 control=control,
+                auto_budget=auto_budget,
+                mask_settings=self.mask_settings_for_ui(),
             ),
         )
 
     def run_lingbot(
-        self, project: Path, upstream: Path, fps: float, quality: str, projection: str
+        self,
+        project: Path,
+        upstream: Path,
+        fps: float,
+        quality: str,
+        projection: str,
+        *,
+        preview: bool = False,
     ) -> None:
         problem = lingbot.status()
         if problem:
             self.backend.set(next(iter(BACKENDS)))
             self.backend_note.set(problem)
             return
-        try:
-            sources = project_sources(project)
-            lingbot.check_request(sources, projection, fps)
-        except (OSError, ValueError) as error:
-            messagebox.showerror("LingBot-Map", str(error), parent=self.root)
-            return
         scripts = Path(__file__).resolve().parent
         package = Path(lingbot.__file__).resolve().parents[1]
-        self.launch(
-            "Preparing LingBot-Map",
-            "Starting the local LingBot-Map backend (offline).",
-            lambda control: lingbot.run(
+
+        def work(control: RunControl) -> Path:
+            sources = project_sources(project)
+            lingbot.check_request(sources, projection, fps)
+            return lingbot.run(
                 project,
                 sources,
                 engine_tools(upstream),
                 fps,
                 quality,
                 projection=projection,
+                preview=preview,
+                upstream=upstream if preview else None,
                 scripts=scripts,
                 package=package,
                 on_log=lambda path: self.events.put(("log", path)),
                 control=control,
-            ),
+            )
+
+        self.launch(
+            "Preparing LingBot-Map",
+            "Verifying sources and starting the local LingBot-Map backend (offline).",
+            work,
         )
 
     def resume(self) -> None:
@@ -1133,13 +1339,20 @@ class CaseWorkspace:
             self.refresh_controls()
             return
         if kind == "project":
-            self.project, source, metadata, self.erp_available, clip_count = value
+            self.project, source, metadata, self.erp_available, clip_count = cast(
+                tuple[Path, str, str, bool, int], value
+            )
+            self.loaded_source_count = clip_count
+            self.loaded_clip_specs, self.loaded_photo_count = (
+                self._clip_specs_for_project(self.project) if clip_count > 1 else ((), 0)
+            )
             self.imported_source = source
             self.pending_clips = ()
             self.source.set(source)
             self.destination.set(str(self.project))
             self.active.set(f"Active project  ·  {self.project.name}")
             self.metadata.set(metadata)
+            self.update_budget_hint()
             # A 2:1 stitched source defaults to 360°: the engine rejects Perspective for
             # confirmed ERP metadata (Preview18 run e3b4c1627657, INPUT_CHANGED).
             self.projection.set(
@@ -1278,6 +1491,7 @@ class CaseWorkspace:
         self.package_button.state(["disabled"] if not self.has_pair or self.busy else ["!disabled"])
         self.preview_button.state(["!disabled"] if self.has_preview else ["disabled"])
         self.alignment_button.state(["!disabled"] if self.clip_alignment else ["disabled"])
+        self.refresh_mask_controls()
 
     def choose_backend(self) -> None:
         if self.backend.get() == LINGBOT:

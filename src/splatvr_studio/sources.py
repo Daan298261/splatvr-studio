@@ -13,6 +13,7 @@ import json
 import re
 import shutil
 import struct
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
@@ -23,15 +24,44 @@ from .media import probe_video
 
 VIDEO_SUFFIXES = frozenset({".mp4", ".mov"})
 IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png"})
-MAX_SETS = 32
+IGNORED_FILENAMES = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
+MAX_SETS = 128
 MAX_IMAGES = 5000
 MIN_SET_IMAGES = 2
 SCHEMA_VERSION = 3
 _SAFE = re.compile(r"[^A-Za-z0-9._ -]+")
+_NATURAL_TOKEN = re.compile(r"(\d+)")
+
+
+@dataclass(frozen=True)
+class FolderScan:
+    """Supported videos, photos and ignored non-media files discovered in a folder."""
+
+    folder: Path
+    videos: tuple[Path, ...]
+    images: tuple[Path, ...]
+    ignored: tuple[Path, ...]
+
+
+def natural_sort_key(text: str) -> tuple[tuple[int, int | str], ...]:
+    """Natural human sort key so clip2.mp4 precedes clip10.mp4."""
+    parts = _NATURAL_TOKEN.split(text.lower())
+    return tuple((1, int(part)) if part.isdigit() else (0, part) for part in parts if part)
+
+
+def is_video(path: Path) -> bool:
+    return path.suffix.lower() in VIDEO_SUFFIXES
 
 
 def is_image(path: Path) -> bool:
     return path.suffix.lower() in IMAGE_SUFFIXES
+
+
+def _is_ignored_file(path: Path, root: Path) -> bool:
+    rel_parts = path.relative_to(root).parts
+    if any(part.startswith(".") for part in rel_parts):
+        return True
+    return path.name.lower() in IGNORED_FILENAMES
 
 
 def image_size(path: Path) -> tuple[int, int]:
@@ -79,16 +109,81 @@ def sha256(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _copy_and_sha256(source: Path, target: Path) -> str:
+    hasher = hashlib.sha256()
+    with source.open("rb") as src, target.open("wb") as dst:
+        while chunk := src.read(1024 * 1024):
+            hasher.update(chunk)
+            dst.write(chunk)
+    return hasher.hexdigest()
+
+
 def set_digest(images: list[dict[str, object]]) -> str:
     """Identity of an image set: its ordered names and content hashes."""
     text = "\n".join(f"{row['name']}\t{row['sha256']}" for row in images)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def folder_videos(folder: Path, *, recursive: bool) -> list[Path]:
+    pattern = folder.rglob("*") if recursive else folder.glob("*")
+    found = [
+        path
+        for path in pattern
+        if path.is_file() and not _is_ignored_file(path, folder) and is_video(path)
+    ]
+    return sorted(found, key=lambda path: natural_sort_key(path.relative_to(folder).as_posix()))
+
+
 def folder_images(folder: Path, *, recursive: bool) -> list[Path]:
     pattern = folder.rglob("*") if recursive else folder.glob("*")
-    found = [path for path in pattern if path.is_file() and is_image(path)]
-    return sorted(found, key=lambda path: path.relative_to(folder).as_posix().lower())
+    found = [
+        path
+        for path in pattern
+        if path.is_file() and not _is_ignored_file(path, folder) and is_image(path)
+    ]
+    return sorted(found, key=lambda path: natural_sort_key(path.relative_to(folder).as_posix()))
+
+
+def scan_folder(folder: Path, *, recursive: bool = True) -> FolderScan:
+    """Discover supported videos, photos and ignored non-media files inside a folder.
+
+    Entries are sorted naturally (so ``clip2.mp4`` precedes ``clip10.mp4``), hidden/OS
+    metadata files (``.DS_Store``, ``Thumbs.db``, dotfiles) and other non-media files
+    (e.g. ``notes.txt``) are collected under ``ignored`` without raising errors.
+    """
+    resolved = local_path(folder)
+    if not resolved.is_dir():
+        raise ValueError(f"Folder does not exist: {folder}")
+    pattern = resolved.rglob("*") if recursive else resolved.glob("*")
+    videos: list[Path] = []
+    images: list[Path] = []
+    ignored: list[Path] = []
+    seen_paths: set[Path] = set()
+    for path in pattern:
+        if not path.is_file():
+            continue
+        key = local_path(path)
+        if key in seen_paths:
+            continue
+        seen_paths.add(key)
+        if _is_ignored_file(path, resolved):
+            ignored.append(key)
+        elif is_video(key):
+            videos.append(key)
+        elif is_image(key):
+            images.append(key)
+        else:
+            ignored.append(key)
+
+    def _sort_key(item: Path) -> tuple[tuple[int, int | str], ...]:
+        return natural_sort_key(item.relative_to(resolved).as_posix())
+
+    return FolderScan(
+        folder=resolved,
+        videos=tuple(sorted(videos, key=_sort_key)),
+        images=tuple(sorted(images, key=_sort_key)),
+        ignored=tuple(sorted(ignored, key=_sort_key)),
+    )
 
 
 def _label(text: str, used: set[str]) -> str:
@@ -102,22 +197,49 @@ def _label(text: str, used: set[str]) -> str:
 
 
 def plan_sets(paths: list[Path], *, recursive: bool) -> list[tuple[str, str, list[Path]]]:
-    """Ordered (kind, label, files) sets; loose photos form one set at their first position."""
+    """Ordered (kind, label, files) sets; loose photos form one set at their first position.
+
+    Dropped or selected folders may contain multiple videos, photos, or both (including
+    subfolders when ``recursive=True``). Non-media files inside folders are safely ignored
+    and duplicate file paths across overlapping folder/file selections are deduplicated.
+    """
     sets: list[tuple[str, str, list[Path]]] = []
     loose: list[Path] = []
     loose_at: int | None = None
     used: set[str] = set()
+    seen_videos: set[Path] = set()
+    seen_images: set[Path] = set()
     for path in paths:
         if path.is_dir():
-            sets.append(
-                ("images", _label(path.name, used), folder_images(path, recursive=recursive))
-            )
-        elif path.is_file() and path.suffix.lower() in VIDEO_SUFFIXES:
-            sets.append(("video", path.name, [path]))
+            scan = scan_folder(path, recursive=recursive)
+            folder_videos_new = [v for v in scan.videos if v not in seen_videos]
+            folder_images_new = [img for img in scan.images if img not in seen_images]
+            for video in folder_videos_new:
+                seen_videos.add(video)
+                sets.append(("video", video.name, [video]))
+            if folder_images_new:
+                if folder_videos_new and len(folder_images_new) < MIN_SET_IMAGES:
+                    # Ignore a lone stray photo (e.g. cover thumbnail) inside a video folder.
+                    pass
+                else:
+                    seen_images.update(folder_images_new)
+                    sets.append(("images", _label(path.name, used), folder_images_new))
+            elif not folder_videos_new and not scan.videos and not scan.images:
+                # Preserve existing single-empty-folder behavior (raises needs 2+ photos
+                # or no supported sources).
+                sets.append(("images", _label(path.name, used), []))
+        elif path.is_file() and is_video(path):
+            resolved = local_path(path)
+            if resolved not in seen_videos:
+                seen_videos.add(resolved)
+                sets.append(("video", path.name, [resolved]))
         elif path.is_file() and is_image(path):
-            if loose_at is None:
-                loose_at = len(sets)
-            loose.append(path)
+            resolved = local_path(path)
+            if resolved not in seen_images:
+                seen_images.add(resolved)
+                if loose_at is None:
+                    loose_at = len(sets)
+                loose.append(resolved)
         else:
             raise ValueError(
                 f"Unsupported or missing source: {path.name}. Use MP4, MOV, JPEG, PNG or a folder."
@@ -140,7 +262,7 @@ def split_by_resolution(
         groups: dict[tuple[int, int], list[Path]] = {}
         for member in members:
             groups.setdefault(image_size(member), []).append(member)
-        if len(groups) == 1:
+        if len(groups) <= 1:
             result.append((kind, label, members))
             continue
         for (width, height), group in sorted(groups.items(), key=lambda row: -len(row[1])):
@@ -181,17 +303,19 @@ def import_sources(
         skipped_other: list[dict[str, str]] = size_skipped
         seen: dict[str, str] = {}
         versions: set[str] = set()
-        for index, (kind, label, members) in enumerate(sets, 1):
-            folder = staged / "source" / f"{index:04d}"
+        for kind, label, members in sets:
+            next_index = len(records) + 1
+            folder = staged / "source" / f"{next_index:04d}"
             if kind == "video":
                 source = members[0]
                 copied = folder / source.name
                 copied.parent.mkdir(parents=True)
-                shutil.copyfile(source, copied)
-                metadata = probe_video(copied, executable=executable)
-                digest = sha256(copied)
+                digest = _copy_and_sha256(source, copied)
                 if digest in seen:
-                    raise ValueError(f"{source.name} has identical bytes to {seen[digest]}.")
+                    shutil.rmtree(folder)
+                    skipped.append({"name": source.name, "duplicateOf": seen[digest]})
+                    continue
+                metadata = probe_video(copied, executable=executable)
                 seen[digest] = source.name
                 records.append(
                     {
@@ -219,20 +343,18 @@ def import_sources(
             names: set[str] = set()
             dims: set[tuple[int, int]] = set()
             for member in members:
-                digest = sha256(member)
-                if digest in seen:
-                    skipped.append({"name": member.name, "duplicateOf": seen[digest]})
-                    continue
                 width, height = image_size(member)
-                dims.add((width, height))
                 name = member.name
                 if name.lower() in names:
                     name = f"{len(images) + 1:05d}_{name}"
-                names.add(name.lower())
                 copied = target / name
-                shutil.copyfile(member, copied)
-                if sha256(copied) != digest:
-                    raise ValueError(f"Copy of {member.name} does not match the original bytes.")
+                digest = _copy_and_sha256(member, copied)
+                if digest in seen:
+                    copied.unlink()
+                    skipped.append({"name": member.name, "duplicateOf": seen[digest]})
+                    continue
+                dims.add((width, height))
+                names.add(name.lower())
                 seen[digest] = f"{label}/{name}"
                 images.append(
                     {

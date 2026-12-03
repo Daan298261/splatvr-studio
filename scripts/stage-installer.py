@@ -14,7 +14,12 @@ from splatvr_studio.reconstruction import file_sha256
 
 UPSTREAM_COMMIT = "d6ae37b46d507f67889a8da66070ae7f69556769"
 # splatstudio.exe is the d6ae37b debug CLI rebuilt with these reviewed patches, applied in
-# order (ADR 0004 resume, ADR 0005 optimised parallel ERP conversion, ADR 0007 checkpoints).
+# order (ADR 0004 resume, ADR 0005 optimised parallel ERP conversion, ADR 0007 checkpoints,
+# ADR 0009 Wave 1 processing speed, ADR 0010 Wave 2 panorama training & ERP LUT/JPEG speed,
+# ADR 0011 Wave 3 global_mapper, Caspar/BA tuning, fixed-point ERP LUT, packet ffprobe & hardlinks,
+# ADR 0012 Wave 4 multi-input folder cross-clip pair cap, vocab-tree retrieval & collection budget,
+# ADR 0013 Wave 5 optional auto-masking with Brush --alpha-mode masked,
+# ADR 0014 Wave 6 detail/sharpness Ultra stack).
 UPSTREAM_PATCHES = {
     "upstream-patches/ooosplat/0001-cli-resume.patch": (
         "6f53c0b5d7eee22a10ef6151019ae9f1926e70eef6342f39b844bce172198c0f"
@@ -25,14 +30,32 @@ UPSTREAM_PATCHES = {
     "upstream-patches/ooosplat/0003-brush-training-checkpoints.patch": (
         "d08366c3f461960be27ebd7d036136042743e20eadc2203748f4089761ce29cd"
     ),
+    "upstream-patches/ooosplat/0004-wave1-processing-speed.patch": (
+        "9989031ead5de9f06f1198d6cd49ed161d2f6848b0357d2f8afff344cc255ae0"
+    ),
+    "upstream-patches/ooosplat/0005-wave2-panorama-erp-speed.patch": (
+        "3d98e58b5425f6d3b4087b1ac4818b7338e50de77fdab077e85cc9057d49187b"
+    ),
+    "upstream-patches/ooosplat/0006-wave3-conversion-speed.patch": (
+        "d8d3f550fbfd866dc0f677dc80254c463c9903b2d3ef5a77010d5b74111956e8"
+    ),
+    "upstream-patches/ooosplat/0007-wave4-multi-input.patch": (
+        "7c1376ab208eaa6b7344b795b13550cf232707e0a025e7a9cab1ea2845c8d70c"
+    ),
+    "upstream-patches/ooosplat/0008-wave5-auto-masking.patch": (
+        "f2fb2399c3aef4ee9c75aadfcdc1b6e1106c3b52c93c99f7f55980fce04a65f2"
+    ),
+    "upstream-patches/ooosplat/0009-wave6-detail-sharpness.patch": (
+        "2f5ad0f9959ac733a7a0b4bfe18e3821980b45fe145cc034137543b82ab3bc30"
+    ),
 }
 PINNED = {
     "engines/manifest.json": "6e12d2004af9c075a1f76789a32aea94e2c62c9a2dd54dc08c4eb2e5f81355cd",
     "src-tauri/target/debug/splatstudio.exe": (
-        "f83884b9e72f4cfd0619fd3ef5c98571a0f5a3c4879da061d48050b3750d914b"
+        "71a820ca154d0e8705ef1803f2c75d72fab892088006482b34b052f64bc59e76"
     ),
     ".cache/html-viewer/runtime.js": (
-        "6c81394cafd491e3196912ec3a1aae90595dfb0eff003e5275716c71ad0c2230"
+        "dafdf25da97299dc6135c3000c15f64b3f64b250d5f40ebeb989d2af28460b05"
     ),
     "html-viewer/body.html": "e96ef8e249bb904364355a71583be9acd86788f7f91ffd498cb1287f0fb658a6",
     "html-viewer/style.css": "cc6640e96d981e502d3e8047e96d5fa9c2519087637fa9fcf7395bbfab089d74",
@@ -58,6 +81,22 @@ TKDND_LICENSE = (
     "licenses/tkdnd-license.terms",
     "86501f2f0b7dc0ade34deef0cfba930286ec28a12c63949c7417ef53f01aae88",
 )
+# Wave 5 filmer-cone masking (ADR 0013): NumPy and Pillow in the bundled CPython so
+# splatvr_studio.masking works without the optional LingBot venv. Provision with:
+#   pip download numpy==2.4.6 pillow==12.3.0 --only-binary=:all: --platform win_amd64
+#   --python-version 311 --no-deps -d .verify/vendor
+MASKING_WHEELS = (
+    (
+        ".verify/vendor/numpy-2.4.6-cp311-cp311-win_amd64.whl",
+        "1e254a00cdf42b1e4d5b3d68d33af63268d41340d8885df2ab6470f2e1500147",
+        "2.4.6",
+    ),
+    (
+        ".verify/vendor/pillow-12.3.0-cp311-cp311-win_amd64.whl",
+        "8e95e1385e4998ae9694eeaa4730ba5457ff61185b3a55e2e7bea0880aef452a",
+        "12.3.0",
+    ),
+)
 APP_SCRIPTS = (
     "desktop.py",
     "reconstruct.py",
@@ -66,6 +105,7 @@ APP_SCRIPTS = (
     # Optional LingBot-Map backend (ADR 0008); its environment and weights install on request.
     "lingbot_install.py",
     "lingbot_infer.py",
+    "auto_mask.py",
 )
 EXCLUDE_DIRS = {"site-packages", "__pycache__", "test", "tests", "ensurepip", "idlelib"}
 
@@ -84,6 +124,64 @@ def copy_tree(source: Path, target: Path) -> None:
             continue
         if local_path(path).is_file():
             copy_file(path, target / relative)
+
+
+def extract_wheel(wheel: Path, site_packages: Path) -> None:
+    with zipfile.ZipFile(wheel) as archive:
+        for name in archive.namelist():
+            if name.endswith("/"):
+                continue
+            normalized = name.replace("\\", "/")
+            if ".." in PurePosixPath(normalized).parts:
+                raise ValueError(f"Unsafe wheel path: {name}")
+            if ".data/" in normalized:
+                _prefix, rest = normalized.split(".data/", 1)
+                section, _, subpath = rest.partition("/")
+                if section not in {"purelib", "platlib"}:
+                    continue
+                target = site_packages / subpath
+            else:
+                target = site_packages / normalized
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(archive.read(name))
+
+
+def copy_wheel_dist_license(wheel: Path, licenses_dir: Path, basename: str) -> None:
+    chosen: str | None = None
+    chosen_depth = 10_000
+    with zipfile.ZipFile(wheel) as archive:
+        for name in archive.namelist():
+            normalized = name.replace("\\", "/")
+            if ".dist-info/licenses/" not in normalized.lower():
+                continue
+            leaf = PurePosixPath(normalized).name
+            if not leaf.upper().startswith("LICENSE"):
+                continue
+            depth = len(PurePosixPath(normalized).parts)
+            if depth < chosen_depth:
+                chosen, chosen_depth = name, depth
+        if chosen:
+            licenses_dir.mkdir(parents=True, exist_ok=True)
+            (licenses_dir / basename).write_bytes(archive.read(chosen))
+
+
+def copy_masking_wheels(repo: Path, runtime: Path, app: Path) -> dict[str, dict[str, str]]:
+    site = runtime / "Lib/site-packages"
+    licences = app / "vendor/licenses"
+    vendor_meta: dict[str, dict[str, str]] = {}
+    for relative, digest, version in MASKING_WHEELS:
+        wheel = local_path(repo / relative)
+        if not wheel.is_file() or file_sha256(wheel) != digest:
+            raise ValueError("Provision the pinned masking wheels (see MASKING_WHEELS).")
+        extract_wheel(wheel, site)
+        dist_name = PurePosixPath(relative).name.split("-", 1)[0]
+        copy_wheel_dist_license(
+            wheel,
+            licences,
+            f"{dist_name}-{version}-LICENSE.txt",
+        )
+        vendor_meta[dist_name] = {"version": version, "wheelSha256": digest}
+    return vendor_meta
 
 
 def copy_tkdnd(repo: Path, app: Path) -> None:
@@ -144,11 +242,13 @@ def stage(upstream: Path, destination: Path, viewer_runtime: Path) -> None:
         for folder in ("Lib", "DLLs", "tcl"):
             copy_tree(python / folder, runtime / folder)
         (runtime / "python311._pth").write_text(
-            ".\nLib\nDLLs\n../app\n../app/scripts\n", encoding="ascii"
+            ".\nLib\nLib/site-packages\nDLLs\n../app\n../app/scripts\n",
+            encoding="ascii",
         )
         copy_tree(repo / "src/splatvr_studio", app / "splatvr_studio")
         for script in APP_SCRIPTS:
             copy_file(repo / "scripts" / script, app / "scripts" / script)
+        masking_vendor = copy_masking_wheels(repo, runtime, app)
         copy_tkdnd(repo, app)
         for filename, digest in PINNED.items():
             source = (
@@ -182,7 +282,10 @@ def stage(upstream: Path, destination: Path, viewer_runtime: Path) -> None:
             "upstreamCommit": UPSTREAM_COMMIT,
             "upstreamPatches": sorted(UPSTREAM_PATCHES),
             "python": "3.11.9",
-            "vendor": {"tkinterdnd2": {"version": "0.7.0", "wheelSha256": DND_WHEEL[1]}},
+            "vendor": {
+                "tkinterdnd2": {"version": "0.7.0", "wheelSha256": DND_WHEEL[1]},
+                **masking_vendor,
+            },
             "files": {
                 path.relative_to(payload).as_posix(): file_sha256(path)
                 for path in sorted(payload.rglob("*"))

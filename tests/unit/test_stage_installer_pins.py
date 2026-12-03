@@ -50,6 +50,25 @@ def test_drag_and_drop_licence_is_pinned() -> None:
     assert "Georgios Petasis" in text and "license" in text.lower()
 
 
+def test_masking_wheels_are_staged_into_site_packages(tmp_path: Path) -> None:
+    spec = importlib.util.spec_from_file_location(
+        "stage_installer_masking", REPO / "scripts/stage-installer.py"
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if not all((REPO / entry[0]).is_file() for entry in module.MASKING_WHEELS):
+        pytest.skip("masking wheels not provisioned (docs/INSTALLER.md)")
+    runtime = tmp_path / "runtime"
+    app = tmp_path / "app"
+    module.copy_masking_wheels(REPO, runtime, app)
+    site = runtime / "Lib/site-packages"
+    assert (site / "numpy").is_dir() and (site / "PIL").is_dir()
+    licences = app / "vendor/licenses"
+    assert (licences / "numpy-2.4.6-LICENSE.txt").is_file()
+    assert (licences / "pillow-12.3.0-LICENSE.txt").is_file()
+
+
 def test_tkdnd_is_staged_from_the_pinned_wheel(tmp_path: Path) -> None:
     spec = importlib.util.spec_from_file_location(
         "stage_installer_dnd", REPO / "scripts/stage-installer.py"

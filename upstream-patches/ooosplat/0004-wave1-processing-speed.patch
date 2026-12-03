@@ -1,0 +1,360 @@
+diff --git a/src-tauri/src/engines/brush.rs b/src-tauri/src/engines/brush.rs
+index d7a0508..2e78c18 100644
+--- a/src-tauri/src/engines/brush.rs
++++ b/src-tauri/src/engines/brush.rs
+@@ -205,7 +205,7 @@ impl BrushGpuLaunchPolicy {
+                 .device
+                 .as_ref()
+                 .filter(|device| &device.name == expected)
+-                .and_then(|_| acceleration.usable_gpu_total_memory_mb())
++                .and_then(|_| acceleration.usable_gpu_training_memory_mb())
+         })
+     }
+ 
+@@ -355,7 +355,9 @@ fn train_args(
+             densification.growth_stop_iter.to_string().into(),
+         ]);
+     }
+-    if dataset.join("manifest.json").is_file() && dataset.join("signature.json").is_file() {
++    if dataset.join("inputs-dataset.json").is_file()
++        || (dataset.join("manifest.json").is_file() && dataset.join("signature.json").is_file())
++    {
+         args.extend(["--max-scene-batch-cache-size".into(), "2GiB".into()]);
+     }
+     args.extend([
+@@ -805,6 +807,7 @@ mod tests {
+                 driver_version: "560.81".into(),
+                 compute_capability: "8.6".into(),
+                 total_memory_mb: Some(6_144),
++                free_memory_mb: None,
+             }),
+             requirements: AccelerationRequirements {
+                 minimum_driver_version: "528.33".into(),
+@@ -1137,6 +1140,26 @@ mod tests {
+         assert!(balanced
+             .windows(2)
+             .any(|pair| pair == ["--max-splats", "1000000"]));
++
++        let inputs_dataset = tempfile::tempdir().unwrap();
++        std::fs::write(inputs_dataset.path().join("inputs-dataset.json"), b"[]").unwrap();
++        let cached = args_as_strings(train_args(
++            inputs_dataset.path(),
++            Path::new("output"),
++            resolve_brush_training_preset(Quality::Fast, true, Some(8_192), 1_200, 0).preset,
++        ));
++        assert!(cached
++            .windows(2)
++            .any(|pair| pair == ["--max-scene-batch-cache-size", "2GiB"]));
++
++        let mut free_status = acceleration(ColmapBackend::Gpu, 1, Some(0));
++        free_status.device.as_mut().unwrap().total_memory_mb = Some(16_303);
++        free_status.device.as_mut().unwrap().free_memory_mb = Some(10_240);
++        let policy = BrushGpuLaunchPolicy::from_acceleration(&free_status);
++        assert_eq!(
++            policy.known_training_memory_mb(&free_status),
++            Some(10_240 - crate::engines::health::TRAINING_VRAM_HEADROOM_MB)
++        );
+     }
+ 
+     #[test]
+diff --git a/src-tauri/src/engines/colmap.rs b/src-tauri/src/engines/colmap.rs
+index b5bc548..177eea1 100644
+--- a/src-tauri/src/engines/colmap.rs
++++ b/src-tauri/src/engines/colmap.rs
+@@ -1262,6 +1262,9 @@ fn incremental_feature_extraction_args(
+     args
+ }
+ 
++pub const GPU_EXHAUSTIVE_FRAME_THRESHOLD: usize = 100;
++pub const LOOP_DETECTION_MAX_NUM_FEATURES: &str = "1024";
++
+ fn sequential_matching_args(
+     database: &Path,
+     gpu_index: Option<u32>,
+@@ -1288,6 +1291,8 @@ fn sequential_matching_args(
+             "10".into(),
+             "--SequentialMatching.loop_detection_num_images".into(),
+             "50".into(),
++            "--SequentialMatching.loop_detection_max_num_features".into(),
++            LOOP_DETECTION_MAX_NUM_FEATURES.into(),
+             "--SequentialMatching.vocab_tree_path".into(),
+             path.into(),
+         ]);
+@@ -2055,6 +2060,8 @@ async fn retrieve_restricted_pairs(
+         new_list.into(),
+         "--num_images".into(),
+         candidates.to_string().into(),
++        "--max_num_features".into(),
++        LOOP_DETECTION_MAX_NUM_FEATURES.into(),
+     ];
+     append_sequential_loop_retrieval_options(&mut args, sequential_loop);
+     run_colmap(executable, args, directory, log, manager, Some(collector)).await?;
+@@ -3175,9 +3182,17 @@ mod tests {
+                             value("--SequentialMatching.loop_detection_num_images"),
+                             Some("50")
+                         );
++                        assert_eq!(
++                            value("--SequentialMatching.loop_detection_max_num_features"),
++                            Some(LOOP_DETECTION_MAX_NUM_FEATURES)
++                        );
+                     } else {
+                         assert_eq!(value("--SequentialMatching.vocab_tree_path"), None);
+                         assert_eq!(value("--SequentialMatching.loop_detection_period"), None);
++                        assert_eq!(
++                            value("--SequentialMatching.loop_detection_max_num_features"),
++                            None
++                        );
+                     }
+                 }
+             }
+diff --git a/src-tauri/src/engines/gpu_selection.rs b/src-tauri/src/engines/gpu_selection.rs
+index af7b3f2..912002b 100644
+--- a/src-tauri/src/engines/gpu_selection.rs
++++ b/src-tauri/src/engines/gpu_selection.rs
+@@ -238,6 +238,11 @@ pub async fn resolve(
+             driver_version: selected.driver.clone().unwrap_or_default(),
+             compute_capability: selected.compute_capability.clone().unwrap_or_default(),
+             total_memory_mb: selected.total_memory_mb,
++            free_memory_mb: automatic
++                .device
++                .as_ref()
++                .filter(|device| device.index == index)
++                .and_then(|device| device.free_memory_mb),
+         }),
+         requirements: automatic.requirements,
+         detected_nvidia_device_count: automatic.detected_nvidia_device_count,
+@@ -643,6 +648,7 @@ mod tests {
+             driver_version: "600".into(),
+             compute_capability: "9.0".into(),
+             total_memory_mb: Some(8192),
++            free_memory_mb: None,
+         };
+         let identities = vec![
+             LocalGpuIdentity {
+diff --git a/src-tauri/src/engines/health.rs b/src-tauri/src/engines/health.rs
+index 7ee52d9..3e8ecf2 100644
+--- a/src-tauri/src/engines/health.rs
++++ b/src-tauri/src/engines/health.rs
+@@ -78,6 +78,8 @@ pub struct GpuDeviceInfo {
+     pub compute_capability: String,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub total_memory_mb: Option<u64>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub free_memory_mb: Option<u64>,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+@@ -100,6 +102,8 @@ pub struct ColmapAccelerationStatus {
+     pub detected_nvidia_device_count: usize,
+ }
+ 
++pub const TRAINING_VRAM_HEADROOM_MB: u64 = 2048;
++
+ impl ColmapAccelerationStatus {
+     pub const fn use_gpu(&self) -> bool {
+         matches!(self.backend, ColmapBackend::Gpu)
+@@ -118,6 +122,24 @@ impl ColmapAccelerationStatus {
+             .flatten()
+     }
+ 
++    pub fn usable_gpu_free_memory_mb(&self) -> Option<u64> {
++        self.use_gpu()
++            .then(|| {
++                self.device
++                    .as_ref()
++                    .and_then(|device| device.free_memory_mb)
++            })
++            .flatten()
++    }
++
++    /// Effective VRAM budget for Brush splat sizing: uses free VRAM minus
++    /// WDDM/runtime headroom when available, falling back to total VRAM.
++    pub fn usable_gpu_training_memory_mb(&self) -> Option<u64> {
++        self.usable_gpu_free_memory_mb()
++            .map(|free| free.saturating_sub(TRAINING_VRAM_HEADROOM_MB))
++            .or_else(|| self.usable_gpu_total_memory_mb())
++    }
++
+     /// Planning may keep using a recent, successful session probe while a
+     /// background refresh is temporarily unavailable. Task execution never
+     /// calls this fallback path and always performs a fresh probe.
+@@ -1162,7 +1184,9 @@ async fn probe_gpu_devices() -> std::result::Result<Vec<GpuDeviceInfo>, ProbeErr
+     let run = manager.run(ProcessSpec {
+         executable: candidate.clone(),
+         args: vec![
+-            OsString::from("--query-gpu=index,name,driver_version,compute_cap,memory.total"),
++            OsString::from(
++                "--query-gpu=index,name,driver_version,compute_cap,memory.total,memory.free",
++            ),
+             OsString::from("--format=csv,noheader,nounits"),
+         ],
+         working_directory: None,
+@@ -1274,13 +1298,28 @@ fn parse_nvidia_smi_csv(output: &str) -> std::result::Result<Vec<GpuDeviceInfo>,
+         let index = fields[0]
+             .parse::<u32>()
+             .map_err(|_| ProbeError::InvalidOutput)?;
+-        devices.push(GpuDeviceInfo {
+-            index,
+-            name: fields[1..fields.len() - 3].join(", "),
+-            driver_version: fields[fields.len() - 3].to_string(),
+-            compute_capability: fields[fields.len() - 2].to_string(),
+-            total_memory_mb: fields[fields.len() - 1].parse().ok(),
+-        });
++        let has_free = fields.len() >= 6
++            && fields[fields.len() - 3].contains('.')
++            && !fields[fields.len() - 2].contains('.');
++        if has_free {
++            devices.push(GpuDeviceInfo {
++                index,
++                name: fields[1..fields.len() - 4].join(", "),
++                driver_version: fields[fields.len() - 4].to_string(),
++                compute_capability: fields[fields.len() - 3].to_string(),
++                total_memory_mb: fields[fields.len() - 2].parse().ok(),
++                free_memory_mb: fields[fields.len() - 1].parse().ok(),
++            });
++        } else {
++            devices.push(GpuDeviceInfo {
++                index,
++                name: fields[1..fields.len() - 3].join(", "),
++                driver_version: fields[fields.len() - 3].to_string(),
++                compute_capability: fields[fields.len() - 2].to_string(),
++                total_memory_mb: fields[fields.len() - 1].parse().ok(),
++                free_memory_mb: None,
++            });
++        }
+     }
+     if devices.is_empty() {
+         Err(ProbeError::NoGpu)
+@@ -1418,6 +1457,7 @@ mod tests {
+             driver_version: driver.into(),
+             compute_capability: compute.into(),
+             total_memory_mb: Some(8_192),
++            free_memory_mb: None,
+         }
+     }
+ 
+@@ -1431,6 +1471,38 @@ mod tests {
+         assert_eq!(devices[0].name, "NVIDIA GeForce RTX 3060 Ti");
+         assert_eq!(devices[1].compute_capability, "8.9");
+         assert_eq!(devices[0].total_memory_mb, Some(8_192));
++        assert_eq!(devices[0].free_memory_mb, None);
++
++        let with_free = parse_nvidia_smi_csv(
++            "0, NVIDIA GeForce RTX 5070 Ti, 610.88, 12.0, 16303, 13118\n\
++             1, NVIDIA RTX, Special, 610.88, 9.0, 24576, 4096\n",
++        )
++        .unwrap();
++        assert_eq!(with_free[0].total_memory_mb, Some(16_303));
++        assert_eq!(with_free[0].free_memory_mb, Some(13_118));
++        assert_eq!(with_free[1].name, "NVIDIA RTX, Special");
++        assert_eq!(with_free[1].total_memory_mb, Some(24_576));
++        assert_eq!(with_free[1].free_memory_mb, Some(4_096));
++    }
++
++    #[test]
++    fn usable_gpu_training_memory_applies_free_vram_headroom_and_total_fallback() {
++        let mut status = choose_acceleration(
++            vec![GpuDeviceInfo {
++                free_memory_mb: Some(13_118),
++                ..device(0, "610.88", "12.0")
++            }],
++            requirements(),
++        );
++        assert_eq!(status.usable_gpu_free_memory_mb(), Some(13_118));
++        assert_eq!(
++            status.usable_gpu_training_memory_mb(),
++            Some(13_118 - TRAINING_VRAM_HEADROOM_MB)
++        );
++        status.device.as_mut().unwrap().free_memory_mb = Some(1_024);
++        assert_eq!(status.usable_gpu_training_memory_mb(), Some(0));
++        status.device.as_mut().unwrap().free_memory_mb = None;
++        assert_eq!(status.usable_gpu_training_memory_mb(), Some(8_192));
+     }
+ 
+     #[test]
+diff --git a/src-tauri/src/pipeline/inputs_runner.rs b/src-tauri/src/pipeline/inputs_runner.rs
+index 1c5053b..bd87a5e 100644
+--- a/src-tauri/src/pipeline/inputs_runner.rs
++++ b/src-tauri/src/pipeline/inputs_runner.rs
+@@ -2054,12 +2054,13 @@ impl PipelineRunner {
+                         )
+                         .await?;
+                         let saved_resolved = state.brush_training.resolved;
++                        let training_memory = acceleration.usable_gpu_training_memory_mb();
+                         let mut resolved = if let Some(saved) = saved_resolved {
+                             saved
+                         } else if dataset.has_erp {
+                             policy.panorama_training(
+                                 metadata.quality,
+-                                memory,
++                                training_memory,
+                                 dataset.max_edge,
+                                 report.points_3d,
+                                 initial,
+@@ -2897,7 +2898,22 @@ impl PipelineRunner {
+                 None,
+                 ObserverMode::Matching,
+             ));
++            let total_images: usize = c.sources.iter().map(|source| source.names.len()).sum();
+             return match strategy {
++                crate::project::ImageMatchingStrategy::Sequential
++                    if accel.gpu_index().is_some()
++                        && total_images <= colmap::GPU_EXHAUSTIVE_FRAME_THRESHOLD =>
++                {
++                    colmap::match_exhaustive(
++                        &self.engines.colmap,
++                        &db,
++                        paths.logs.join("colmap.log"),
++                        &self.process_manager,
++                        observer,
++                        accel.gpu_index(),
++                    )
++                    .await
++                }
+                 crate::project::ImageMatchingStrategy::Sequential => {
+                     colmap::match_sequential(
+                         &self.engines.colmap,
+diff --git a/src-tauri/src/pipeline/runner.rs b/src-tauri/src/pipeline/runner.rs
+index 7397e78..33df66d 100644
+--- a/src-tauri/src/pipeline/runner.rs
++++ b/src-tauri/src/pipeline/runner.rs
+@@ -4832,7 +4832,10 @@ impl PipelineRunner {
+                 Some(prepared.extracted_frames),
+                 ObserverMode::Matching,
+             ));
+-            if !sequential_matching {
++            let use_exhaustive = !sequential_matching
++                || (gpu_index.is_some()
++                    && prepared.extracted_frames <= colmap::GPU_EXHAUSTIVE_FRAME_THRESHOLD as u64);
++            if use_exhaustive {
+                 colmap::match_exhaustive(
+                     &self.engines.colmap,
+                     &database,
+diff --git a/src-tauri/src/testing/engine.rs b/src-tauri/src/testing/engine.rs
+index 331089d..0afafdb 100644
+--- a/src-tauri/src/testing/engine.rs
++++ b/src-tauri/src/testing/engine.rs
+@@ -111,9 +111,9 @@ fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<
+         ("colmap", "mapper" | "pose_prior_mapper") => "--database_path --image_path --input_path --output_path --Mapper.ba_global_backend --Mapper.ba_local_backend --Mapper.ba_global_gpu_index --Mapper.ba_refine_focal_length --Mapper.ba_refine_principal_point --Mapper.ba_refine_extra_params --Mapper.constant_camera_list_path --Mapper.fix_existing_frames --Mapper.image_list_path --Mapper.init_image_id1 --Mapper.init_max_forward_motion --Mapper.init_min_tri_angle --Mapper.multiple_models --Mapper.random_seed --Mapper.tri_ignore_two_view_tracks",
+         ("colmap", "matches_importer") => "--database_path --match_list_path --match_type --FeatureMatching.gpu_index --FeatureMatching.use_gpu",
+         ("colmap", "exhaustive_matcher") => "--database_path --FeatureMatching.gpu_index --FeatureMatching.use_gpu",
+-        ("colmap", "sequential_matcher") => "--database_path --FeatureMatching.gpu_index --FeatureMatching.use_gpu --SequentialMatching.loop_detection --SequentialMatching.loop_detection_num_images --SequentialMatching.loop_detection_period --SequentialMatching.overlap --SequentialMatching.vocab_tree_path",
++        ("colmap", "sequential_matcher") => "--database_path --FeatureMatching.gpu_index --FeatureMatching.use_gpu --SequentialMatching.loop_detection --SequentialMatching.loop_detection_max_num_features --SequentialMatching.loop_detection_num_images --SequentialMatching.loop_detection_period --SequentialMatching.overlap --SequentialMatching.vocab_tree_path",
+         ("colmap", "vocab_tree_matcher") => "--database_path --FeatureMatching.gpu_index --FeatureMatching.use_gpu --VocabTreeMatching.vocab_tree_path --VocabTreeMatching.num_images",
+-        ("colmap", "vocab_tree_retriever") => "--database_image_list_path --database_path --num_checks --num_images --num_images_after_verification --num_neighbors --query_image_list_path --vocab_tree_path",
++        ("colmap", "vocab_tree_retriever") => "--database_image_list_path --database_path --max_num_features --num_checks --num_images --num_images_after_verification --num_neighbors --query_image_list_path --vocab_tree_path",
+         ("brush", "train") => "--export-every --export-name --export-path --growth-grad-threshold --growth-select-fraction --growth-start-iter --growth-stop-iter --max-resolution --max-splats --refine-every --sh-degree --total-train-iters --max-scene-batch-cache-size --alpha-mode --lr-mean --lr-mean-end --lr-coeffs-dc --lr-opac --lr-scale --lr-rotation --mean-noise-weight",
+         ("ffprobe", "probe" | "timestamps") => "-v -of -select_streams -show_entries -show_frames -show_format -show_streams",
+         ("ffmpeg", "extract" | "preview") => "-filter_script:v -filter_complex_script -fps_mode -hide_banner -i -nostats -nostdin -progress -q:v -start_number -stats_enc_pre -stats_enc_pre_fmt -y -ss -vf -frames:v -map -c:v -pix_fmt",
+diff --git a/src-tauri/src/testing/mod.rs b/src-tauri/src/testing/mod.rs
+index 9bb37a0..ab833e2 100644
+--- a/src-tauri/src/testing/mod.rs
++++ b/src-tauri/src/testing/mod.rs
+@@ -463,6 +463,7 @@ pub fn acceleration() -> Result<crate::engines::ColmapAccelerationStatus> {
+             driver_version: "600.00".into(),
+             compute_capability: "8.6".into(),
+             total_memory_mb: Some(8192),
++            free_memory_mb: None,
+         }),
+         requirements: AccelerationRequirements {
+             minimum_driver_version: "580.00".into(),

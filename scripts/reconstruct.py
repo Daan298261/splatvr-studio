@@ -34,6 +34,16 @@ from splatvr_studio.checkpoints import (
     utc_now,
     write_json_atomic,
 )
+from splatvr_studio.sharpness import append_detail_cli, mode_from_quality, native_quality
+from splatvr_studio.frame_budget import (
+    ClipSpec,
+    FrameBudgetPlan,
+    ImageOrder,
+    allocate_frame_budget,
+    build_ooosplat_input_manifest,
+    parse_frame_rate,
+)
+from splatvr_studio.masking import MaskSettings, parse_mask_settings, prepare_sources_for_masking
 from splatvr_studio.local_files import local_path
 from splatvr_studio.media import probe_video
 from splatvr_studio.native_process import (
@@ -60,6 +70,7 @@ from splatvr_studio.reconstruction import (
     validate_clip_projection,
     validate_erp_video,
 )
+from splatvr_studio.resources import vram_preflight_warning
 from splatvr_studio.sources import image_size
 from splatvr_studio.sparse_only import sparse_model_ready, sparse_result
 
@@ -204,18 +215,50 @@ def engine_tools(upstream: Path) -> dict[str, Path]:
     return tools
 
 
+def _stage_file(source: Path, target: Path, expected_sha256: str) -> None:
+    """Hardlink a verified immutable source on the same volume, falling back to verified copy."""
+    if target.is_file():
+        with contextlib.suppress(OSError):
+            if os.path.samefile(source, target):
+                return
+        if file_sha256(target) == expected_sha256:
+            return
+    partial = target.with_name(f".{target.name}.partial")
+    with contextlib.suppress(FileNotFoundError):
+        partial.unlink()
+    try:
+        os.link(source, partial)
+    except OSError:
+        shutil.copyfile(source, partial)
+        check_source_snapshot(partial, expected_sha256)
+    os.replace(partial, target)
+
+
 def stage_sources(
     sources: list[tuple[Path, str]], work: Path, ffprobe: Path, projection: str
 ) -> list[str]:
-    """Snapshot imported sources into the durable work root, reusing verified copies."""
+    """Snapshot imported sources into the durable work root, reusing verified hardlinks/copies."""
+    staged, _, _ = stage_sources_with_specs(sources, work, ffprobe, projection)
+    return staged
+
+
+def stage_sources_with_specs(
+    sources: list[tuple[Path, str]], work: Path, ffprobe: Path, projection: str
+) -> tuple[list[str], list[ClipSpec], int]:
+    """Snapshot imported sources and return ``(staged_paths, video_specs, photo_count)``."""
     folder = work / "sources"
     folder.mkdir(parents=True, exist_ok=True)
-    staged = []
+    staged: list[str] = []
+    specs: list[ClipSpec] = []
+    photo_count = 0
     for index, (source, digest) in enumerate(sources, 1):
         if source.is_dir():
-            staged.append(str(stage_image_set(source, folder / f"{index:04d}-{source.name}")))
+            staged_dir = stage_image_set(source, folder / f"{index:04d}-{source.name}")
+            staged.append(str(staged_dir))
+            images = sorted(p for p in staged_dir.iterdir() if p.is_file())
+            photo_count += len(images)
             if projection == "equirectangular":
-                for image in sorted(Path(staged[-1]).iterdir()):
+                for image in images:
                     width, height = image_size(image)
                     if width != 2 * height:
                         raise ValueError(
@@ -226,20 +269,30 @@ def stage_sources(
         target = folder / (
             source.name if len(sources) == 1 else f"{index:04d}{source.suffix.lower()}"
         )
-        if not target.is_file() or file_sha256(target) != digest:
-            partial = target.with_name(f".{target.name}.partial")
-            shutil.copyfile(source, partial)
-            check_source_snapshot(partial, digest)
-            os.replace(partial, target)
+        _stage_file(source, target, digest)
         metadata = probe_video(target, executable=str(ffprobe))
         if projection == "equirectangular":
             validate_erp_video(target, metadata)
+        if metadata is not None:
+            specs.append(
+                ClipSpec(
+                    index=index - 1,
+                    name=source.name,
+                    duration_s=metadata.duration if metadata.duration is not None else 10.0,
+                    fps=parse_frame_rate(metadata.frame_rate),
+                    width=metadata.width,
+                    height=metadata.height,
+                    rotation=metadata.rotation,
+                )
+            )
+        else:
+            specs.append(ClipSpec(index=index - 1, name=source.name, duration_s=10.0, fps=30.0))
         staged.append(str(target))
-    return staged
+    return staged, specs, photo_count
 
 
 def stage_image_set(source: Path, target: Path) -> Path:
-    """Copy a verified project image set into the work root, reusing identical files."""
+    """Hardlink or copy a verified project image set into the work root."""
     target.mkdir(parents=True, exist_ok=True)
     wanted = {path.name for path in source.iterdir() if path.is_file()}
     extra = sorted(path.name for path in target.iterdir() if path.name not in wanted)
@@ -248,13 +301,13 @@ def stage_image_set(source: Path, target: Path) -> Path:
     for image in sorted(source.iterdir()):
         if not image.is_file():
             continue
-        digest = file_sha256(image)
         copied = target / image.name
-        if not copied.is_file() or file_sha256(copied) != digest:
-            partial = target.with_name(f".{target.name}.{image.name}.partial")
-            shutil.copyfile(image, partial)
-            check_source_snapshot(partial, digest)
-            os.replace(partial, copied)
+        if copied.is_file():
+            with contextlib.suppress(OSError):
+                if os.path.samefile(image, copied):
+                    continue
+        digest = file_sha256(image)
+        _stage_file(image, copied, digest)
     return target
 
 
@@ -288,7 +341,10 @@ def reconstruct(
     control: RunControl | None = None,
     resume: bool = False,
     idle_limit_s: float = DEFAULT_IDLE_LIMIT_S,
-    image_order: str = "auto",
+    image_order: ImageOrder = "auto",
+    auto_budget: bool = True,
+    max_total_frames: int | None = None,
+    mask_settings: MaskSettings | None = None,
 ) -> Path:
     project, upstream = local_path(project), local_path(upstream)
     sources = project_sources(project)
@@ -313,7 +369,15 @@ def reconstruct(
             str(saved["requestedOutputs"]),
             bool(saved["preview"]),
         )
-        image_order = str(saved.get("imageOrder", "auto"))
+        saved_order = str(saved.get("imageOrder", "auto"))
+        if saved_order in {"auto", "sequential", "exhaustive"}:
+            image_order = saved_order  # type: ignore[assignment]
+        auto_budget = bool(saved.get("autoBudget", True))
+        saved_max = saved.get("maxTotalFrames")
+        max_total_frames = int(saved_max) if isinstance(saved_max, int) else None
+        saved_mask = saved.get("maskMode", "off")
+        if mask_settings is None:
+            mask_settings = parse_mask_settings(mode=str(saved_mask))
         resumed_from = check.attempt
     if not math.isfinite(fps) or not 0.1 <= fps <= 30:
         raise ValueError("Choose a frame sampling rate from 0.1 to 30 FPS.")
@@ -322,16 +386,24 @@ def reconstruct(
     validate_clip_projection(len(sources), projection)
     if preview and not local_path(upstream / ".cache/html-viewer/runtime.js").is_file():
         raise FileNotFoundError("Build the offline viewer with npm run build:html-viewer.")
-    settings = {
+    if image_order not in {"auto", "sequential", "exhaustive"}:
+        raise ValueError("Choose photo order auto, sequential or exhaustive.")
+    if mask_settings is None:
+        mask_settings = parse_mask_settings()
+    settings: dict[str, object] = {
         "samplingFps": fps,
         "quality": quality,
         "projection": projection,
         "requestedOutputs": outputs,
         "preview": preview,
         "imageOrder": image_order,
+        "autoBudget": auto_budget,
+        "maskMode": mask_settings.mode.value,
+        "maskModel": mask_settings.model,
+        "nadirAngle": mask_settings.nadir_degrees,
+        "maskDilation": mask_settings.dilation_px,
+        **({"maxTotalFrames": max_total_frames} if max_total_frames is not None else {}),
     }
-    if image_order not in {"auto", "sequential", "exhaustive"}:
-        raise ValueError("Choose photo order auto, sequential or exhaustive.")
     jobs = local_path(project / "runs")
     job = local_path(jobs / uuid4().hex[:12])
     job.mkdir(parents=True)
@@ -342,6 +414,13 @@ def reconstruct(
     else:
         sys.stderr.write(f"Reconstructing locally. Progress log: {log}\n")
         sys.stderr.flush()
+    vram_warning = vram_preflight_warning()
+    if vram_warning:
+        with log.open("a", encoding="utf-8") as stream:
+            stream.write(f"Preflight warning: {vram_warning}\n")
+        if on_log is None:
+            sys.stderr.write(f"{vram_warning}\n")
+            sys.stderr.flush()
     work = Path(resumed_from["workRoot"]) if resumed_from else durable_work_root(project) / job.name
     native = work / "native"
     attempt: dict[str, object] = {
@@ -372,12 +451,19 @@ def reconstruct(
         save_attempt(project, attempt)
 
     supervision: SupervisionReport | None = None
+    budget_plan: FrameBudgetPlan | None = None
     try:
         native.mkdir(parents=True, exist_ok=True)
-        staged_sources = stage_sources(sources, work, ffprobe, projection)
+        staged_sources, clip_specs, photo_count = stage_sources_with_specs(
+            sources, work, ffprobe, projection
+        )
         scratch = work / "tmp"
         scratch.mkdir(exist_ok=True)
         native_env = {**os.environ, "TMP": str(scratch), "TEMP": str(scratch)}
+        if mask_settings.mode.active:
+            native_env["SPLATSTUDIO_BINARY_MASK_ALPHA"] = "1"
+        native_env["SPLATSTUDIO_DETAIL_SHARPNESS"] = mode_from_quality(quality)
+        native_cli_quality = native_quality(quality)
         if resumed_from:
             command = [
                 str(cli),
@@ -389,7 +475,39 @@ def reconstruct(
                 "--task-id",
                 str(resumed_from["nativeTaskId"]),
             ]
-        else:
+        elif len(sources) > 1 and clip_specs and (auto_budget or max_total_frames is not None):
+            budget_plan = allocate_frame_budget(
+                clip_specs,
+                quality=quality,
+                max_total_frames=max_total_frames,
+                existing_photo_frames=photo_count,
+            )
+            if mask_settings.mode.active:
+                staged_sources = prepare_sources_for_masking(
+                    staged_sources,
+                    clip_specs,
+                    work=work,
+                    cli=cli,
+                    engines=local_path(upstream / "engines"),
+                    settings=mask_settings,
+                    projection=projection,
+                    quality=quality,
+                    fps=fps,
+                    budget_plan=budget_plan,
+                    env=native_env,
+                    log=log,
+                    on_progress=lambda line, _log=log: append_log_line(_log, line),
+                )
+            manifest_doc = build_ooosplat_input_manifest(
+                [Path(p) for p in staged_sources],
+                budget_plan,
+                projection=projection,
+                image_order=image_order,
+            )
+            manifest_path = work / "input-manifest.json"
+            write_json_atomic(manifest_path, manifest_doc)
+            with log.open("a", encoding="utf-8") as stream:
+                stream.write(f"Frame budget: {budget_plan.summary()}\n")
             command = [
                 str(cli),
                 "--engine-dir",
@@ -398,7 +516,48 @@ def reconstruct(
                 "--projects-root",
                 str(native),
                 "--quality",
-                quality,
+                native_cli_quality,
+                "--video-projection",
+                projection,
+                "--input-manifest",
+                str(manifest_path),
+            ]
+            append_detail_cli(command, quality)
+            if mask_settings.mode.active:
+                command.extend(["--brush-alpha-mode", "masked"])
+        else:
+            budget_plan = None
+            if clip_specs and mask_settings.mode.active:
+                budget_plan = allocate_frame_budget(
+                    clip_specs,
+                    quality=quality,
+                    max_total_frames=max_total_frames,
+                    existing_photo_frames=photo_count,
+                )
+                staged_sources = prepare_sources_for_masking(
+                    staged_sources,
+                    clip_specs,
+                    work=work,
+                    cli=cli,
+                    engines=local_path(upstream / "engines"),
+                    settings=mask_settings,
+                    projection=projection,
+                    quality=quality,
+                    fps=fps,
+                    budget_plan=budget_plan,
+                    env=native_env,
+                    log=log,
+                    on_progress=lambda line, _log=log: append_log_line(_log, line),
+                )
+            command = [
+                str(cli),
+                "--engine-dir",
+                str(engines),
+                "generate",
+                "--projects-root",
+                str(native),
+                "--quality",
+                native_cli_quality,
                 "--video-projection",
                 projection,
                 "--frame-sampling-fps",
@@ -406,6 +565,9 @@ def reconstruct(
                 *image_options(sources, image_order),
                 *staged_sources,
             ]
+            append_detail_cli(command, quality)
+            if mask_settings.mode.active:
+                command.extend(["--brush-alpha-mode", "masked"])
         # Point cloud only: stop once validated COLMAP geometry exists; skip Gaussian training.
         sparse_only = outputs == "cloud"
         supervision = run_native(
@@ -499,6 +661,30 @@ def reconstruct(
                 "quality": quality,
                 "projection": projection,
                 "samplingFps": fps,
+                **(
+                    {
+                        "frameBudget": {
+                            "totalBudget": budget_plan.total_budget,
+                            "videoBudget": budget_plan.video_budget,
+                            "photoFrames": budget_plan.photo_frames,
+                            "plannedVideoFrames": budget_plan.total_video_frames,
+                            "summary": budget_plan.summary(),
+                            "clips": [
+                                {
+                                    "clip": item.name,
+                                    "durationSeconds": round(item.duration_s, 3),
+                                    "sourceFps": round(item.source_fps, 4),
+                                    "targetFrames": item.target_frames,
+                                    "targetFps": item.target_fps,
+                                    "frameRemovalFps": item.frame_removal_fps,
+                                }
+                                for item in budget_plan.allocations
+                            ],
+                        }
+                    }
+                    if budget_plan is not None
+                    else {}
+                ),
                 "nativeDurationMs": result.duration_ms,
                 "executionPlan": {
                     "gaussianTraining": "skipped" if result.splats == 0 else "completed",
@@ -591,6 +777,11 @@ def clear_requests(project: Path) -> None:
             request_path(project, kind).unlink()
 
 
+def append_log_line(log: Path, line: str) -> None:
+    with log.open("a", encoding="utf-8") as stream:
+        stream.write(f"{line}\n")
+
+
 def watch_requests(
     project: Path, control: RunControl, done: threading.Event, interval_s: float = 1.0
 ) -> None:
@@ -607,9 +798,35 @@ def watch_requests(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=Path, help="Directory created by splatvr-studio import")
+    parser.add_argument(
+        "--input-folder",
+        type=Path,
+        help=("Import an entire folder of videos and/or photos into PROJECT before reconstructing"),
+    )
+    parser.add_argument(
+        "--recursive",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="When using --input-folder, scan sub-folders recursively (default: true)",
+    )
     parser.add_argument("--upstream", type=Path, help="Verified local OOOSplat checkout")
     parser.add_argument("--fps", default=3.0, type=float)
-    parser.add_argument("--quality", choices=("fast", "balanced", "high"), default="fast")
+    parser.add_argument(
+        "--fixed-fps",
+        action="store_true",
+        help="Disable proportional cross-clip frame budgeting and sample every clip at --fps",
+    )
+    parser.add_argument(
+        "--max-total-frames",
+        type=int,
+        help="Override the total video+photo frame budget for multi-source projects",
+    )
+    parser.add_argument(
+        "--quality",
+        choices=("fast", "balanced", "high", "ultra"),
+        default="fast",
+        help="Ultra enables Wave 6 detail stack (burst sharpness, DSP-SIFT, Brush Ultra flags)",
+    )
     parser.add_argument("--outputs", choices=("both", "cloud", "splat"), default="both")
     parser.add_argument(
         "--projection",
@@ -631,6 +848,15 @@ def main() -> int:
         default=DEFAULT_IDLE_LIMIT_S,
         help="Seconds without any CPU, disk or log activity before a run counts as hung",
     )
+    parser.add_argument(
+        "--mask-people",
+        default="off",
+        metavar="MODE",
+        help="off | filmer-cone | filmer | people | both (default: off)",
+    )
+    parser.add_argument("--nadir-angle", type=float, default=22.0)
+    parser.add_argument("--mask-model", choices=("fast", "accurate"), default="fast")
+    parser.add_argument("--mask-dilation", type=int, default=16)
     requests = parser.add_mutually_exclusive_group()
     requests.add_argument(
         "--pause",
@@ -657,6 +883,20 @@ def main() -> int:
         return 0
     if args.upstream is None:
         parser.error("--upstream is required to run a reconstruction")
+    if args.input_folder is not None:
+        from splatvr_studio.sources import import_collection
+
+        try:
+            tools = engine_tools(local_path(args.upstream))
+            import_collection(
+                [args.input_folder],
+                args.project,
+                recursive=args.recursive,
+                executable=str(tools["ffprobe"]),
+            )
+        except (OSError, ValueError) as error:
+            sys.stderr.write(f"{error}\n")
+            return 1
     control, done = RunControl(), threading.Event()
     with contextlib.suppress(OSError):
         clear_requests(args.project)
@@ -673,6 +913,14 @@ def main() -> int:
             resume=args.resume,
             idle_limit_s=args.idle_limit,
             control=control,
+            auto_budget=not args.fixed_fps,
+            max_total_frames=args.max_total_frames,
+            mask_settings=parse_mask_settings(
+                mode=args.mask_people,
+                nadir_angle=args.nadir_angle,
+                mask_model=args.mask_model,
+                dilation=args.mask_dilation,
+            ),
         )
         sys.stdout.write(f"{result}\n")
     except RunInterrupted as error:

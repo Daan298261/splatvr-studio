@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 from .local_files import local_path
 from .media import probe_video
+from .sources import MAX_SETS
 
 
 def import_video(source: Path, project: Path, *, executable: str | None = None) -> Path:
@@ -16,8 +17,8 @@ def import_video(source: Path, project: Path, *, executable: str | None = None) 
 
 
 def import_videos(sources: list[Path], project: Path, *, executable: str | None = None) -> Path:
-    if not sources or len(sources) > 32:
-        raise ValueError("Select 1 to 32 clips of the same scene.")
+    if not sources or len(sources) > MAX_SETS:
+        raise ValueError(f"Select 1 to {MAX_SETS} clips of the same scene.")
     files = [local_path(source) for source in sources]
     if len(set(files)) != len(files):
         raise ValueError("Select each clip only once.")

@@ -1,5 +1,6 @@
 """Portable, inert interchange for a validated SplatVR scene and sparse cloud."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -11,7 +12,8 @@ from typing import Any, BinaryIO
 from zipfile import ZIP_STORED, BadZipFile, ZipFile
 
 from .local_files import local_path
-from .ply import PlyKind, validate_ply
+from .ply import PlyKind, validate_ply, validate_ply_header
+from .splat_compress import CompactFormat, compress_splat
 
 MANIFEST = "scene-package.json"
 ASSETS: tuple[tuple[str, str, PlyKind], ...] = (
@@ -94,7 +96,14 @@ def check_archive_directory(stream: BinaryIO) -> None:
         raise ValueError("Unexpected archive entries or directory extent.")
 
 
-def verify_assets(directory: Path, entries: object) -> dict[str, object]:
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def verify_assets(
+    directory: Path, entries: object, *, trusted_manifest: bool = False
+) -> dict[str, object]:
     if not isinstance(entries, dict):
         raise TypeError("Package assets are missing.")
     verified: dict[str, object] = {}
@@ -105,14 +114,19 @@ def verify_assets(directory: Path, entries: object) -> dict[str, object]:
         path = local_path(directory / name)
         if path.stat().st_size > MAX_ASSET:
             raise ValueError(f"{name} exceeds the 8 GiB package limit.")
-        info = validate_ply(path, kind)
+        if trusted_manifest:
+            vertices = validate_ply_header(path, kind)
+            sha = _file_sha256(path)
+        else:
+            info = validate_ply(path, kind)
+            vertices, sha = info.vertices, info.sha256
         if (
-            entry.get("sha256") != info.sha256
+            entry.get("sha256") != sha
             or type(entry.get("vertices")) is not int
-            or entry["vertices"] != info.vertices
+            or entry["vertices"] != vertices
         ):
             raise ValueError(f"{name} checksum or vertex count differs.")
-        verified[role] = {"path": name, "sha256": info.sha256, "vertices": info.vertices}
+        verified[role] = {"path": name, "sha256": sha, "vertices": vertices}
     return verified
 
 
@@ -124,24 +138,18 @@ def export_package(result: Path, output: Path) -> Path:
         manifest = read_manifest(stream.read(MAX_MANIFEST + 1))
     if manifest.get("coordinateFrame", COORDINATES) != COORDINATES:
         raise ValueError("Unsupported source coordinate frame.")
+    receipt = {
+        "schemaVersion": 1,
+        "target": "colmap-aligned-gaussian-ply",
+        "coordinateFrame": COORDINATES,
+        "assets": verify_assets(result, manifest, trusted_manifest=True),
+    }
     with TemporaryDirectory(prefix=".scene-package-", dir=output.parent) as directory:
-        stage = Path(directory)
-        for _, name, _ in ASSETS:
-            source = local_path(result / name)
-            if source.stat().st_size > MAX_ASSET:
-                raise ValueError(f"{name} exceeds the 8 GiB package limit.")
-            shutil.copyfile(source, stage / name)
-        receipt = {
-            "schemaVersion": 1,
-            "target": "colmap-aligned-gaussian-ply",
-            "coordinateFrame": COORDINATES,
-            "assets": verify_assets(stage, manifest),
-        }
-        archive = stage / "output.zip"
+        archive = Path(directory) / "output.zip"
         with ZipFile(archive, "x", compression=ZIP_STORED) as package:
             package.writestr(MANIFEST, json.dumps(receipt, indent=2) + "\n")
             for _, name, _ in ASSETS:
-                package.write(stage / name, name)
+                package.write(local_path(result / name), name)
         if os.name == "nt":
             archive.rename(output)
         else:
@@ -191,3 +199,43 @@ def extract_members(package: ZipFile, stage: Path) -> None:
             raise ValueError("Unsupported archive member type, encoding or size.")
         with package.open(item) as source, (stage / item.filename).open("xb") as sink:
             shutil.copyfileobj(source, sink)
+
+
+def export_compact_scene(
+    result: Path,
+    output: Path,
+    target_format: CompactFormat = "sog",
+    *,
+    upstream: Path | None = None,
+    splat_transform: Path | None = None,
+    node_exe: Path | None = None,
+) -> Path:
+    """Export a validated scene.ply as a compact `.sog`, `.compressed.ply`, or `.spz` file.
+
+    Leaves the canonical lossless `scene.ply` untouched and stages atomically beside `output`.
+    """
+    result_dir, output_path = local_path(result), local_path(output)
+    if output_path.exists():
+        raise FileExistsError(output_path)
+    scene_path = local_path(result_dir / "scene.ply")
+    validate_ply_header(scene_path, "gaussian")
+    suffix_map: dict[CompactFormat, str] = {
+        "sog": ".sog",
+        "compressed-ply": ".compressed.ply",
+        "spz": ".spz",
+    }
+    expected_suffix = suffix_map[target_format]
+    with TemporaryDirectory(prefix=".compact-export-", dir=output_path.parent) as directory:
+        staged = Path(directory) / f"scene{expected_suffix}"
+        compress_splat(
+            scene_path,
+            staged,
+            target_format,
+            upstream=upstream,
+            splat_transform=splat_transform,
+            node_exe=node_exe,
+        )
+        if output_path.exists():
+            raise FileExistsError(output_path)
+        staged.rename(output_path)
+    return output_path

@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,13 @@ from tempfile import TemporaryDirectory
 from splatvr_studio.clip_alignment import alignment_report
 from splatvr_studio.local_files import local_path
 from splatvr_studio.ply import validate_ply
+
+
+def _link_or_copy(source: Path, target: Path) -> None:
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copyfile(source, target)
 
 
 def sha256(path: Path) -> str:
@@ -39,7 +47,17 @@ def convert_model(colmap: Path, model: Path, output: Path, format_name: str) -> 
 
 
 def build_preview(
-    upstream: Path, colmap: Path, model: Path, workspace: Path, scene: Path, *, panorama: bool
+    upstream: Path,
+    colmap: Path,
+    model: Path,
+    workspace: Path,
+    scene: Path,
+    *,
+    panorama: bool,
+    splat_count: int | None = None,
+    preview_format: str = "auto",
+    minimap_colmap: Path | None = None,
+    clip_names: list[str] | None = None,
 ) -> dict[str, str]:
     text_model = workspace / "camera-model"
     text_model.mkdir()
@@ -56,10 +74,15 @@ def build_preview(
             str(text_model),
             str(preview),
             "--colmap-text",
+            "--preview-format",
+            preview_format,
             *(["--panorama-front"] if panorama else []),
+            *(["--splat-count", str(splat_count)] if splat_count is not None else []),
+            *(["--minimap-colmap", str(minimap_colmap)] if minimap_colmap is not None else []),
+            *(f"--clip-name={name}" for name in (clip_names or [])),
         ],
         check=True,
-        timeout=90,
+        timeout=300,
     )
     return {"path": preview.name, "format": "offline-html", "sha256": sha256(preview)}
 
@@ -78,6 +101,12 @@ def main() -> None:
     )
     parser.add_argument(
         "--preview-upstream", type=Path, help="Verified checkout with offline viewer assets"
+    )
+    parser.add_argument(
+        "--preview-format",
+        choices=("auto", "sog", "compressed-ply", "ply"),
+        default="auto",
+        help="Embedded splat format for preview.html",
     )
     args = parser.parse_args()
     if args.outputs == "cloud" and args.preview_upstream is not None:
@@ -120,8 +149,9 @@ def main() -> None:
                 "pointsToScene": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
             },
         }
+        gaussian_info = None
         if args.outputs != "cloud":
-            shutil.copyfile(source, scene)
+            _link_or_copy(source, scene)
             gaussian_info = validate_ply(scene, "gaussian")
             manifest["scene"] = {
                 "path": scene.name,
@@ -136,6 +166,7 @@ def main() -> None:
             }
         else:
             sparse.unlink()
+        authority_text: Path | None = None
         if len(args.clip_name) > 1:
             authority_text = Path(work) / "authoritative"
             authority_text.mkdir()
@@ -156,6 +187,10 @@ def main() -> None:
                 Path(work),
                 scene,
                 panorama=panorama,
+                splat_count=gaussian_info.vertices if gaussian_info is not None else None,
+                preview_format=args.preview_format,
+                minimap_colmap=authority_text,
+                clip_names=args.clip_name if len(args.clip_name) > 1 else None,
             )
         (staged / "exports.json").write_text(
             json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8"

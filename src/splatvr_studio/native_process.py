@@ -19,7 +19,9 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 CHECKPOINT_MARKER = "正在保存生成检查点"  # "Saving generation checkpoint" in the native log.
 DEFAULT_IDLE_LIMIT_S = 60 * 60.0
@@ -27,6 +29,16 @@ DEFAULT_POLL_S = 2.0
 
 _ES_CONTINUOUS = 0x80000000
 _ES_SYSTEM_REQUIRED = 0x00000001
+
+
+@lru_cache(maxsize=1)
+def _kernel32() -> Any:
+    dll = ctypes.WinDLL("kernel32", use_last_error=True)
+    dll.CreateJobObjectW.restype = ctypes.c_void_p
+    dll.OpenProcess.restype = ctypes.c_void_p
+    dll.SetThreadExecutionState.argtypes = [ctypes.c_uint32]
+    dll.SetThreadExecutionState.restype = ctypes.c_uint32
+    return dll
 
 
 class NativeStopped(Exception):
@@ -121,10 +133,7 @@ class PowerRequest:
     def _default_setter(self) -> Callable[[int], int] | None:
         if os.name != "nt":
             return None
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        function = kernel32.SetThreadExecutionState
-        function.argtypes = [ctypes.c_uint32]
-        function.restype = ctypes.c_uint32
+        function: Callable[[int], int] = _kernel32().SetThreadExecutionState
         return function
 
     def _hold(self, setter: Callable[[int], int]) -> None:
@@ -217,9 +226,7 @@ class OwnedTree:
             self._attach()
 
     def _attach(self) -> None:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
-        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32 = _kernel32()
         job = kernel32.CreateJobObjectW(None, None)
         if not job:
             return
@@ -249,8 +256,7 @@ class OwnedTree:
         if self._job is None:
             return None
         info = _BasicAndIoAccounting()
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        ok = kernel32.QueryInformationJobObject(
+        ok = _kernel32().QueryInformationJobObject(
             ctypes.c_void_p(self._job),
             _JOB_BASIC_AND_IO_ACCOUNTING,
             ctypes.byref(info),
@@ -266,15 +272,13 @@ class OwnedTree:
     def terminate(self) -> None:
         """Terminate only the owned tree."""
         if self._job is not None:
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.TerminateJobObject(ctypes.c_void_p(self._job), 1)
+            _kernel32().TerminateJobObject(ctypes.c_void_p(self._job), 1)
         elif self.process.poll() is None:
             self.process.kill()
 
     def close(self) -> None:
         if self._job is not None:
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.CloseHandle(ctypes.c_void_p(self._job))
+            _kernel32().CloseHandle(ctypes.c_void_p(self._job))
             self._job = None
 
 

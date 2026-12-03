@@ -60,8 +60,12 @@ def test_waits_for_training_stage_and_a_stable_model(tmp_path: Path) -> None:
     log.write_text(" 50.40% Reconstructing: x\n", "utf-8")
     ready = sparse_model_ready(tmp_path, log, 0)
     assert not ready()
+    # Split the marker across two writes to verify incremental cursor overlap.
     with log.open("a", encoding="utf-8") as stream:
-        stream.write(" 60.00% TrainingSplats: y\n")
+        stream.write(" 60.00% Train")
+    assert not ready()
+    with log.open("a", encoding="utf-8") as stream:
+        stream.write("ingSplats: y\n")
     assert not ready()  # first stable sample
     assert ready()
 

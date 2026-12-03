@@ -6,10 +6,12 @@ fully offline afterwards. See ADR 0008; the evaluation gates in ADR 0003 still a
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import shutil
+import sys
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -19,6 +21,7 @@ from typing import TYPE_CHECKING
 from .local_files import local_path
 from .native_process import NativeHung, NativeStopped, RunControl, run_supervised
 from .ply import PlyInfo, validate_ply
+from .resources import free_vram_mib, vram_preflight_warning
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -50,7 +53,34 @@ REQUIREMENTS = (
 )
 MARKER_SCHEMA = 1
 # Brush steps and maximum resolution per preset, as in the native OOOSplat recipe.
-QUALITY = {"fast": (8000, 1200), "balanced": (15000, 1600), "high": (30000, 2000)}
+QUALITY = {
+    "fast": (8000, 1200),
+    "balanced": (15000, 1600),
+    "high": (30000, 2000),
+    "ultra": (40000, 2560),
+}
+
+
+@dataclass(frozen=True)
+class BrushPreset:
+    total_steps: int
+    max_resolution: int
+    max_splats: int
+    refine_every: int
+    growth_grad_threshold: float
+    growth_select_fraction: float
+    growth_stop_iter: int
+    sh_degree: int
+
+
+QUALITY_PRESETS: dict[str, BrushPreset] = {
+    "fast": BrushPreset(8000, 1200, 750_000, 200, 0.0025, 0.10, 6000, 1),
+    "balanced": BrushPreset(15000, 1600, 1_500_000, 200, 0.0020, 0.12, 11250, 2),
+    "high": BrushPreset(30000, 2000, 2_500_000, 200, 0.0015, 0.18, 22500, 3),
+    "ultra": BrushPreset(40000, 2560, 4_000_000, 150, 0.0012, 0.20, 30000, 3),
+}
+BATCH_CACHE_SIZE = "2GiB"
+MIN_RECOMMENDED_VRAM_MIB = 6144
 # Bounded streaming cache that stayed within the 16 GB card in LING-01.
 MAX_FRAMES = 400
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png")
@@ -122,8 +152,8 @@ def check_request(sources: Sequence[tuple[Path, str]], projection: str, fps: flo
             "LingBot-Map supports perspective video and photos only (ADR 0003); use OOOSplat"
             " for 360° panoramas."
         )
-    if len(sources) != 1:
-        raise ValueError("LingBot-Map reconstructs one video or photo set at a time.")
+    if not sources:
+        raise ValueError("LingBot-Map needs at least one video or photo set.")
     if not math.isfinite(fps) or not 0.1 <= fps <= 30:
         raise ValueError("Choose a frame sampling rate from 0.1 to 30 FPS.")
 
@@ -146,19 +176,91 @@ def opengl_c2w(w2c: Sequence[Sequence[float]]) -> list[list[float]]:
     return [*matrix, [0.0, 0.0, 0.0, 1.0]]
 
 
+def observed_full_res_crop(
+    original_size: tuple[int, int],
+    *,
+    image_size: int = 518,
+    patch_size: int = 14,
+) -> tuple[tuple[int, int, int, int] | None, tuple[int, int]]:
+    """Return `(crop_box, (out_w, out_h))` matching the exact FOV observed by LingBot-Map.
+
+    Landscape and square frames (`new_h <= image_size`) keep 100% of the full-resolution
+    frame (`crop_box is None`). Tall portrait frames (`new_h > image_size`) are cropped
+    to the exact full-resolution vertical band corresponding to `load_and_preprocess_images`
+    so Brush trains at native width without unseeded/uncalibrated top/bottom strips.
+    """
+    orig_w, orig_h = original_size
+    if orig_w <= 0 or orig_h <= 0:
+        raise ValueError("Original image dimensions must be positive.")
+    new_h = max(patch_size, round(orig_h * (image_size / orig_w) / patch_size) * patch_size)
+    if new_h <= image_size:
+        return None, (orig_w, orig_h)
+    start_y = (new_h - image_size) // 2
+    top = round(start_y * orig_h / new_h)
+    bottom = min(orig_h, round((start_y + image_size) * orig_h / new_h))
+    if bottom <= top:
+        raise ValueError("Computed portrait crop window is empty.")
+    return (0, top, orig_w, bottom), (orig_w, bottom - top)
+
+
+def scale_intrinsics_to_full_res(
+    intrinsic: Sequence[Sequence[float]],
+    output_size: tuple[int, int],
+    model_size: tuple[int, int],
+    *,
+    original_size: tuple[int, int] | None = None,
+    image_size: int = 518,
+    patch_size: int = 14,
+) -> list[list[float]]:
+    """Map intrinsics from LingBot-Map's 518px model tensor back to full-res training pixels.
+
+    `output_size` is the saved training image `(w, h)` (full frame for landscape/square, or
+    the full-res observed center crop returned by `observed_full_res_crop` for portrait).
+    """
+    out_w, out_h = output_size
+    model_w, model_h = model_size
+    if out_w <= 0 or out_h <= 0 or model_w <= 0 or model_h <= 0:
+        raise ValueError("Image and model dimensions must be positive.")
+    orig_w, orig_h = original_size or output_size
+    new_w = image_size
+    new_h = max(patch_size, round(orig_h * (new_w / orig_w) / patch_size) * patch_size)
+    cropped_h = min(new_h, image_size)
+    pad_top = max(0, (model_h - cropped_h) // 2)
+    pad_left = max(0, (model_w - new_w) // 2)
+    sx = out_w / new_w
+    sy = out_h / cropped_h
+    fx = float(intrinsic[0][0]) * sx
+    fy = float(intrinsic[1][1]) * sy
+    cx = (float(intrinsic[0][2]) - pad_left) * sx
+    cy = (float(intrinsic[1][2]) - pad_top) * sy
+    if not (fx > 0 and fy > 0 and math.isfinite(cx) and math.isfinite(cy)):
+        raise ValueError("Scaled full-resolution intrinsics are invalid.")
+    return [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]]
+
+
 def transforms_document(
     names: Sequence[str],
     w2c: Sequence[Sequence[Sequence[float]]],
     intrinsics: Sequence[Sequence[Sequence[float]]],
-    size: tuple[int, int],
+    size: tuple[int, int] | Sequence[tuple[int, int]],
     seed: str = "points.ply",
 ) -> dict[str, object]:
     """A Nerfstudio transforms.json for the pinned OOOBrush reader, one camera per frame."""
     if not len(names) == len(w2c) == len(intrinsics) or not names:
         raise ValueError("LingBot-Map returned mismatched frames and cameras.")
-    width, height = size
+    if (
+        isinstance(size, tuple)
+        and len(size) == 2
+        and isinstance(size[0], int)
+        and isinstance(size[1], int)
+    ):
+        sizes: Sequence[tuple[int, int]] = [size] * len(names)
+    else:
+        sizes = size
+        if len(sizes) != len(names):
+            raise ValueError("LingBot-Map returned mismatched frame dimensions.")
     frames = []
-    for name, pose, k in zip(names, w2c, intrinsics, strict=True):
+    for name, pose, k, (width, height) in zip(names, w2c, intrinsics, sizes, strict=True):
         fx, fy, cx, cy = (float(k[0][0]), float(k[1][1]), float(k[0][2]), float(k[1][2]))
         if not (fx > 0 and fy > 0 and math.isfinite(cx) and math.isfinite(cy)):
             raise ValueError(f"LingBot-Map returned invalid intrinsics for {name}.")
@@ -214,16 +316,54 @@ def infer_command(
     ]
 
 
-def brush_command(brush: Path, dataset: Path, output: Path, quality: str) -> list[str]:
-    steps, resolution = QUALITY[quality]
+def vram_max_splats(quality: str, available_vram_mib: int | None) -> int:
+    """Cap LingBot-Map Brush splat budget using preset defaults and free VRAM headroom."""
+    preset = QUALITY_PRESETS[quality]
+    if available_vram_mib is None:
+        return preset.max_splats
+    if available_vram_mib < 6144:
+        vram_cap = 750_000
+    elif available_vram_mib < 10240:
+        vram_cap = 1_250_000
+    elif available_vram_mib < 14336:
+        vram_cap = 2_000_000
+    else:
+        vram_cap = preset.max_splats
+    return min(preset.max_splats, vram_cap)
+
+
+def brush_command(
+    brush: Path,
+    dataset: Path,
+    output: Path,
+    quality: str,
+    *,
+    available_vram_mib: int | None = None,
+) -> list[str]:
+    preset = QUALITY_PRESETS[quality]
+    max_splats = vram_max_splats(quality, available_vram_mib)
     return [
         str(brush),
         "--total-train-iters",
-        str(steps),
+        str(preset.total_steps),
+        "--sh-degree",
+        str(preset.sh_degree),
         "--max-resolution",
-        str(resolution),
+        str(preset.max_resolution),
+        "--max-splats",
+        str(max_splats),
+        "--refine-every",
+        str(preset.refine_every),
+        "--growth-grad-threshold",
+        str(preset.growth_grad_threshold),
+        "--growth-select-fraction",
+        str(preset.growth_select_fraction),
+        "--growth-stop-iter",
+        str(preset.growth_stop_iter),
+        "--max-scene-batch-cache-size",
+        BATCH_CACHE_SIZE,
         "--export-every",
-        str(steps),
+        str(preset.total_steps),
         "--export-path",
         str(output),
         "--export-name",
@@ -268,6 +408,162 @@ def stage_frames(
     return names
 
 
+def stage_sources_frames(
+    sources: Sequence[tuple[Path, str]],
+    frames: Path,
+    fps: float,
+    ffmpeg: Path,
+    step: Callable[[list[str]], None],
+    *,
+    ffprobe: Path | None = None,
+    quality: str = "balanced",
+    max_total_frames: int | None = None,
+) -> tuple[list[str], list[dict[str, object]]]:
+    """Stage frames for one or more videos/photo sets within LingBot-Map's MAX_FRAMES cap.
+
+    Single-source projects keep the existing ``%06d`` layout. Multi-source projects
+    proportionally allocate the frame budget (capped at ``MAX_FRAMES``) across clips
+    and prefix frame filenames with ``c{clip_index:03d}_{frame_index:06d}.{ext}`` so
+    downstream minimap builders can render color-coded per-clip trajectories.
+    """
+    if len(sources) == 1:
+        source = local_path(sources[0][0])
+        names = stage_frames(source, frames, fps, ffmpeg, step)
+        return names, [{"clip": source.name, "clipIndex": 0, "start": 0, "count": len(names)}]
+
+    from .frame_budget import (
+        ClipSpec,
+        allocate_frame_budget,
+        parse_frame_rate,
+        quality_frame_budget,
+    )
+    from .media import probe_video
+
+    frames.mkdir(parents=True)
+    budget_cap = min(
+        max_total_frames if max_total_frames is not None else quality_frame_budget(quality),
+        MAX_FRAMES,
+    )
+    resolved_sources = [local_path(src) for src, _ in sources]
+    photo_sets: dict[int, list[Path]] = {}
+    video_specs: list[ClipSpec] = []
+    probe_exe = str(ffprobe) if ffprobe is not None and ffprobe.is_file() else None
+    for idx, src in enumerate(resolved_sources):
+        if src.is_dir():
+            photo_sets[idx] = sorted(
+                path
+                for path in src.iterdir()
+                if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES
+            )
+        else:
+            duration_s, src_fps = 10.0, 30.0
+            try:
+                meta = probe_video(src, executable=probe_exe)
+                if meta.duration is not None and meta.duration > 0:
+                    duration_s = meta.duration
+                src_fps = parse_frame_rate(meta.frame_rate, default=30.0)
+            except (OSError, ValueError):
+                pass
+            video_specs.append(
+                ClipSpec(index=idx, name=src.name, duration_s=duration_s, fps=src_fps)
+            )
+
+    total_photos = sum(len(items) for items in photo_sets.values())
+    # Cap photo sets if combined with videos they would leave <4 frames per video.
+    max_photos_allowed = max(0, budget_cap - len(video_specs) * 4) if video_specs else budget_cap
+    if total_photos > max_photos_allowed and total_photos > 0:
+        scale = max_photos_allowed / total_photos
+        for idx, items in list(photo_sets.items()):
+            keep = max(2, round(len(items) * scale))
+            if len(items) > keep:
+                stride = (len(items) - 1) / (keep - 1)
+                photo_sets[idx] = [items[round(i * stride)] for i in range(keep)]
+        total_photos = sum(len(items) for items in photo_sets.values())
+
+    plan = allocate_frame_budget(
+        video_specs,
+        quality=quality,
+        max_total_frames=budget_cap,
+        existing_photo_frames=total_photos,
+    )
+    alloc_by_idx = {item.index: item for item in plan.allocations}
+
+    staged_names: list[str] = []
+    clip_ranges: list[dict[str, object]] = []
+    staging_root = frames.parent / ".clip-frames"
+    staging_root.mkdir(parents=True, exist_ok=True)
+    try:
+        for idx, src in enumerate(resolved_sources):
+            start = len(staged_names)
+            if src.is_dir():
+                selected = photo_sets.get(idx, [])
+                for frame_idx, image in enumerate(selected, 1):
+                    out_name = f"c{idx:03d}_{frame_idx:06d}{image.suffix.lower()}"
+                    shutil.copyfile(image, frames / out_name)
+                    staged_names.append(out_name)
+            else:
+                clip_dir = staging_root / f"c{idx:03d}"
+                clip_dir.mkdir(parents=True, exist_ok=True)
+                alloc = alloc_by_idx[idx]
+                step(frame_command(ffmpeg, src, clip_dir, alloc.target_fps))
+                extracted = sorted(p for p in clip_dir.iterdir() if p.is_file())
+                # Trim gently if ffmpeg produced 1-2 extra boundary frames over target.
+                if len(extracted) > alloc.target_frames + 2 and alloc.target_frames >= 2:
+                    stride = (len(extracted) - 1) / (alloc.target_frames - 1)
+                    extracted = [extracted[round(i * stride)] for i in range(alloc.target_frames)]
+                for frame_idx, frame_path in enumerate(extracted, 1):
+                    out_name = f"c{idx:03d}_{frame_idx:06d}{frame_path.suffix.lower()}"
+                    shutil.move(str(frame_path), str(frames / out_name))
+                    staged_names.append(out_name)
+            clip_ranges.append(
+                {
+                    "clip": src.name,
+                    "clipIndex": idx,
+                    "start": start,
+                    "count": len(staged_names) - start,
+                }
+            )
+    finally:
+        shutil.rmtree(staging_root, ignore_errors=True)
+
+    # Final hard guard against exceeding MAX_FRAMES due to rounding across many clips.
+    if len(staged_names) > MAX_FRAMES:
+        stride = (len(staged_names) - 1) / (MAX_FRAMES - 1)
+        keep_indices = {round(i * stride) for i in range(MAX_FRAMES)}
+        kept: list[str] = []
+        for idx_name, name in enumerate(staged_names):
+            if idx_name in keep_indices:
+                kept.append(name)
+            else:
+                (frames / name).unlink(missing_ok=True)
+        staged_names = kept
+        # Recompute clip_ranges from remaining prefixed filenames.
+        recomputed: list[dict[str, object]] = []
+        cursor = 0
+        for row in clip_ranges:
+            prefix = f"c{int(str(row['clipIndex'])):03d}_"
+            cnt = sum(1 for n in staged_names if n.startswith(prefix))
+            recomputed.append({**row, "start": cursor, "count": cnt})
+            cursor += cnt
+        clip_ranges = recomputed
+
+    if len(staged_names) < 2:
+        raise ValueError("LingBot-Map needs at least two frames; raise the sampling rate.")
+    return staged_names, clip_ranges
+
+
+def _link_or_copy(source: Path, target: Path) -> None:
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copyfile(source, target)
+
+
+def _file_sha256(path: Path) -> str:
+    with local_path(path).open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
 def run(
     project: Path,
     sources: Sequence[tuple[Path, str]],
@@ -276,12 +572,16 @@ def run(
     quality: str,
     *,
     projection: str = "perspective",
+    preview: bool = False,
+    upstream: Path | None = None,
     scripts: Path,
     package: Path,
     installation: Installation | None = None,
     on_log: Callable[[Path], None] | None = None,
     control: RunControl | None = None,
     supervise: Callable[..., object] = run_supervised,
+    vram_mib_probe: Callable[[], int | None] = free_vram_mib,
+    vram_warning_probe: Callable[[], str | None] | None = None,
 ) -> Path:
     """Run LingBot-Map then Brush into runs/<id>/result; returns its result.json."""
     inst = installation or Installation(home())
@@ -291,6 +591,13 @@ def run(
     check_request(sources, projection, fps)
     if quality not in QUALITY:
         raise ValueError("Choose the Quick, Balanced or Quality preset.")
+    preview_upstream: Path | None = None
+    if preview:
+        if upstream is None:
+            raise ValueError("Building an offline preview requires a verified OOOSplat checkout.")
+        preview_upstream = local_path(upstream)
+        if not local_path(preview_upstream / ".cache/html-viewer/runtime.js").is_file():
+            raise FileNotFoundError("Build the offline viewer with npm run build:html-viewer.")
     control = control or RunControl()
     project = local_path(project)
     job = project / "runs" / f"lingbot-{uuid.uuid4().hex[:12]}"
@@ -333,17 +640,40 @@ def run(
 
     started = datetime.now(UTC)
     work.mkdir(parents=True, exist_ok=True)
-    source = local_path(sources[0][0])
+    warning = (
+        vram_warning_probe()
+        if vram_warning_probe is not None
+        else vram_preflight_warning(low_free_mib=MIN_RECOMMENDED_VRAM_MIB)
+    )
+    if warning:
+        with log.open("a", encoding="utf-8") as stream:
+            stream.write(f"Preflight warning: {warning}\n")
     note(2, "ExtractingFrames", "Extracting frames for LingBot-Map")
-    names = stage_frames(source, work / "frames", fps, tools["ffmpeg"], step)
+    names, clip_ranges = stage_sources_frames(
+        sources,
+        work / "frames",
+        fps,
+        tools["ffmpeg"],
+        step,
+        ffprobe=tools.get("ffprobe"),
+        quality=quality,
+    )
     note(15, "Reconstructing", f"LingBot-Map is estimating {len(names)} camera poses")
     step(infer_command(inst, scripts / "lingbot_infer.py", package, work / "frames", dataset))
     summary = json.loads((work / "lingbot.json").read_text("utf-8"))
+    if len(sources) > 1:
+        transforms_path = dataset / "transforms.json"
+        if transforms_path.is_file():
+            doc = json.loads(transforms_path.read_text("utf-8"))
+            if isinstance(doc, dict):
+                doc["clipRanges"] = clip_ranges
+                transforms_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    available_vram = vram_mib_probe()
     note(35, "TrainingSplats", "Training Gaussian splats with Brush from LingBot-Map poses")
-    step(brush_command(tools["brush"], dataset, staged, quality))
+    step(brush_command(tools["brush"], dataset, staged, quality, available_vram_mib=available_vram))
     note(97, "Exporting", "Validating exports")
     scene_info = validate_ply(staged / "scene.ply", "gaussian")
-    shutil.copyfile(dataset / "points.ply", staged / "points_predicted.ply")
+    _link_or_copy(dataset / "points.ply", staged / "points_predicted.ply")
     points_info = validate_ply(staged / "points_predicted.ply", "sparse")
 
     def entry(path: str, kind: str, info: PlyInfo) -> dict[str, object]:
@@ -356,18 +686,53 @@ def run(
             "maximum": list(info.maximum),
         }
 
-    exports = {
+    exports: dict[str, object] = {
         "schemaVersion": 1,
         "backend": "lingbot-map",
         "coordinateFrame": {"world": COORDINATES, "scale": "arbitrary"},
         "scene": entry("scene.ply", "gaussian-ply", scene_info),
         "points": entry("points_predicted.ply", "lingbot-predicted-rgb-ply", points_info),
     }
-    report = {
+    if preview_upstream is not None:
+        note(98, "Exporting", "Building offline HTML preview with LingBot-Map minimap")
+        python = Path(sys.executable)
+        if python.name.lower() == "pythonw.exe":
+            python = python.with_name("python.exe")
+        preview_path = staged / "preview.html"
+        preview_cmd = [
+            str(python),
+            "-B",
+            str(scripts / "build-poc-preview.py"),
+            str(preview_upstream),
+            str(staged / "scene.ply"),
+            str(dataset),
+            str(preview_path),
+            "--lingbot-dataset",
+            "--splat-count",
+            str(scene_info.vertices),
+        ]
+        if len(sources) > 1:
+            preview_cmd.extend(f"--clip-name={local_path(src).name}" for src, _ in sources)
+        step(preview_cmd)
+        exports["preview"] = {
+            "path": preview_path.name,
+            "format": "offline-html",
+            "sha256": _file_sha256(preview_path),
+        }
+    report: dict[str, object] = {
         "schemaVersion": 1,
         "backend": "lingbot-map",
         "completedAt": datetime.now(UTC).isoformat(),
-        "sourceSha256": sources[0][1],
+        **(
+            {"sourceSha256": sources[0][1]}
+            if len(sources) == 1
+            else {
+                "sources": [
+                    {"clip": local_path(src).name, "sha256": digest} for src, digest in sources
+                ],
+                "clipRanges": clip_ranges,
+            }
+        ),
         "requestedOutputs": "both",
         "quality": quality,
         "projection": projection,
@@ -387,6 +752,8 @@ def run(
         "nativeLog": "../native.log",
         "supervision": {"elapsedSeconds": round((datetime.now(UTC) - started).total_seconds(), 1)},
     }
+    if "preview" in exports:
+        report["preview"] = "preview.html"
     (staged / "exports.json").write_text(json.dumps(exports, indent=2) + "\n", encoding="utf-8")
     (staged / "result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     staged.rename(job / "result")

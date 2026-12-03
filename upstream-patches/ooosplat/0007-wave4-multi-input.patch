@@ -1,0 +1,692 @@
+diff --git a/src-tauri/src/bin/splatstudio.rs b/src-tauri/src/bin/splatstudio.rs
+index c9d1c8d..cabc62d 100644
+--- a/src-tauri/src/bin/splatstudio.rs
++++ b/src-tauri/src/bin/splatstudio.rs
+@@ -282,11 +282,19 @@ async fn execute(cli: Cli) -> Result<()> {
+             }
+             let mut analyses = vec![];
+             if let GenerationInputs::Materials { items } = &mut inputs {
++                let collection_size = items.len();
+                 for item in items.iter_mut() {
+                     if video_projection != ooo_splat::video::panorama::VideoProjection::Auto {
+                         item.projection = video_projection;
+                     }
+-                    let a = inspect_new_material(&engines, item, quality, policy).await?;
++                    let a = inspect_new_material_for_collection(
++                        &engines,
++                        item,
++                        quality,
++                        policy,
++                        collection_size,
++                    )
++                    .await?;
+                     item.identity = Some(a.identity.clone());
+                     if !a.projection_detection.requires_choice
+                         && item.projection == ooo_splat::video::panorama::VideoProjection::Auto
+diff --git a/src-tauri/src/engines/colmap.rs b/src-tauri/src/engines/colmap.rs
+index fea82f2..9e216fd 100644
+--- a/src-tauri/src/engines/colmap.rs
++++ b/src-tauri/src/engines/colmap.rs
+@@ -2409,6 +2409,122 @@ pub async fn retrieve_reshoot_pairs(
+     .await
+ }
+ 
++/// Query all non-frozen images against all collection images in a single
++/// vocabulary-tree pass, filtering to cross-source pairs up to `top_k`
++/// distinct neighbors per query image.
++#[allow(clippy::too_many_arguments)]
++pub async fn retrieve_cross_source_pairs(
++    executable: &Path,
++    database: &Path,
++    sources: &[(&str, &[String])],
++    top_k: u32,
++    log: PathBuf,
++    manager: &ProcessManager,
++    observer: Option<ProcessObserver>,
++) -> Result<Vec<(String, String)>> {
++    use crate::process::ProcessUpdate;
++    use std::{
++        collections::{HashMap, HashSet},
++        sync::{Arc, Mutex},
++    };
++    let mut all_names: Vec<String> = Vec::new();
++    let mut query_names: Vec<String> = Vec::new();
++    let mut source_of: HashMap<String, usize> = HashMap::new();
++    let mut max_source_len: usize = 0;
++    for (idx, (id, names)) in sources.iter().enumerate() {
++        max_source_len = max_source_len.max(names.len());
++        for name in *names {
++            all_names.push(name.clone());
++            source_of.insert(name.clone(), idx);
++            if *id != "__source" {
++                query_names.push(name.clone());
++            }
++        }
++    }
++    if query_names.is_empty() || sources.len() < 2 {
++        return Ok(Vec::new());
++    }
++    let directory = database.parent().unwrap_or(Path::new("."));
++    let db_list = directory.join("retrieval-cross-source.txt");
++    let query_list = directory.join("retrieval-cross-query.txt");
++    tokio::fs::write(&db_list, all_names.join("\n")).await?;
++    tokio::fs::write(&query_list, query_names.join("\n")).await?;
++    let vocab = vocabulary::prepare(executable, manager.child_token()).await?;
++    let query_set: HashSet<String> = query_names.iter().cloned().collect();
++    let source_of = Arc::new(source_of);
++    let state_arc = Arc::new(Mutex::new((
++        None::<(String, usize)>,
++        0u32,
++        HashSet::<(String, String)>::new(),
++        Vec::<(String, String)>::new(),
++    )));
++    let output = state_arc.clone();
++    let collector: ProcessObserver = Arc::new(move |update| {
++        if let ProcessUpdate::Line { line, .. } = &update {
++            let mut state = output.lock().expect("cross-source retrieval collector");
++            if let Some((_, rest)) = line.split_once("Querying for image ") {
++                state.0 = rest
++                    .rsplit_once(" [")
++                    .map(|(name, _)| name.to_owned())
++                    .filter(|name| query_set.contains(name))
++                    .and_then(|name| source_of.get(&name).copied().map(|src| (name, src)));
++                state.1 = 0;
++            } else if let Some((_, rest)) = line.split_once("image_name=") {
++                if let Some((cand_name, _)) = rest.rsplit_once(", score=") {
++                    if state.1 < top_k {
++                        if let (Some((query_name, query_src)), Some(&cand_src)) =
++                            (state.0.clone(), source_of.get(cand_name))
++                        {
++                            if cand_src != query_src {
++                                let key = if cand_name <= query_name.as_str() {
++                                    (cand_name.to_owned(), query_name.clone())
++                                } else {
++                                    (query_name.clone(), cand_name.to_owned())
++                                };
++                                if state.2.insert(key) {
++                                    state.3.push((cand_name.to_owned(), query_name));
++                                }
++                                state.1 += 1;
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        if let Some(observer) = &observer {
++            observer(update);
++        }
++    });
++    // Ask COLMAP for enough raw neighbors to survive filtering out same-source
++    // frames without running a quadratic number of vocab_tree_retriever calls.
++    let fetch_num = (top_k as usize)
++        .saturating_add(max_source_len)
++        .clamp(top_k as usize, 200);
++    let args: Vec<OsString> = vec![
++        "vocab_tree_retriever".into(),
++        "--database_path".into(),
++        database.into(),
++        "--vocab_tree_path".into(),
++        vocab.into(),
++        "--database_image_list_path".into(),
++        db_list.into(),
++        "--query_image_list_path".into(),
++        query_list.into(),
++        "--num_images".into(),
++        fetch_num.to_string().into(),
++        "--max_num_features".into(),
++        LOOP_DETECTION_MAX_NUM_FEATURES.into(),
++    ];
++    run_colmap(executable, args, directory, log, manager, Some(collector)).await?;
++    let result = std::mem::take(
++        &mut state_arc
++            .lock()
++            .expect("cross-source retrieval collector")
++            .3,
++    );
++    Ok(result)
++}
++
+ /// Native 0.7.1 sequential loop detection queries every tenth image, using
+ /// fifty candidates and one vocabulary neighbor. Restrict the index to one
+ /// collection source: other videos must not become implicit temporal peers.
+@@ -2551,6 +2667,28 @@ pub async fn map_reshoot(
+     observer: Option<ProcessObserver>,
+ ) -> Result<()> {
+     tokio::fs::create_dir_all(options.output).await?;
++    let effective_policy = MapperBaPolicy {
++        panorama: options.panorama || policy.panorama,
++        ..policy
++    };
++    if options.input.is_none()
++        && options.fixed_cameras.is_none()
++        && try_global_mapper(
++            executable,
++            database,
++            options.images,
++            options.output,
++            Some(options.image_list),
++            database.parent().unwrap_or(options.images),
++            &log,
++            manager,
++            observer.clone(),
++            effective_policy,
++        )
++        .await?
++    {
++        return Ok(());
++    }
+     let mut args = mapper_args(
+         database,
+         options.images,
+@@ -2590,10 +2728,7 @@ pub async fn map_reshoot(
+         log,
+         manager,
+         observer,
+-        MapperBaPolicy {
+-            panorama: options.panorama || policy.panorama,
+-            ..policy
+-        },
++        effective_policy,
+     )
+     .await
+ }
+diff --git a/src-tauri/src/pipeline/generation_policy.rs b/src-tauri/src/pipeline/generation_policy.rs
+index 3ebbc79..0101732 100644
+--- a/src-tauri/src/pipeline/generation_policy.rs
++++ b/src-tauri/src/pipeline/generation_policy.rs
+@@ -163,6 +163,44 @@ impl GenerationPolicy {
+         Ok(self.removal_frame_plan(video, quality, removal_fps))
+     }
+ 
++    /// Multi-clip proportional frame budgeting allows per-clip target FPS down
++    /// to 0.1 FPS (with a 4-frame floor) when a collection contains multiple
++    /// sources, while keeping single-clip bounds unchanged.
++    pub fn frame_plan_for_collection_material(
++        self,
++        video: &VideoInfo,
++        quality: Quality,
++        removal_fps: Option<f64>,
++        collection_size: usize,
++    ) -> Result<FramePlan> {
++        if collection_size <= 1 || removal_fps.is_none() {
++            return self.frame_plan_for_material(video, quality, removal_fps);
++        }
++        if self.version < 5 {
++            return Ok(self.frame_plan(video, quality));
++        }
++        if self.frame_sampling_ratio.is_some() || self.frame_sampling_fps.is_some() {
++            return Err(SplatError::Process(
++                "Per-material removal FPS conflicts with the legacy sampling setting".into(),
++            ));
++        }
++        let removal = removal_fps.unwrap_or(0.0);
++        if !removal.is_finite() || removal < 0.0 || !video.fps.is_finite() || video.fps <= 0.0 {
++            return Err(SplatError::Process("Invalid frame removal FPS".into()));
++        }
++        let target_fps = video.fps - removal;
++        let min_target = 0.1_f64.min(video.fps);
++        if target_fps < min_target - 1e-6 {
++            return Err(SplatError::Process("Invalid frame removal FPS".into()));
++        }
++        if self.version >= 6 && removal <= f64::EPSILON * video.fps.max(1.0) {
++            return Ok(QualityV2FrameSelection.create_all_frames_plan(video, true));
++        }
++        let mut preset = quality.preset();
++        preset.initial_fps = Some(target_fps.max(min_target).min(video.fps));
++        Ok(QualityV2FrameSelection.create_collection_budget_plan(video, &preset))
++    }
++
+     /// Returns the requested sampling-FPS interval for the version-6 removal
+     /// control. Actual displayed endpoints still come from `FramePlan`, since
+     /// frame counts, VFR timing and rounding can make the effective FPS differ.
+@@ -510,6 +548,32 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn collection_budget_allows_sub_one_fps_with_four_frame_floor() {
++        let policy = GenerationPolicy::default();
++        let clip = video(900, 30.); // 30s at 30 fps
++        // Single-clip still rejects target_fps < 1.0 (removal_fps > 29.0)
++        assert!(policy
++            .frame_plan_for_collection_material(&clip, Quality::Balanced, Some(29.5), 1)
++            .is_err());
++        // Multi-clip collection accepts target_fps = 0.5 (removal_fps = 29.5) -> ~15 frames
++        let plan = policy
++            .frame_plan_for_collection_material(&clip, Quality::Balanced, Some(29.5), 20)
++            .unwrap();
++        assert!((plan.sampling_fps - 0.5).abs() < 1e-6);
++        assert!(plan.estimated_frames >= 14 && plan.estimated_frames <= 16);
++        // Very short clip respects 4-frame collection floor instead of 30
++        let short = video(120, 30.); // 4s at 30 fps
++        let short_plan = policy
++            .frame_plan_for_collection_material(&short, Quality::Balanced, Some(29.5), 40)
++            .unwrap();
++        assert!(short_plan.estimated_frames >= 4 && short_plan.estimated_frames < 10);
++        // Still rejects target_fps < 0.1
++        assert!(policy
++            .frame_plan_for_collection_material(&clip, Quality::Balanced, Some(29.95), 20)
++            .is_err());
++    }
++
+     #[test]
+     fn current_policy_keeps_version_six_sampling_bounds_and_can_keep_every_frame() {
+         let policy = GenerationPolicy::default();
+diff --git a/src-tauri/src/pipeline/inputs.rs b/src-tauri/src/pipeline/inputs.rs
+index 0a8a86f..8ab42de 100644
+--- a/src-tauri/src/pipeline/inputs.rs
++++ b/src-tauri/src/pipeline/inputs.rs
+@@ -466,6 +466,7 @@ pub async fn validate_for_camera_policy(
+     }
+     inputs.check_identities()?;
+     if let GenerationInputs::Materials { items } = inputs {
++        let collection_size = items.len();
+         for item in items {
+             if item.frame_removal_fps.is_some()
+                 && !matches!(&item.source, InputSource::Video { .. })
+@@ -474,7 +475,9 @@ pub async fn validate_for_camera_policy(
+                     "Frame removal FPS is supported only for video inputs".into(),
+                 ));
+             }
+-            let a = inspect_material(engines, item, quality, policy).await?;
++            let a =
++                inspect_material_for_collection(engines, item, quality, policy, collection_size)
++                    .await?;
+             validate_camera_grouping_analysis(item, &a, camera_policy)?;
+             projection(item, &a)?;
+             if let Some(images) = a.image_sequence {
+@@ -717,6 +720,16 @@ pub async fn inspect_material(
+     item: &MaterialInput,
+     quality: Quality,
+     policy: GenerationPolicy,
++) -> Result<MaterialAnalysis> {
++    inspect_material_for_collection(engines, item, quality, policy, 1).await
++}
++
++pub async fn inspect_material_for_collection(
++    engines: &EnginePaths,
++    item: &MaterialInput,
++    quality: Quality,
++    policy: GenerationPolicy,
++    collection_size: usize,
+ ) -> Result<MaterialAnalysis> {
+     static CACHE: OnceLock<
+         tokio::sync::Mutex<std::collections::VecDeque<(String, MaterialAnalysis)>>,
+@@ -805,8 +818,12 @@ pub async fn inspect_material(
+     value.id = item.id.clone();
+     value.projection_detection.source_identity = identity;
+     if let Some(video) = value.video.as_ref() {
+-        value.plan =
+-            Some(policy.frame_plan_for_material(video, quality, item.frame_removal_fps)?);
++        value.plan = Some(policy.frame_plan_for_collection_material(
++            video,
++            quality,
++            item.frame_removal_fps,
++            collection_size,
++        )?);
+         value.frame_sampling_range = frame_sampling_range(policy, video, quality)?;
+     } else {
+         value.plan = None;
+@@ -823,7 +840,18 @@ pub async fn inspect_new_material(
+     quality: Quality,
+     policy: GenerationPolicy,
+ ) -> Result<MaterialAnalysis> {
+-    let analysis = inspect_material(engines, item, quality, policy).await?;
++    inspect_new_material_for_collection(engines, item, quality, policy, 1).await
++}
++
++pub async fn inspect_new_material_for_collection(
++    engines: &EnginePaths,
++    item: &MaterialInput,
++    quality: Quality,
++    policy: GenerationPolicy,
++    collection_size: usize,
++) -> Result<MaterialAnalysis> {
++    let analysis =
++        inspect_material_for_collection(engines, item, quality, policy, collection_size).await?;
+     validate_camera_grouping_analysis(item, &analysis, Some(CAMERA_GROUPING_POLICY_VERSION))?;
+     Ok(analysis)
+ }
+diff --git a/src-tauri/src/pipeline/inputs_runner.rs b/src-tauri/src/pipeline/inputs_runner.rs
+index 2da2c3b..b1929d6 100644
+--- a/src-tauri/src/pipeline/inputs_runner.rs
++++ b/src-tauri/src/pipeline/inputs_runner.rs
+@@ -12,6 +12,47 @@ mod gps_resume_validation;
+ #[path = "inputs_runner_tests.rs"]
+ mod tests;
+ 
++/// Global cap on direct cross-source image pairs across all source pairs in a
++/// multi-input collection. Above this threshold, a single `vocab_tree_retriever`
++/// pass retrieves cross-source candidates instead of O(N^2) brute-force pairing.
++pub(crate) const GLOBAL_CROSS_CLIP_PAIR_BUDGET: usize = 25_000;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum CrossClipMatchStrategy {
++    ExhaustiveGpu,
++    DirectPairs,
++    VocabTree { top_k: u32 },
++}
++
++pub(crate) fn select_cross_clip_match_strategy(
++    source_counts: &[usize],
++    has_frozen_source: bool,
++    gpu_active: bool,
++    expanded: bool,
++) -> CrossClipMatchStrategy {
++    let total_images: usize = source_counts.iter().copied().sum();
++    if !has_frozen_source
++        && gpu_active
++        && total_images > 0
++        && total_images <= colmap::GPU_EXHAUSTIVE_FRAME_THRESHOLD
++    {
++        return CrossClipMatchStrategy::ExhaustiveGpu;
++    }
++    let mut total_cross_pairs: usize = 0;
++    for (i, &a) in source_counts.iter().enumerate() {
++        for &b in source_counts.iter().take(i) {
++            total_cross_pairs = total_cross_pairs.saturating_add(a.saturating_mul(b));
++        }
++    }
++    if total_cross_pairs <= GLOBAL_CROSS_CLIP_PAIR_BUDGET {
++        CrossClipMatchStrategy::DirectPairs
++    } else {
++        CrossClipMatchStrategy::VocabTree {
++            top_k: if expanded { 60 } else { 40 },
++        }
++    }
++}
++
+ async fn copy_frozen_reshoot_mask(
+     paths: &ProjectPaths,
+     source: &Path,
+@@ -1257,9 +1298,14 @@ impl PipelineRunner {
+                                     manager.write_state(&paths.state, &state).await?;
+                                     continue;
+                                 }
+-                                let a =
+-                                    inspect_material(&self.engines, item, metadata.quality, policy)
+-                                        .await?;
++                                let a = inspect_material_for_collection(
++                                    &self.engines,
++                                    item,
++                                    metadata.quality,
++                                    policy,
++                                    items.len(),
++                                )
++                                .await?;
+                                 if item.identity.as_ref() != Some(&a.identity) {
+                                     return Err(SplatError::Process("INPUT_CHANGED".into()));
+                                 }
+@@ -1329,7 +1375,7 @@ impl PipelineRunner {
+                                         (r.working_width, r.working_height)
+                                     };
+                                     let prepared = self
+-                                        .prepare_frames(
++                                        .prepare_frames_for_collection(
+                                             item.source.path(),
+                                             metadata.quality,
+                                             &batch.join("frames"),
+@@ -1341,6 +1387,7 @@ impl PipelineRunner {
+                                             Some(target),
+                                             erp,
+                                             item.frame_removal_fps,
++                                            items.len(),
+                                         )
+                                         .await?;
+                                     if let Some(frame) = prepared.video.as_ref().and_then(|video| {
+@@ -2939,6 +2986,31 @@ impl PipelineRunner {
+                 }
+             };
+         }
++        let source_counts: Vec<usize> = c.sources.iter().map(|source| source.names.len()).collect();
++        let has_frozen_source = c.sources.iter().any(|source| source.id == "__source");
++        let match_strategy = select_cross_clip_match_strategy(
++            &source_counts,
++            has_frozen_source,
++            accel.gpu_index().is_some(),
++            expanded,
++        );
++        if match_strategy == CrossClipMatchStrategy::ExhaustiveGpu {
++            let observer = Some(self.process_observer(
++                PipelineStage::Matching,
++                PipelineEngine::Colmap,
++                None,
++                ObserverMode::Matching,
++            ));
++            return colmap::match_exhaustive(
++                &self.engines.colmap,
++                &db,
++                paths.logs.join("colmap.log"),
++                &self.process_manager,
++                observer,
++                accel.gpu_index(),
++            )
++            .await;
++        }
+         let path = paths.colmap.join("input-pairs.txt");
+         let mut pairs = std::io::BufWriter::new(std::fs::File::create(&path)?);
+         let items = match &c.request {
+@@ -2959,33 +3031,13 @@ impl PipelineRunner {
+                     });
+             let ordered_names = Self::collection_source_matching_names(&db, a)?;
+             Self::write_collection_source_pairs(&mut pairs, &ordered_names, sequential)?;
+-            for b in c.sources.iter().take(i) {
+-                if a.names.len().saturating_mul(b.names.len()) <= 20_000 {
++            if match_strategy == CrossClipMatchStrategy::DirectPairs {
++                for b in c.sources.iter().take(i) {
+                     for x in &a.names {
+                         for y in &b.names {
+                             writeln!(pairs, "{x} {y}")?;
+                         }
+                     }
+-                } else {
+-                    let matches = colmap::retrieve_reshoot_pairs(
+-                        &self.engines.colmap,
+-                        &db,
+-                        &b.names,
+-                        &a.names,
+-                        if expanded { 60 } else { 30 },
+-                        paths.logs.join("colmap.log"),
+-                        &self.process_manager,
+-                        Some(self.process_observer(
+-                            PipelineStage::Matching,
+-                            PipelineEngine::Colmap,
+-                            None,
+-                            ObserverMode::Matching,
+-                        )),
+-                    )
+-                    .await?;
+-                    for (x, y) in matches {
+-                        writeln!(pairs, "{x} {y}")?;
+-                    }
+                 }
+             }
+             if sequential && quality.loop_detection_enabled(true) {
+@@ -3008,6 +3060,31 @@ impl PipelineRunner {
+                 }
+             }
+         }
++        if let CrossClipMatchStrategy::VocabTree { top_k } = match_strategy {
++            let source_slices: Vec<(&str, &[String])> = c
++                .sources
++                .iter()
++                .map(|s| (s.id.as_str(), s.names.as_slice()))
++                .collect();
++            let cross_matches = colmap::retrieve_cross_source_pairs(
++                &self.engines.colmap,
++                &db,
++                &source_slices,
++                top_k,
++                paths.logs.join("colmap.log"),
++                &self.process_manager,
++                Some(self.process_observer(
++                    PipelineStage::Matching,
++                    PipelineEngine::Colmap,
++                    None,
++                    ObserverMode::Matching,
++                )),
++            )
++            .await?;
++            for (x, y) in cross_matches {
++                writeln!(pairs, "{x} {y}")?;
++            }
++        }
+         pairs.flush()?;
+         drop(pairs);
+         colmap::match_pairs(
+diff --git a/src-tauri/src/pipeline/inputs_runner_tests.rs b/src-tauri/src/pipeline/inputs_runner_tests.rs
+index 9551620..f565051 100644
+--- a/src-tauri/src/pipeline/inputs_runner_tests.rs
++++ b/src-tauri/src/pipeline/inputs_runner_tests.rs
+@@ -2472,3 +2472,33 @@ async fn invalidated_dataset_archives_then_rebinds_saved_recipe_without_rerunnin
+     assert!(!paths.logs.join("colmap.log").exists());
+     assert!(!paths.logs.join("brush.log").exists());
+ }
++
++#[test]
++fn cross_clip_match_strategy_caps_quadratic_pairs_and_uses_gpu_exhaustive_for_small_sets() {
++    // Small fresh collection on GPU uses fast exhaustive GPU matching
++    assert_eq!(
++        select_cross_clip_match_strategy(&[30, 30, 30], false, true, false),
++        CrossClipMatchStrategy::ExhaustiveGpu
++    );
++    // Frozen source (reshoot) never runs full exhaustive across everything
++    assert_eq!(
++        select_cross_clip_match_strategy(&[30, 30, 30], true, true, false),
++        CrossClipMatchStrategy::DirectPairs
++    );
++    // Medium fresh collection above GPU threshold but within 25k cross pairs uses direct pairs
++    // 3 * 50 = 150 images -> 3 * (50*50) = 7,500 cross pairs <= 25,000
++    assert_eq!(
++        select_cross_clip_match_strategy(&[50, 50, 50], false, true, false),
++        CrossClipMatchStrategy::DirectPairs
++    );
++    // 40 clips of 15 frames = 600 images -> C(40,2) * 225 = 175,500 cross pairs > 25,000
++    let forty_clips = vec![15usize; 40];
++    assert_eq!(
++        select_cross_clip_match_strategy(&forty_clips, false, true, false),
++        CrossClipMatchStrategy::VocabTree { top_k: 40 }
++    );
++    assert_eq!(
++        select_cross_clip_match_strategy(&forty_clips, false, true, true),
++        CrossClipMatchStrategy::VocabTree { top_k: 60 }
++    );
++}
+diff --git a/src-tauri/src/pipeline/runner.rs b/src-tauri/src/pipeline/runner.rs
+index 9c31d1e..cfb4e5a 100644
+--- a/src-tauri/src/pipeline/runner.rs
++++ b/src-tauri/src/pipeline/runner.rs
+@@ -1679,6 +1679,39 @@ impl PipelineRunner {
+         target_dimensions: Option<(u32, u32)>,
+         panorama: bool,
+         frame_removal_fps: Option<f64>,
++    ) -> Result<PreparedFrames> {
++        self.prepare_frames_for_collection(
++            input,
++            quality,
++            output,
++            colmap_output,
++            masks,
++            logs,
++            planner_enabled,
++            probed_video,
++            target_dimensions,
++            panorama,
++            frame_removal_fps,
++            1,
++        )
++        .await
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub async fn prepare_frames_for_collection(
++        &self,
++        input: &Path,
++        quality: Quality,
++        output: &Path,
++        colmap_output: &Path,
++        masks: &Path,
++        logs: Option<&Path>,
++        planner_enabled: bool,
++        probed_video: Option<VideoInfo>,
++        target_dimensions: Option<(u32, u32)>,
++        panorama: bool,
++        frame_removal_fps: Option<f64>,
++        collection_size: usize,
+     ) -> Result<PreparedFrames> {
+         self.authorize_external_path(input)?;
+         self.events
+@@ -1712,7 +1745,12 @@ impl PipelineRunner {
+         self.events
+             .stage(PipelineStage::PlanningFrames, 0.0, "正在规划均匀抽帧");
+         let mut plan = if let Some(policy) = self.policy() {
+-            policy.frame_plan_for_material(&video, quality, frame_removal_fps)?
++            policy.frame_plan_for_collection_material(
++                &video,
++                quality,
++                frame_removal_fps,
++                collection_size,
++            )?
+         } else if planner_enabled {
+             QualityV2FrameSelection.create_plan(&video, &quality.preset())
+         } else {
+diff --git a/src-tauri/src/video/frame_plan.rs b/src-tauri/src/video/frame_plan.rs
+index 1ea1e05..b45b660 100644
+--- a/src-tauri/src/video/frame_plan.rs
++++ b/src-tauri/src/video/frame_plan.rs
+@@ -5,6 +5,8 @@ use crate::{
+     video::VideoInfo,
+ };
+ 
++pub const MIN_COLLECTION_CLIP_FRAMES: u64 = 4;
++
+ pub fn minimum_selected_frames() -> u64 {
+     pipeline_optimization_config()
+         .shared
+@@ -195,16 +197,44 @@ impl QualityV2FrameSelection {
+         self.create_plan_with_source(video, preset, true)
+     }
+ 
++    pub fn create_collection_budget_plan(
++        &self,
++        video: &VideoInfo,
++        preset: &QualityPreset,
++    ) -> FramePlan {
++        self.create_plan_with_source_and_min_frames(
++            video,
++            preset,
++            true,
++            MIN_COLLECTION_CLIP_FRAMES,
++        )
++    }
++
+     fn create_plan_with_source(
+         &self,
+         video: &VideoInfo,
+         preset: &QualityPreset,
+         source: bool,
++    ) -> FramePlan {
++        self.create_plan_with_source_and_min_frames(
++            video,
++            preset,
++            source,
++            minimum_selected_frames(),
++        )
++    }
++
++    fn create_plan_with_source_and_min_frames(
++        &self,
++        video: &VideoInfo,
++        preset: &QualityPreset,
++        source: bool,
++        min_frames: u64,
+     ) -> FramePlan {
+         if video.total_frames == 0 || video.fps <= 0.0 || video.duration <= 0.0 {
+             return FramePlan::default();
+         }
+-        let minimum_required_fps = minimum_selected_frames() as f64 / video.duration;
++        let minimum_required_fps = min_frames as f64 / video.duration;
+         let initial_fps = preset
+             .initial_fps
+             .map(|fps| fps.max(minimum_required_fps).min(video.fps))
