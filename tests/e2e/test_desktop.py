@@ -15,6 +15,12 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows Tk desk
 _INTERPRETER: list[tkinter.Tk] = []
 
 
+def _require_tkdnd(app: object) -> None:
+    enabled = getattr(app, "drop_enabled", False)
+    if not enabled:
+        pytest.skip("tkdnd unavailable on this host (CI runners often lack the Tcl extension)")
+
+
 def new_root() -> tkinter.Toplevel:
     if not _INTERPRETER:
         interpreter = tkinter.Tk()
@@ -398,7 +404,7 @@ def test_dropped_files_start_a_new_project_and_unsupported_files_are_named(
     root.withdraw()
     try:
         app = desktop.CaseWorkspace(root, upstream=str(tmp_path))
-        assert app.drop_enabled, "tkdnd did not load"
+        _require_tkdnd(app)
         assert "drop videos, photos or folders" in app.drop_hint.get()
         assert app.view == "start"
         # Exactly what tkdnd runs on a drop: the bound script with %D as a Tcl list.
@@ -434,6 +440,7 @@ def test_drop_on_the_sources_window_adds_to_the_open_project(
     root.withdraw()
     try:
         app = desktop.CaseWorkspace(root, upstream=str(tmp_path))
+        _require_tkdnd(app)
         app.open_project(project)
         pump(root, lambda: not app.busy)
         added: list[tuple[Path, ...]] = []
