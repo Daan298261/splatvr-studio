@@ -1,0 +1,16 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scripts/vive_room.gd" id="1_vive"]
+
+[node name="Room" type="Node3D"]
+script = ExtResource("1_vive")
+
+[node name="XROrigin3D" type="XROrigin3D" parent="."]
+
+[node name="XRCamera3D" type="XRCamera3D" parent="XROrigin3D"]
+
+[node name="Splats" type="Node3D" parent="."]
+
+[node name="DesktopCamera" type="Camera3D" parent="."]
+current = true
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.65, 3)

@@ -9,6 +9,7 @@ from .media import ffprobe_executable
 from .projects import import_video
 from .scene_package import export_package, unpack_package
 from .sources import import_collection
+from .vive_package import export_vive_package
 
 
 def main() -> int:
@@ -32,6 +33,10 @@ def main() -> int:
     unpacker = commands.add_parser("unpack-scene", help="Verify and unpack a scene package locally")
     unpacker.add_argument("archive", type=Path)
     unpacker.add_argument("output", type=Path)
+    vive = commands.add_parser("pack-vive", help="Bake a metric scene and package it for the Vive")
+    vive.add_argument("result", type=Path)
+    vive.add_argument("output", type=Path)
+    vive.add_argument("--height-cm", default="165", help="Recording camera height in centimetres")
     args = parser.parse_args()
     try:
         if args.command == "doctor":
@@ -45,6 +50,10 @@ def main() -> int:
             sys.stdout.write(f"{created}\n")
         elif args.command == "pack-scene":
             sys.stdout.write(f"{export_package(args.result, args.output)}\n")
+        elif args.command == "pack-vive":
+            sys.stdout.write(
+                f"{export_vive_package(args.result, args.output, args.height_cm)}\n"
+            )
         else:
             sys.stdout.write(f"{unpack_package(args.archive, args.output)}\n")
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:

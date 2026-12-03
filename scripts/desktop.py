@@ -18,11 +18,19 @@ from typing import Any, cast
 
 from reconstruct import ContinueCheck, RunInterrupted, continue_check, engine_tools, reconstruct
 
-from splatvr_studio import dnd, lingbot
+from splatvr_studio import dnd, lingbot, lingbot_v2
 from splatvr_studio.checkpoints import RESUMABLE, attempts, set_aside_work
 from splatvr_studio.frame_budget import ClipSpec, allocate_frame_budget, parse_frame_rate
-from splatvr_studio.masking import DESKTOP_MASK_CHOICES, DESKTOP_VALUES, MaskMode, parse_mask_settings, preview_overlay
+from splatvr_studio.godot_viewer import launch as launch_godot
+from splatvr_studio.godot_viewer import prepare_from_package
 from splatvr_studio.local_files import local_path
+from splatvr_studio.masking import (
+    DESKTOP_MASK_CHOICES,
+    DESKTOP_VALUES,
+    MaskMode,
+    parse_mask_settings,
+    preview_overlay,
+)
 from splatvr_studio.native_process import NativeHung, NativeStopped, RunControl, run_supervised
 from splatvr_studio.progress import (
     EtaTracker,
@@ -40,8 +48,11 @@ from splatvr_studio.reconstruction import (
     supports_erp,
 )
 from splatvr_studio.resources import ResourceMonitor, Snapshot
+from splatvr_studio.room_scale import parse_capture_height_cm
+from splatvr_studio.run_queue import ordered_methods, run_queue
 from splatvr_studio.scene_package import export_package
 from splatvr_studio.sources import import_collection, revise_sources, scan_folder, source_inventory
+from splatvr_studio.vive_package import export_vive_package, stage_vive_scene
 from splatvr_studio.workspace import RunSummary, last_run, recent, remember
 
 NAVY = "#062745"
@@ -78,6 +89,15 @@ LINGBOT_INSTALL = (
     " 9 GB (PyTorch CUDA plus the 4.6 GB Apache-2.0 checkpoint, pinned by SHA-256) into your"
     " local app data. Afterwards it runs fully offline. Nothing is sent anywhere."
 )
+LINGBOT_V2 = "LingBot-Map v2 (experimental) \u00b7 learned poses + Brush"
+LINGBOT_V2_NOTE = (
+    "LingBot-Map v2 (experimental): a separate learned-pose model, then the same Brush publish"
+    f" path. {lingbot_v2.LICENSE_NOTICE}"
+)
+LINGBOT_V2_INSTALL = (
+    "LingBot-Map v2 is not installed yet. Download it now? "
+    f"{lingbot_v2.LICENSE_NOTICE} Nothing is sent except this one-time download."
+)
 BACKENDS = {
     "OOOSplat \u00b7 COLMAP + Brush": "",
     LINGBOT: "",
@@ -85,6 +105,7 @@ BACKENDS = {
         "Hybrid needs LingBot-Map first, plus validated pose alignment against COLMAP"
         " (ADR 0003). Until then OOOSplat makes both the point cloud and the splats."
     ),
+    LINGBOT_V2: "",
 }
 STAGES = {
     "Created": "Preparing input",
@@ -106,6 +127,11 @@ def section(parent: tk.Misc, title: str) -> tk.Frame:
         anchor="w", padx=20, pady=(12, 8)
     )
     return frame
+
+
+def _stop_frame_extract(control: RunControl) -> None:
+    if control.stop.is_set():
+        raise lingbot.LingBotInterrupted("stopped", "Stopped")
 
 
 def progress_tail(log: Path) -> tuple[float, str] | None:
@@ -197,6 +223,10 @@ class CaseWorkspace:
         self.want_splats = tk.BooleanVar(value=True)
         self.backend = tk.StringVar(value=next(iter(BACKENDS)))
         self.backend_note = tk.StringVar(value="")
+        self.also_v1 = tk.BooleanVar(value=False)
+        self.also_v2 = tk.BooleanVar(value=False)
+        self.capture_height = tk.StringVar(value="165")
+        self.result_lines: list[str] = []
         self.metadata = tk.StringVar(
             value="Select video clips or photos from the same static scene."
         )
@@ -216,6 +246,7 @@ class CaseWorkspace:
         self.output: Path | None = None
         self.has_preview = False
         self.has_pair = False
+        self.has_gaussian = False
         self.clip_alignment: list[dict[str, object]] = []
         self.busy = False
         self.control: RunControl | None = None
@@ -488,6 +519,29 @@ class CaseWorkspace:
             justify="left",
             wraplength=560,
         ).pack(anchor="w", pady=(0, 6))
+        also = tk.Frame(fields, bg=PAPER)
+        also.pack(fill="x", pady=(0, 6))
+        for label, variable in (
+            ("Also run LingBot-Map", self.also_v1),
+            ("Also run LingBot-Map v2", self.also_v2),
+        ):
+            option = ttk.Checkbutton(also, text=label, variable=variable)
+            option.pack(side="left", padx=(0, 12))
+            self.inputs.append(option)
+        tk.Label(also, text="Camera height (cm)", bg=PAPER, fg=INK, font=(FONT, 10, "bold")).pack(
+            side="left"
+        )
+        self.height_spin = ttk.Spinbox(
+            also,
+            from_=150,
+            to=180,
+            increment=1,
+            textvariable=self.capture_height,
+            width=6,
+            justify="center",
+        )
+        self.height_spin.pack(side="left", padx=(8, 0))
+        self.inputs.append(self.height_spin)
         self.preview_check = ttk.Checkbutton(
             fields, text="Include offline preview", variable=self.preview
         )
@@ -545,6 +599,10 @@ class CaseWorkspace:
         self.project_button.pack(side="left", padx=(0, 7))
         self.package_button = ttk.Button(more, text="Package scene…", command=self.package_scene)
         self.package_button.pack(side="left")
+        self.vive_button = ttk.Button(more, text="Package for Vive…", command=self.package_vive)
+        self.vive_button.pack(side="left", padx=(7, 0))
+        self.godot_button = ttk.Button(more, text="Open Godot viewer", command=self.open_godot)
+        self.godot_button.pack(side="left", padx=(7, 0))
         self.alignment_button = ttk.Button(
             results, text="Clip alignment…", command=self.show_alignment
         )
@@ -718,7 +776,7 @@ class CaseWorkspace:
         self.source.set("")
         self.destination.set("")
         self.output = self.log = None
-        self.has_preview = self.has_pair = False
+        self.has_preview = self.has_pair = self.has_gaussian = False
         self.clip_alignment = []
         self.summary = None
         self.resumable = False
@@ -1087,13 +1145,24 @@ class CaseWorkspace:
         if not (cloud or splats):
             return
         outputs = "both" if cloud and splats else "cloud" if cloud else "splat"
-        if self.backend.get() == LINGBOT:
-            preview = splats and self.preview.get()
-            self.run_lingbot(project, upstream, fps, quality, projection, preview=preview)
-            return
         preview = splats and self.preview.get()
+        try:
+            self.capture_cm()
+        except ValueError as error:
+            messagebox.showerror("Camera height", str(error), parent=self.root)
+            return
+        learned = self.also_v1.get() or self.also_v2.get()
+        learned = learned or self.backend.get() in {LINGBOT, LINGBOT_V2}
+        methods = self.available_methods(self.chosen_methods(projection))
+        if projection == "equirectangular" and learned:
+            self.backend_note.set("360° runs use OOOSplat. LingBot-Map stays perspective only.")
+        if not methods:
+            if self.backend.get() in {LINGBOT, LINGBOT_V2}:
+                self.backend.set(next(iter(BACKENDS)))
+            return
         if (
-            self.resumable
+            "ooosplat" in methods
+            and self.resumable
             and self.summary is not None
             and self.summary.unfinished
             and not messagebox.askyesno(
@@ -1105,26 +1174,34 @@ class CaseWorkspace:
             )
         ):
             return
-        self.history_key = history_key(projection, quality)
-
-        auto_budget = self.auto_budget.get()
-        self.launch(
-            "Preparing reconstruction",
-            "Starting the local engine.",
-            lambda control: reconstruct(
-                project,
-                upstream,
-                fps,
-                quality,
-                projection=projection,
-                outputs=outputs,
-                preview=preview,
-                on_log=lambda path: self.events.put(("log", path)),
-                control=control,
-                auto_budget=auto_budget,
-                mask_settings=self.mask_settings_for_ui(),
-            ),
-        )
+        if methods == ["lingbot-map"]:
+            self.run_lingbot(project, upstream, fps, quality, projection, preview=preview)
+            return
+        if methods == ["lingbot-map-v2"]:
+            self.run_lingbot_v2(project, upstream, fps, quality, projection, preview=preview)
+            return
+        if methods == ["ooosplat"]:
+            self.history_key = history_key(projection, quality)
+            auto_budget = self.auto_budget.get()
+            self.launch(
+                "Preparing reconstruction",
+                "Starting the local engine.",
+                lambda control: reconstruct(
+                    project,
+                    upstream,
+                    fps,
+                    quality,
+                    projection=projection,
+                    outputs=outputs,
+                    preview=preview,
+                    on_log=lambda path: self.events.put(("log", path)),
+                    control=control,
+                    auto_budget=auto_budget,
+                    mask_settings=self.mask_settings_for_ui(),
+                ),
+            )
+            return
+        self.run_selected(project, upstream, methods, fps, quality, projection, outputs, preview)
 
     def run_lingbot(
         self,
@@ -1166,6 +1243,230 @@ class CaseWorkspace:
             "Preparing LingBot-Map",
             "Verifying sources and starting the local LingBot-Map backend (offline).",
             work,
+        )
+
+    def capture_cm(self) -> float:
+        return parse_capture_height_cm(self.capture_height.get())
+
+    def chosen_methods(self, projection: str) -> list[str]:
+        primary = {LINGBOT: "lingbot-map", LINGBOT_V2: "lingbot-map-v2"}.get(
+            self.backend.get(), "ooosplat"
+        )
+        selected = [primary]
+        if self.also_v1.get():
+            selected.append("lingbot-map")
+        if self.also_v2.get():
+            selected.append("lingbot-map-v2")
+        return ordered_methods(selected, equirectangular=projection == "equirectangular")
+
+    def available_methods(self, methods: list[str]) -> list[str]:
+        kept: list[str] = []
+        notes: list[str] = []
+        for name in methods:
+            problem = ""
+            if name == "lingbot-map":
+                problem = lingbot.status()
+            elif name == "lingbot-map-v2":
+                problem = lingbot_v2.status()
+            if problem:
+                notes.append(problem)
+            else:
+                kept.append(name)
+        if notes:
+            self.backend_note.set(" ".join(notes))
+        return kept
+
+    def run_lingbot_v2(
+        self,
+        project: Path,
+        upstream: Path,
+        fps: float,
+        quality: str,
+        projection: str,
+        *,
+        preview: bool = False,
+    ) -> None:
+        problem = lingbot_v2.status()
+        if problem:
+            self.backend_note.set(problem)
+            return
+
+        def work(control: RunControl) -> Path:
+            return self._lingbot_call(
+                project,
+                upstream,
+                control,
+                "lingbot-map-v2",
+                None,
+                preview,
+                fps,
+                quality,
+                projection,
+            )
+
+        self.launch(
+            "Preparing LingBot-Map v2",
+            "Verifying sources and starting LingBot-Map v2 offline.",
+            work,
+        )
+
+    def _lingbot_call(
+        self,
+        project: Path,
+        upstream: Path,
+        control: RunControl,
+        backend: str,
+        frames: Path | None,
+        preview: bool,
+        fps: float,
+        quality: str,
+        projection: str,
+    ) -> Path:
+        sources = project_sources(project)
+        common: dict[str, object] = {
+            "projection": projection,
+            "preview": preview,
+            "upstream": upstream if preview else None,
+            "scripts": Path(__file__).resolve().parent,
+            "package": Path(lingbot.__file__).resolve().parents[1],
+            "on_log": lambda path: self.events.put(("log", path)),
+            "control": control,
+            "prepared_frames": frames,
+        }
+        if backend == "lingbot-map-v2":
+            return lingbot.run(
+                project,
+                sources,
+                engine_tools(upstream),
+                fps,
+                quality,
+                installation=lingbot_v2.installation(),
+                backend_name=lingbot_v2.BACKEND,
+                coordinate_world=lingbot_v2.COORDINATES,
+                job_prefix="lingbot-v2",
+                infer_script="lingbot_v2_infer.py",
+                status_check=lingbot_v2.status,
+                **common,  # type: ignore[arg-type]
+            )
+        return lingbot.run(
+            project,
+            sources,
+            engine_tools(upstream),
+            fps,
+            quality,
+            **common,  # type: ignore[arg-type]
+        )
+
+    def run_selected(
+        self,
+        project: Path,
+        upstream: Path,
+        methods: list[str],
+        fps: float,
+        quality: str,
+        projection: str,
+        outputs: str,
+        preview: bool,
+    ) -> None:
+        """Run the selected methods one after another and list each result as it validates."""
+        self.history_key = history_key(projection, quality)
+        self.result_lines = []
+        auto_budget = self.auto_budget.get()
+        mask_settings = self.mask_settings_for_ui()
+        control = RunControl()
+        holder: dict[str, Path | None] = {"frames": None}
+        prep: threading.Thread | None = None
+        if "ooosplat" in methods and any(name.startswith("lingbot") for name in methods):
+            frames = project / "cache" / f"lingbot-frames-{time.time_ns()}"
+
+            def prepare() -> None:
+                try:
+
+                    def step(command: list[str]) -> None:
+                        _stop_frame_extract(control)
+                        subprocess.run(command, check=True)
+
+                    lingbot.stage_sources_frames(
+                        project_sources(project),
+                        frames,
+                        fps,
+                        engine_tools(upstream)["ffmpeg"],
+                        step,
+                        ffprobe=engine_tools(upstream).get("ffprobe"),
+                        quality=quality,
+                    )
+                    holder["frames"] = frames
+                except (
+                    OSError,
+                    ValueError,
+                    subprocess.SubprocessError,
+                    lingbot.LingBotInterrupted,
+                ):
+                    holder["frames"] = None
+
+            prep = threading.Thread(target=prepare)
+            prep.start()
+
+        def publish(report: object) -> None:
+            path = report if isinstance(report, Path) else Path(str(report))
+            result = json.loads(path.read_text("utf-8"))
+            exports = json.loads(path.with_name("exports.json").read_text("utf-8"))
+            self.events.put(("published", (path.parent, result, exports)))
+
+        def make_job(name: str):  # type: ignore[no-untyped-def]
+            def work(active: RunControl) -> Path:
+                if prep is not None and name != "ooosplat":
+                    prep.join()
+                if name == "ooosplat":
+                    return reconstruct(
+                        project,
+                        upstream,
+                        fps,
+                        quality,
+                        projection=projection,
+                        outputs=outputs,
+                        preview=preview,
+                        on_log=lambda path: self.events.put(("log", path)),
+                        control=active,
+                        auto_budget=auto_budget,
+                        mask_settings=mask_settings,
+                    )
+                return self._lingbot_call(
+                    project,
+                    upstream,
+                    active,
+                    name,
+                    holder.get("frames"),
+                    preview,
+                    fps,
+                    quality,
+                    projection,
+                )
+
+            return work
+
+        jobs = [make_job(name) for name in methods]
+
+        def worker() -> tuple[str, object]:
+            try:
+                _published, failure = run_queue(jobs, control, publish)
+            finally:
+                if prep is not None:
+                    prep.join()
+            if isinstance(failure, (RunInterrupted, lingbot.LingBotInterrupted)):
+                return "interrupted", (failure.status, str(failure))
+            if failure is not None:
+                return "error", str(failure)
+            if control.stop.is_set():
+                return "interrupted", ("stopped", "Stopped before the next method.")
+            return "queue-done", len(methods)
+
+        self.log = None
+        self.control = control
+        self.start(
+            "Preparing reconstruction",
+            "Running the selected methods one at a time on one GPU.",
+            worker,
         )
 
     def resume(self) -> None:
@@ -1263,6 +1564,57 @@ class CaseWorkspace:
                 lambda: ("package", export_package(result, Path(path))),
             )
 
+    def package_vive(self) -> None:
+        result = self.output
+        if result is None or self.busy or not self.has_gaussian:
+            return
+        try:
+            height = self.capture_cm()
+        except ValueError as error:
+            messagebox.showerror("Camera height", str(error), parent=self.root)
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Save Vive package",
+            defaultextension=".zip",
+            filetypes=[("Vive scene", "*.zip")],
+        )
+        if path:
+            self.log = None
+            self.start(
+                "Packaging for Vive",
+                "Baking a metric Gaussian scene for the two-base-station headset.",
+                lambda: ("vive-package", export_vive_package(result, Path(path), height)),
+            )
+
+    def open_godot(self) -> None:
+        result = self.output
+        if result is None or self.busy or not self.has_gaussian:
+            return
+        try:
+            height = self.capture_cm()
+        except ValueError as error:
+            messagebox.showerror("Camera height", str(error), parent=self.root)
+            return
+
+        def job() -> tuple[str, object]:
+            scene = result / "vive-scene"
+            index = 2
+            while scene.exists():
+                scene = result / f"vive-scene-{index}"
+                index += 1
+            stage_vive_scene(result, scene, height)
+            project = scene.with_name(scene.name + "-godot")
+            prepare_from_package(scene, project)
+            process = launch_godot(project)
+            return "godot", (str(project), process is not None)
+
+        self.start(
+            "Preparing Godot viewer",
+            "Baking the metric scene into a local Godot project.",
+            job,
+        )
+
     def poll(self) -> None:
         while True:
             try:
@@ -1275,6 +1627,8 @@ class CaseWorkspace:
                 self.on_continue(value)
             elif kind == "resources":
                 self.show_resources(cast(Snapshot, value))
+            elif kind == "published":
+                self.apply_result(value, final=False)
             else:
                 self.finish(kind, value)
         if self.busy and self.log is not None:
@@ -1318,6 +1672,51 @@ class CaseWorkspace:
         )
         self.timing.set(f"Completed stages: {done}" if done else "")
 
+    def apply_result(self, value: object, *, final: bool) -> None:
+        self.output, report, exports = cast(tuple[Path, dict[str, Any], dict[str, Any]], value)
+        self.has_preview = report.get("preview") == "preview.html"
+        learned = str(report.get("backend", "")).startswith("lingbot-map")
+        self.has_gaussian = "scene" in exports
+        # Scene packages need the COLMAP-aligned pair; LingBot output has its own frame.
+        self.has_pair = "scene" in exports and "points" in exports and not learned
+        self.clip_alignment = report.get("clipAlignment", []) if final else self.clip_alignment
+        if final:
+            self.percent.set(100)
+            self.stage.configure(fg=GREEN)
+            self.activity.set("Export complete")
+        else:
+            self.activity.set("Result ready — next method is still running")
+        registered = (
+            f"{report['registeredViews']:,} of {report['candidateViews']:,} views registered."
+        )
+        warning = " Limited coverage. Inspect the scene." if report["coverageNeedsReview"] else ""
+        unaligned = sum(row["status"] == "unaligned" for row in self.clip_alignment)
+        omitted = (
+            f" {unaligned} of {len(self.clip_alignment)} clips did not align." if unaligned else ""
+        )
+        self.detail.set(registered + warning + omitted)
+        if learned:
+            self.detail.set(
+                f"{report.get('backend', 'LingBot-Map')} estimated {report['registeredViews']:,}"
+                " camera poses. Learned poses have no SfM evidence; inspect the scene."
+            )
+        lines = [str(report.get("backend", "reconstruction"))]
+        if "scene" in exports:
+            lines.append(f"{exports['scene']['vertices']:,} Gaussian splats")
+        if "points" in exports:
+            kind_text = (
+                "predicted XYZ/RGB points"
+                if learned
+                else "sparse XYZ/RGB points"
+            )
+            lines.append(f"{exports['points']['vertices']:,} {kind_text}")
+        entry = "\n".join(lines)
+        if final and not self.result_lines:
+            self.result_lines = [entry]
+        elif not final:
+            self.result_lines.append(entry)
+        self.result_text.set("\n\n".join(self.result_lines))
+
     def finish(self, kind: str, value: object) -> None:
         self.busy = False
         self.control = None
@@ -1329,6 +1728,13 @@ class CaseWorkspace:
             self.backend.set(LINGBOT)
             self.backend_note.set(LINGBOT_NOTE)
             self.activity.set("LingBot-Map installed")
+            self.detail.set(f"Installed in {value}. It now runs offline.")
+            self.refresh_controls()
+            return
+        if kind == "lingbot-v2":
+            self.backend.set(LINGBOT_V2)
+            self.backend_note.set(LINGBOT_V2_NOTE)
+            self.activity.set("LingBot-Map v2 installed")
             self.detail.set(f"Installed in {value}. It now runs offline.")
             self.refresh_controls()
             return
@@ -1371,6 +1777,8 @@ class CaseWorkspace:
             self.output = self.log = None
             self.has_preview = False
             self.has_pair = False
+            self.has_gaussian = False
+            self.result_lines = []
             self.clip_alignment = []
             self.result_text.set("Artifacts appear after a successful run.")
             self.activity.set("Source verified")
@@ -1381,44 +1789,28 @@ class CaseWorkspace:
                 if opened is not None:
                     remember(opened)
         elif kind == "result":
-            self.output, report, exports = cast(tuple[Path, dict[str, Any], dict[str, Any]], value)
-            self.has_preview = report.get("preview") == "preview.html"
-            learned = report.get("backend") == "lingbot-map"
-            # Scene packages need the COLMAP-aligned pair; LingBot output has its own frame.
-            self.has_pair = "scene" in exports and "points" in exports and not learned
-            self.clip_alignment = report.get("clipAlignment", [])
+            self.apply_result(value, final=True)
+        elif kind == "queue-done":
             self.percent.set(100)
             self.stage.configure(fg=GREEN)
-            self.activity.set("Export complete")
-            registered = (
-                f"{report['registeredViews']:,} of {report['candidateViews']:,} views registered."
-            )
-            warning = (
-                " Limited coverage. Inspect the scene." if report["coverageNeedsReview"] else ""
-            )
-            unaligned = sum(row["status"] == "unaligned" for row in self.clip_alignment)
-            omitted = (
-                f" {unaligned} of {len(self.clip_alignment)} clips did not align."
-                if unaligned
-                else ""
-            )
-            self.detail.set(registered + warning + omitted)
-            if learned:
+            self.activity.set("Exports complete")
+            self.detail.set(f"{value} method(s) published.")
+        elif kind == "vive-package":
+            self.percent.set(100)
+            self.stage.configure(fg=GREEN)
+            self.activity.set("Vive package saved")
+            self.detail.set(str(value))
+        elif kind == "godot":
+            folder, started = cast(tuple[str, bool], value)
+            self.percent.set(100)
+            self.stage.configure(fg=GREEN)
+            self.activity.set("Godot viewer ready")
+            if started:
+                self.detail.set(f"Opened {folder}. A Vive pass is still required.")
+            else:
                 self.detail.set(
-                    f"LingBot-Map estimated {report['registeredViews']:,} camera poses. Learned"
-                    " poses have no SfM evidence; inspect the scene."
+                    f"Godot was not found. Project: {folder}. Set SPLATVR_GODOT to a local binary."
                 )
-            lines = []
-            if "scene" in exports:
-                lines.append(f"{exports['scene']['vertices']:,} Gaussian splats")
-            if "points" in exports:
-                kind_text = (
-                    "predicted XYZ/RGB points (LingBot-Map)"
-                    if learned
-                    else ("sparse XYZ/RGB points")
-                )
-                lines.append(f"{exports['points']['vertices']:,} {kind_text}")
-            self.result_text.set("\n".join(lines))
         elif kind == "interrupted":
             status, message = value  # type: ignore[misc]
             self.stage.configure(fg=BLUE if status in {"paused", "stopped"} else RED)
@@ -1489,6 +1881,9 @@ class CaseWorkspace:
         self.files_button.state(["disabled"] if self.output is None else ["!disabled"])
         self.project_button.state(["disabled"] if self.project is None else ["!disabled"])
         self.package_button.state(["disabled"] if not self.has_pair or self.busy else ["!disabled"])
+        can_vive = self.has_gaussian and not self.busy
+        self.vive_button.state(["!disabled"] if can_vive else ["disabled"])
+        self.godot_button.state(["!disabled"] if can_vive else ["disabled"])
         self.preview_button.state(["!disabled"] if self.has_preview else ["disabled"])
         self.alignment_button.state(["!disabled"] if self.clip_alignment else ["disabled"])
         self.refresh_mask_controls()
@@ -1505,6 +1900,22 @@ class CaseWorkspace:
                 "Install LingBot-Map", LINGBOT_INSTALL, parent=self.root
             ):
                 self.install_lingbot()
+            return
+        if self.backend.get() == LINGBOT_V2:
+            problem = lingbot_v2.status()
+            if not problem:
+                self.backend_note.set(LINGBOT_V2_NOTE)
+                return
+            self.backend.set(next(iter(BACKENDS)))
+            self.backend_note.set(problem)
+            if (
+                problem != lingbot_v2.FLASHINFER_MISSING
+                and not self.busy
+                and messagebox.askyesno(
+                    "Install LingBot-Map v2", LINGBOT_V2_INSTALL, parent=self.root
+                )
+            ):
+                self.install_lingbot_v2()
             return
         reason = BACKENDS.get(self.backend.get(), "")
         if reason:
@@ -1546,6 +1957,56 @@ class CaseWorkspace:
         self.log = None
         self.control = control
         self.start("Installing LingBot-Map", "Downloading once; this can take a while.", job)
+
+    def install_lingbot_v2(self) -> None:
+        if self.busy:
+            return
+        root = lingbot_v2.home()
+        script = Path(__file__).resolve().with_name("lingbot_v2_install.py")
+        python = Path(sys.executable)
+        if python.name.lower() == "pythonw.exe" and python.with_name("python.exe").is_file():
+            python = python.with_name("python.exe")
+        events, control = self.events, RunControl()
+
+        def job() -> tuple[str, object]:
+            root.mkdir(parents=True, exist_ok=True)
+            log = root / "install.log"
+            log.write_text("", encoding="utf-8")
+            events.put(("log", log))
+            try:
+                report = run_supervised(
+                    [
+                        str(python),
+                        "-B",
+                        str(script),
+                        "--root",
+                        str(root),
+                        "--accept-license",
+                    ],
+                    cwd=root,
+                    env=lingbot.offline_env() | {"HF_HUB_OFFLINE": "0"},
+                    log=log,
+                    control=control,
+                    idle_limit_s=1800,
+                )
+            except (NativeStopped, NativeHung) as error:
+                return "interrupted", ("stopped", f"LingBot-Map v2 install stopped: {error}")
+            problem = lingbot_v2.status()
+            if report.outcome != "completed" or problem == lingbot_v2.NOT_INSTALLED:
+                return "error", f"LingBot-Map v2 install failed. See {log}"
+            if problem == lingbot_v2.FLASHINFER_MISSING:
+                return "error", problem
+            if problem:
+                return "error", problem
+            return "lingbot-v2", str(root)
+
+        self.log = None
+        self.control = control
+        self.start(
+            "Installing LingBot-Map v2",
+            "Downloading once for internal educational use; this can take a while.",
+            job,
+        )
 
     def show_sources(self) -> None:
         project = self.project

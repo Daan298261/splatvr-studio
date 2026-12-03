@@ -341,6 +341,7 @@ def test_backend_selector_explains_unavailable_backends(
     root.withdraw()
     try:
         app = desktop.CaseWorkspace(root, upstream=str(tmp_path))
+        assert app.capture_height.get() == "165"
         names = list(desktop.BACKENDS)
         assert app.backend.get() == names[0] and app.backend_note.get() == ""
         assert tuple(app.backend_box.cget("values")) == tuple(names)

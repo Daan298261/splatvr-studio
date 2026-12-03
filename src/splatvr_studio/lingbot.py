@@ -101,6 +101,7 @@ def home() -> Path:
 @dataclass(frozen=True)
 class Installation:
     root: Path
+    checkpoint_name: str = CHECKPOINT
 
     @property
     def python(self) -> Path:
@@ -112,7 +113,7 @@ class Installation:
 
     @property
     def checkpoint(self) -> Path:
-        return self.root / "weights" / CHECKPOINT
+        return self.root / "weights" / self.checkpoint_name
 
     @property
     def marker(self) -> Path:
@@ -559,6 +560,33 @@ def _link_or_copy(source: Path, target: Path) -> None:
         shutil.copyfile(source, target)
 
 
+def _adopt_frames(prepared: Path, frames: Path) -> tuple[list[str], list[dict[str, object]]]:
+    """Reuse frames extracted while another method held the GPU."""
+    frames.mkdir(parents=True, exist_ok=True)
+    sources = sorted(path for path in prepared.iterdir() if path.suffix.lower() == ".jpg")
+    if len(sources) < 2:
+        raise ValueError("Prepared LingBot frames are incomplete.")
+    names: list[str] = []
+    for source in sources:
+        target = frames / source.name
+        if not target.exists():
+            _link_or_copy(source, target)
+        names.append(source.name)
+    names.sort()
+    if names[0].startswith("c") and "_" in names[0]:
+        groups: dict[str, int] = {}
+        for name in names:
+            groups[name.split("_", 1)[0]] = groups.get(name.split("_", 1)[0], 0) + 1
+        ranges: list[dict[str, object]] = []
+        cursor = 0
+        for index, prefix in enumerate(sorted(groups)):
+            count = groups[prefix]
+            ranges.append({"clipIndex": index, "start": cursor, "count": count})
+            cursor += count
+        return names, ranges
+    return names, [{"clipIndex": 0, "start": 0, "count": len(names)}]
+
+
 def _file_sha256(path: Path) -> str:
     with local_path(path).open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
@@ -582,13 +610,20 @@ def run(
     supervise: Callable[..., object] = run_supervised,
     vram_mib_probe: Callable[[], int | None] = free_vram_mib,
     vram_warning_probe: Callable[[], str | None] | None = None,
+    backend_name: str = "lingbot-map",
+    coordinate_world: str = COORDINATES,
+    job_prefix: str = "lingbot",
+    infer_script: str = "lingbot_infer.py",
+    request_check: Callable[..., None] | None = None,
+    status_check: Callable[..., str] | None = None,
+    prepared_frames: Path | None = None,
 ) -> Path:
     """Run LingBot-Map then Brush into runs/<id>/result; returns its result.json."""
     inst = installation or Installation(home())
-    problem = status(inst)
+    problem = (status_check or status)(inst)
     if problem:
         raise ValueError(problem)
-    check_request(sources, projection, fps)
+    (request_check or check_request)(sources, projection, fps)
     if quality not in QUALITY:
         raise ValueError("Choose the Quick, Balanced or Quality preset.")
     preview_upstream: Path | None = None
@@ -600,7 +635,7 @@ def run(
             raise FileNotFoundError("Build the offline viewer with npm run build:html-viewer.")
     control = control or RunControl()
     project = local_path(project)
-    job = project / "runs" / f"lingbot-{uuid.uuid4().hex[:12]}"
+    job = project / "runs" / f"{job_prefix}-{uuid.uuid4().hex[:12]}"
     work, staged = job / "work", job / "result.partial"
     dataset = work / "dataset"
     staged.mkdir(parents=True)
@@ -649,17 +684,20 @@ def run(
         with log.open("a", encoding="utf-8") as stream:
             stream.write(f"Preflight warning: {warning}\n")
     note(2, "ExtractingFrames", "Extracting frames for LingBot-Map")
-    names, clip_ranges = stage_sources_frames(
-        sources,
-        work / "frames",
-        fps,
-        tools["ffmpeg"],
-        step,
-        ffprobe=tools.get("ffprobe"),
-        quality=quality,
-    )
+    if prepared_frames is not None and any(local_path(prepared_frames).iterdir()):
+        names, clip_ranges = _adopt_frames(local_path(prepared_frames), work / "frames")
+    else:
+        names, clip_ranges = stage_sources_frames(
+            sources,
+            work / "frames",
+            fps,
+            tools["ffmpeg"],
+            step,
+            ffprobe=tools.get("ffprobe"),
+            quality=quality,
+        )
     note(15, "Reconstructing", f"LingBot-Map is estimating {len(names)} camera poses")
-    step(infer_command(inst, scripts / "lingbot_infer.py", package, work / "frames", dataset))
+    step(infer_command(inst, scripts / infer_script, package, work / "frames", dataset))
     summary = json.loads((work / "lingbot.json").read_text("utf-8"))
     if len(sources) > 1:
         transforms_path = dataset / "transforms.json"
@@ -688,8 +726,8 @@ def run(
 
     exports: dict[str, object] = {
         "schemaVersion": 1,
-        "backend": "lingbot-map",
-        "coordinateFrame": {"world": COORDINATES, "scale": "arbitrary"},
+        "backend": backend_name,
+        "coordinateFrame": {"world": coordinate_world, "scale": "arbitrary"},
         "scene": entry("scene.ply", "gaussian-ply", scene_info),
         "points": entry("points_predicted.ply", "lingbot-predicted-rgb-ply", points_info),
     }
@@ -721,7 +759,7 @@ def run(
         }
     report: dict[str, object] = {
         "schemaVersion": 1,
-        "backend": "lingbot-map",
+        "backend": backend_name,
         "completedAt": datetime.now(UTC).isoformat(),
         **(
             {"sourceSha256": sources[0][1]}
