@@ -122,3 +122,11 @@ Sharp-frame selection keeps a spread of the sharper frames when a LingBot photo 
   `48e3446c1b239bb7e7b7337e43e0a88a7332470d83a072af1dc1b95c2695638c`.
 - See [ADR 0016](docs/adr/0016-reconstruction-backend-registry.md) for setup,
   input limitations and the distinction between the release and requested fork.
+
+- Exact requested fork `8e3ab77d154f9a96cea1547f10988aca9f60c165`, locally
+  built with MSVC/Vulkan and tested in perspective run `f97c22e23100`:
+  59/59 views, 40,666 Gaussian splats, 12,617 RGB points, matching
+  authoritative COLMAP model, and a passing offline Chrome WebGPU preview
+  including navigation/minimap/reset. Executable SHA-256:
+  `6eea363c79c0c5881cfaaef36d5e8823329e2548732a687acf7d502d8fd44a8c`.
+  This build is configured locally; the verified release remains a separate fallback.

@@ -47,4 +47,5 @@ completed a one-clip perspective run (`--quality fast --fps 3 --outputs both --p
 59/59 views, 80,603 Gaussian splats and 14,227 COLMAP RGB points. The repo's
 offline preview test rendered the scene with WebGPU and exercised navigation
 and reset, with no external requests or page errors. This is not a 360 or
-Vive test. See PROGRESS for any separate verification of the requested fork.
+Vive test. The requested fork was also built and GPU-verified: 59/59 views, 40,666 Gaussian splats,
+12,617 RGB points and a passing offline WebGPU preview. See PROGRESS for hashes and runs.
