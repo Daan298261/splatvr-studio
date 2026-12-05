@@ -28,3 +28,8 @@ $env:Path = "$bin;$env:Path"
 The destination must be new and its parent must already exist. Import copies the source to source/ and writes its metadata and SHA-256 to project.json. The wheel lands in .verify/dist. It can be installed with pip --no-index --no-deps using an existing Python environment. Put pinned FFprobe on PATH or set SPLATVR_FFPROBE to its trusted local executable path.
 
 For the independent upstream checkout use Node 24.14.0, the upstream Rust 1.100.0 x64 MSVC pin, Visual Studio 2022 C++ Build Tools/Windows SDK, and current local NVIDIA drivers. WebView2 is needed for desktop work. Run ./scripts/audit-ooosplat.ps1 -Upstream <checkout> -PrepareEngines. Provisioning may download engines.
+
+### Optional reconstruction backends
+
+See [the reconstruction backend guide](docs/adr/0016-reconstruction-backend-registry.md) for
+OOOSplat, LingBot-Map and local Spirulae-Splat configuration and limits.

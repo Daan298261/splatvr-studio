@@ -11,7 +11,7 @@ from collections.abc import Callable, Sequence
 from .native_process import RunControl
 
 Job = Callable[[RunControl], object]
-ORDER = ("ooosplat", "lingbot-map", "lingbot-map-v2")
+ORDER = ("ooosplat", "lingbot-map", "lingbot-map-v2", "spirula")
 
 
 def ordered_methods(selected: Sequence[str], *, equirectangular: bool) -> list[str]:

@@ -373,6 +373,13 @@ def test_backend_selector_explains_unavailable_backends(
         app.choose_backend()
         assert app.backend.get() == desktop.LINGBOT
         assert "ADR 0008" in app.backend_note.get() and "SfM" in app.backend_note.get()
+        # Spirula has no network installer and does not silently fall back.
+        monkeypatch.setenv("SPLATVR_SPIRULA_EXE", str(tmp_path / "spirula.exe"))
+        app.backend.set(next(name for name in names if name.startswith("Spirulae-Splat")))
+        app.choose_backend()
+        assert app.backend.get().startswith("Spirulae-Splat")
+        assert "SPLATVR_SPIRULA_EXE" in app.backend_note.get()
+        assert len(offers) == 1
         app.backend.set(names[0])
         app.choose_backend()
         assert app.backend_note.get() == ""

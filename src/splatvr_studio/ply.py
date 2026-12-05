@@ -81,16 +81,18 @@ def _schema(fields: tuple[str, ...], kind: PlyKind) -> tuple[struct.Struct, tupl
             raise ValueError("Expected a conventional XYZ/RGB COLMAP cloud.")
         return struct.Struct("<3f3B"), (0, 1, 2)
     names = tuple(field.removeprefix("property float ") for field in fields)
-    harmonics = set(names) - _GAUSSIAN
+    normals = set(names) & {"nx", "ny", "nz"}
+    harmonics = set(names) - _GAUSSIAN - normals
     valid_harmonics = {f"f_rest_{index}" for index in range(len(harmonics))}
     if (
         len(set(names)) != len(names)
         or not _GAUSSIAN.issubset(names)
+        or len(normals) not in (0, 3)
         or len(harmonics) not in (0, 9, 24, 45)
         or harmonics != valid_harmonics
         or any(not field.startswith("property float ") for field in fields)
     ):
-        raise ValueError("Expected the Gaussian splat fields used by OOOBrush.")
+        raise ValueError("Expected conventional Gaussian splat fields.")
     return struct.Struct(f"<{len(fields)}f"), (names.index("x"), names.index("y"), names.index("z"))
 
 

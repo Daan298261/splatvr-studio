@@ -17,13 +17,14 @@ import subprocess
 import sys
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, Protocol
 from uuid import uuid4
 
+from splatvr_studio import lingbot, lingbot_v2, spirula
 from splatvr_studio.checkpoints import (
     SCHEMA_VERSION,
     durable_work_root,
@@ -34,7 +35,6 @@ from splatvr_studio.checkpoints import (
     utc_now,
     write_json_atomic,
 )
-from splatvr_studio.sharpness import append_detail_cli, mode_from_quality, native_quality
 from splatvr_studio.frame_budget import (
     ClipSpec,
     FrameBudgetPlan,
@@ -43,8 +43,8 @@ from splatvr_studio.frame_budget import (
     build_ooosplat_input_manifest,
     parse_frame_rate,
 )
-from splatvr_studio.masking import MaskSettings, parse_mask_settings, prepare_sources_for_masking
 from splatvr_studio.local_files import local_path
+from splatvr_studio.masking import MaskSettings, parse_mask_settings, prepare_sources_for_masking
 from splatvr_studio.media import probe_video
 from splatvr_studio.native_process import (
     DEFAULT_IDLE_LIMIT_S,
@@ -71,6 +71,7 @@ from splatvr_studio.reconstruction import (
     validate_erp_video,
 )
 from splatvr_studio.resources import vram_preflight_warning
+from splatvr_studio.sharpness import append_detail_cli, mode_from_quality, native_quality
 from splatvr_studio.sources import image_size
 from splatvr_studio.sparse_only import sparse_model_ready, sparse_result
 
@@ -186,6 +187,8 @@ def _continue_check(
     if candidate is None:
         return None
     problems = candidate.problems
+    if candidate.attempt.get("settings", {}).get("trainer"):
+        problems = ("This trainer does not support SplatVR checkpoints. Start a new run.",)
     if not problems and not engine_supports_resume(cli):
         problems = (ENGINE_CANNOT_RESUME,)
     return ContinueCheck(candidate.attempt, problems, training_checkpoint(candidate.attempt))
@@ -328,6 +331,28 @@ def image_options(sources: list[tuple[Path, str]], order: str) -> list[str]:
     return options
 
 
+class TrainSplats(Protocol):
+    def __call__(
+        self,
+        binary: Path,
+        run: Path,
+        output: Path,
+        quality: str,
+        *,
+        env: dict[str, str],
+        log: Path,
+        control: RunControl | None,
+        idle_limit_s: float,
+    ) -> tuple[Path, int]: ...
+
+
+@dataclass(frozen=True)
+class ExternalTrainer:
+    key: str
+    executable: Path
+    train: TrainSplats
+
+
 def reconstruct(
     project: Path,
     upstream: Path,
@@ -345,6 +370,7 @@ def reconstruct(
     auto_budget: bool = True,
     max_total_frames: int | None = None,
     mask_settings: MaskSettings | None = None,
+    trainer: ExternalTrainer | None = None,
 ) -> Path:
     project, upstream = local_path(project), local_path(upstream)
     sources = project_sources(project)
@@ -352,6 +378,8 @@ def reconstruct(
     tools = engine_tools(upstream)
     cli, colmap, ffprobe = tools["ooosplatCli"], tools["colmap"], tools["ffprobe"]
     binaries = {name: file_sha256(path) for name, path in tools.items()}
+    if trainer is not None:
+        binaries[trainer.key] = file_sha256(trainer.executable)
     source_rows = [[source.name, digest] for source, digest in sources]
     resumed_from = None
     if resume:
@@ -392,6 +420,7 @@ def reconstruct(
         mask_settings = parse_mask_settings()
     settings: dict[str, object] = {
         "samplingFps": fps,
+        **({"trainer": trainer.key} if trainer is not None else {}),
         "quality": quality,
         "projection": projection,
         "requestedOutputs": outputs,
@@ -569,7 +598,7 @@ def reconstruct(
             if mask_settings.mode.active:
                 command.extend(["--brush-alpha-mode", "masked"])
         # Point cloud only: stop once validated COLMAP geometry exists; skip Gaussian training.
-        sparse_only = outputs == "cloud"
+        sparse_only = outputs == "cloud" or trainer is not None
         supervision = run_native(
             command,
             native,
@@ -585,6 +614,19 @@ def reconstruct(
             result = sparse_result(native, round(supervision.elapsed_s * 1000))
         else:
             result = read_native_result(log, native)
+        external_scene = None
+        if trainer is not None:
+            external_scene, count = trainer.train(
+                trainer.executable,
+                result.run,
+                work / trainer.key,
+                quality,
+                env=native_env,
+                log=log,
+                control=control,
+                idle_limit_s=idle_limit_s,
+            )
+            result = replace(result, splats=count)
         with TemporaryDirectory(prefix=".publish-", dir=job) as workspace:
             staged = Path(workspace) / "output"
             collector = Path(__file__).with_name("collect-poc-exports.py")
@@ -603,6 +645,8 @@ def reconstruct(
                 "--outputs",
                 outputs,
             ]
+            if external_scene is not None:
+                collect_args.extend(["--external-scene", str(external_scene)])
             if len(sources) > 1:
                 collect_args.extend(f"--clip-name={source.name}" for source, _ in sources)
             if preview:
@@ -646,6 +690,7 @@ def reconstruct(
             report = {
                 "schemaVersion": 1,
                 "completedAt": datetime.now(UTC).isoformat(),
+                "backend": trainer.key if trainer is not None else DEFAULT_BACKEND,
                 **(
                     {"sourceSha256": sources[0][1]}
                     if len(sources) == 1
@@ -714,6 +759,10 @@ def reconstruct(
             staged.rename(job / "result")
     except NativeStopped as stopped:
         finish(stopped.reason)
+        if trainer is not None:
+            raise RunInterrupted(
+                f"External trainer stopped. Start a new run.\nLog: {log}", "stopped"
+            ) from stopped
         verb = "paused after a safe checkpoint" if stopped.reason == "paused" else "stopped"
         raise RunInterrupted(
             f"Reconstruction {verb}. Completed stages are kept; choose Resume to continue.\n"
@@ -731,7 +780,7 @@ def reconstruct(
         finish("interrupted")
         raise
     finish("completed", result=f"runs/{job.name}/result/result.json")
-    if supervision is not None and not resume:
+    if supervision is not None and not resume and trainer is None:
         with contextlib.suppress(OSError):
             record_history(
                 timing_history_path(),
@@ -750,6 +799,168 @@ def reconstruct(
             if row["status"] == "unaligned":
                 sys.stderr.write(f"Clip {index} did not align: {row['clip']}\n")
     return job / "result" / "result.json"
+
+
+DEFAULT_BACKEND = "ooosplat"
+
+
+@dataclass(frozen=True)
+class BackendRequest:
+    """Shared desktop and CLI inputs; an adapter rejects unsupported options."""
+
+    project: Path
+    upstream: Path
+    fps: float
+    quality: str
+    projection: str = "perspective"
+    outputs: str = "both"
+    preview: bool = False
+    on_log: Callable[[Path], None] | None = None
+    control: RunControl | None = None
+    resume: bool = False
+    idle_limit_s: float = DEFAULT_IDLE_LIMIT_S
+    auto_budget: bool = True
+    max_total_frames: int | None = None
+    mask_settings: MaskSettings | None = None
+    prepared_frames: Path | None = None
+
+
+@dataclass(frozen=True)
+class Backend:
+    label: str
+    run: Callable[[BackendRequest], Path]
+    availability: Callable[[], str] = str
+    note: str = ""
+    can_pause: bool = False
+    selectable: bool = True
+
+
+def _run_colmap(request: BackendRequest, trainer: ExternalTrainer | None = None) -> Path:
+    return reconstruct(
+        request.project,
+        request.upstream,
+        request.fps,
+        request.quality,
+        projection=request.projection,
+        outputs=request.outputs,
+        preview=request.preview,
+        on_log=request.on_log,
+        control=request.control,
+        resume=request.resume,
+        idle_limit_s=request.idle_limit_s,
+        auto_budget=request.auto_budget,
+        max_total_frames=request.max_total_frames,
+        mask_settings=request.mask_settings,
+        trainer=trainer,
+    )
+
+
+def _run_spirula(request: BackendRequest) -> Path:
+    if request.projection != "perspective":
+        raise ValueError(
+            "Spirula supports perspective video and photos only; "
+            "use OOOSplat for stitched 360-degree media."
+        )
+    if request.resume:
+        raise ValueError("Spirula does not support SplatVR checkpoints. Start a new run.")
+    if request.mask_settings and request.mask_settings.mode.active:
+        raise ValueError("Masking is not supported with Spirula. Turn off masking or use OOOSplat.")
+    if request.outputs == "cloud":
+        return _run_colmap(request)
+    return _run_colmap(request, ExternalTrainer(spirula.ID, spirula.executable(), spirula.train))
+
+
+def _run_lingbot(request: BackendRequest, *, v2: bool = False) -> Path:
+    if request.resume:
+        raise ValueError("LingBot-Map cannot resume. Start a new run.")
+    if request.mask_settings and request.mask_settings.mode.active:
+        raise ValueError("Masking is not supported with LingBot-Map.")
+    if request.max_total_frames is not None or not request.auto_budget:
+        raise ValueError(
+            "Custom frame-budget and enhancement settings are not supported with LingBot-Map."
+        )
+    return lingbot.run(
+        request.project,
+        project_sources(request.project),
+        engine_tools(request.upstream),
+        request.fps,
+        request.quality,
+        projection=request.projection,
+        preview=request.preview,
+        upstream=request.upstream if request.preview else None,
+        scripts=Path(__file__).resolve().parent,
+        package=Path(lingbot.__file__).resolve().parents[1],
+        on_log=request.on_log,
+        control=request.control,
+        outputs=request.outputs,
+        idle_limit_s=request.idle_limit_s,
+        prepared_frames=request.prepared_frames,
+        installation=lingbot_v2.installation() if v2 else None,
+        backend_name=lingbot_v2.BACKEND if v2 else "lingbot-map",
+        coordinate_world=lingbot_v2.COORDINATES if v2 else lingbot.COORDINATES,
+        job_prefix="lingbot-v2" if v2 else "lingbot",
+        infer_script="lingbot_v2_infer.py" if v2 else "lingbot_infer.py",
+        status_check=lingbot_v2.status if v2 else None,
+    )
+
+
+def _run_lingbot_v2(request: BackendRequest) -> Path:
+    return _run_lingbot(request, v2=True)
+
+
+def _unavailable_hybrid(_request: BackendRequest) -> Path:
+    raise ValueError(HYBRID_REASON)
+
+
+HYBRID_REASON = (
+    "Hybrid needs validated LingBot pose alignment against COLMAP (ADR 0003). "
+    "Until then OOOSplat makes both the point cloud and splats."
+)
+
+
+def _lingbot_status() -> str:
+    return lingbot.status()
+
+
+BACKENDS = {
+    DEFAULT_BACKEND: Backend("OOOSplat · COLMAP + Brush", _run_colmap, can_pause=True),
+    "lingbot-map": Backend(
+        "LingBot-Map (experimental) · learned poses + Brush",
+        _run_lingbot,
+        _lingbot_status,
+        "LingBot-Map (ADR 0008): perspective video and photos only. "
+        "Inspect the result: learned poses have no SfM evidence.",
+    ),
+    "hybrid": Backend(
+        "Hybrid LingBot poses + Brush \u00b7 unavailable",
+        _unavailable_hybrid,
+        lambda: HYBRID_REASON,
+        selectable=False,
+    ),
+    "lingbot-map-v2": Backend(
+        "LingBot-Map v2 (experimental) \u00b7 learned poses + Brush",
+        _run_lingbot_v2,
+        lingbot_v2.status,
+        lingbot_v2.LICENSE_NOTICE,
+    ),
+    spirula.ID: Backend(
+        spirula.LABEL,
+        _run_spirula,
+        spirula.status,
+        "Perspective video and photos only. Uses local Spirula for splats; RGB stays COLMAP.",
+    ),
+}
+
+
+def run_backend(key: str, request: BackendRequest) -> Path:
+    backend = BACKENDS.get(key)
+    if backend is None:
+        raise ValueError(f"Unknown reconstruction backend: {key}")
+    if request.outputs not in {"both", "splat", "cloud"} or (
+        request.preview and request.outputs == "cloud"
+    ):
+        raise ValueError("Choose an output. The HTML preview requires Gaussian splats.")
+    return backend.run(request)
 
 
 REQUESTS = ("pause", "stop")
@@ -810,6 +1021,11 @@ def main() -> int:
         help="When using --input-folder, scan sub-folders recursively (default: true)",
     )
     parser.add_argument("--upstream", type=Path, help="Verified local OOOSplat checkout")
+    parser.add_argument(
+        "--backend",
+        choices=[key for key, backend in BACKENDS.items() if backend.selectable],
+        default=DEFAULT_BACKEND,
+    )
     parser.add_argument("--fps", default=3.0, type=float)
     parser.add_argument(
         "--fixed-fps",
@@ -902,28 +1118,31 @@ def main() -> int:
         clear_requests(args.project)
     threading.Thread(target=watch_requests, args=(args.project, control, done), daemon=True).start()
     try:
-        result = reconstruct(
-            args.project,
-            args.upstream,
-            args.fps,
-            args.quality,
-            preview=args.preview,
-            projection=args.projection,
-            outputs=args.outputs,
-            resume=args.resume,
-            idle_limit_s=args.idle_limit,
-            control=control,
-            auto_budget=not args.fixed_fps,
-            max_total_frames=args.max_total_frames,
-            mask_settings=parse_mask_settings(
-                mode=args.mask_people,
-                nadir_angle=args.nadir_angle,
-                mask_model=args.mask_model,
-                dilation=args.mask_dilation,
+        result = run_backend(
+            args.backend,
+            BackendRequest(
+                args.project,
+                args.upstream,
+                args.fps,
+                args.quality,
+                preview=args.preview,
+                projection=args.projection,
+                outputs=args.outputs,
+                resume=args.resume,
+                idle_limit_s=args.idle_limit,
+                control=control,
+                auto_budget=not args.fixed_fps,
+                max_total_frames=args.max_total_frames,
+                mask_settings=parse_mask_settings(
+                    mode=args.mask_people,
+                    nadir_angle=args.nadir_angle,
+                    mask_model=args.mask_model,
+                    dilation=args.mask_dilation,
+                ),
             ),
         )
         sys.stdout.write(f"{result}\n")
-    except RunInterrupted as error:
+    except (RunInterrupted, lingbot.LingBotInterrupted) as error:
         sys.stderr.write(f"{error}\n")
         return 75
     except (OSError, TypeError, ValueError) as error:

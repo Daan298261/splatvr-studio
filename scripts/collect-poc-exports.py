@@ -95,6 +95,7 @@ def main() -> None:
     )
     parser.add_argument("output", type=Path)
     parser.add_argument("--outputs", choices=("both", "cloud", "splat"), default="both")
+    parser.add_argument("--external-scene", type=Path, help="Validated external trainer PLY")
     parser.add_argument("--clip-name", action="append", default=[])
     parser.add_argument(
         "--projection", choices=("perspective", "equirectangular"), default="perspective"
@@ -116,9 +117,13 @@ def main() -> None:
         raise ValueError("Select colmap.exe from your verified local engine bundle.")
     if output.exists():
         raise FileExistsError(output)
-    source = local_path(run / "final.ply")
+    source = local_path(args.external_scene or run / "final.ply")
     model = local_path(run / "work/colmap/authoritative")
-    training_model = local_path(run / "work/brush/dataset/sparse/0")
+    training_model = (
+        model
+        if args.external_scene is not None
+        else local_path(run / "work/brush/dataset/sparse/0")
+    )
     hashes = {name: sha256(model / name) for name in ("cameras.bin", "images.bin", "points3D.bin")}
     # Point-cloud-only runs stop before the engine stages a Gaussian training dataset.
     trained = args.outputs != "cloud" or (training_model / "images.bin").is_file()

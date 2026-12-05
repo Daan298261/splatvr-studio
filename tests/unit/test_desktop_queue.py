@@ -49,16 +49,18 @@ def test_height_starts_at_165_and_the_first_result_shows_before_the_second_retur
     released = threading.Event()
     second_returned = threading.Event()
 
-    def fake_reconstruct(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+    def fake_reconstruct(*_args: object, **_kwargs: object) -> Path:
         return _report(tmp_path / "ooo", "ooosplat", 111)
 
-    def fake_lingbot(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+    def fake_lingbot(*_args: object, **_kwargs: object) -> Path:
         released.wait(5)
         second_returned.set()
         return _report(tmp_path / "v1", "lingbot-map", 222)
 
-    monkeypatch.setattr(desktop, "reconstruct", fake_reconstruct)
-    monkeypatch.setattr(desktop.lingbot, "run", fake_lingbot)
+    def fake_backend(key: str, request: object) -> Path:
+        return (fake_lingbot if key == "lingbot-map" else fake_reconstruct)(request)
+
+    monkeypatch.setattr(desktop, "run_backend", fake_backend)
     monkeypatch.setattr(desktop.lingbot, "status", lambda *_args, **_kwargs: "")
     monkeypatch.setattr(
         desktop,
@@ -83,7 +85,7 @@ def test_height_starts_at_165_and_the_first_result_shows_before_the_second_retur
         app.project = tmp_path / "project"
         app.project.mkdir()
         app.engine_root = tmp_path
-        app.is_active_source = lambda: True  # type: ignore[method-assign]
+        app.is_active_source = lambda: True
         app.also_v1.set(True)
         app.run()
         seen = ""

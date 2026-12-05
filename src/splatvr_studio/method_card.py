@@ -30,6 +30,12 @@ METHODS: dict[str, dict[str, str]] = {
         "reason": "Learned poses have no SfM evidence. Inspect the scene before trusting it.",
         "inference": "518 px",
     },
+    "spirula": {
+        "label": "Spirulae-Splat",
+        "grade": "experimental",
+        "reason": "COLMAP poses and point cloud, local Vulkan splat trainer.",
+        "inference": "native frames",
+    },
     "lingbot-map-v2": {
         "label": "LingBot-Map v2",
         "grade": "fair",
@@ -61,6 +67,17 @@ def estimate_seconds(method: str, quality: str) -> float:
 def card(method: str, quality: str) -> dict[str, object]:
     spec = METHODS[method]
     preset = QUALITY_PRESETS[quality]
+    if method == "spirula":
+        return {
+            "method": method,
+            "label": spec["label"],
+            "grade": spec["grade"],
+            "reason": spec["reason"],
+            "resolution": "COLMAP frames",
+            "aiEnhancement": "off",
+            "estimate": "no general estimate",
+            "estimateSeconds": None,
+        }
     seconds = estimate_seconds(method, quality)
     return {
         "method": method,

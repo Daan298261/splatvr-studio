@@ -107,3 +107,18 @@ Sharp-frame selection keeps a spread of the sharper frames when a LingBot photo 
 2. Stage recovery shipped in Preview19; INST-02/UX-02 in Preview20. PERF-01, STAB-02, multi-clip 360°, LingBot-Map and drag-and-drop shipped in Preview22. Next: Brush training time on 360° (it dominates ERP runs), LingBot checkpoints for resume, a real OLE drag test, then the open lock-screen, reboot, disk-full and OOM tests. Native dual-fisheye input remains future work. Existing stitched ERP results can exercise the viewer packaging path.
 3. Pin a compatible Godot/GDGS pair and exercise an attached HTC Vive. SteamVR OpenXR runtime is installed. No attached Vive was detected. Use a real viewer-only station for air-gap and portability tests. See [risks](docs/RISKS.md). `pack-vive` and `viewer/godot` now prepare that file from a Gaussian result; the unit tests above do not close POC-03 or VR-01.
 4. Validate the installer on a separate clean offline Windows machine. Complete redistribution review, full network-isolation checks, stage recovery and image-folder intake. Deferred AI and Unity work remain outside this phase.
+
+## Backend registry and Spirula (2026-12-05)
+
+- The Desktop selector and reconstruction CLI use one registry. The existing
+  OOOSplat/Brush and LingBot/Brush paths are adapters; the experimental hybrid
+  remains unavailable. Spirula reuses source staging and authoritative COLMAP,
+  runs headless, validates aligned PLYs and publishes atomically.
+- VRPC end-to-end CLI run `886e571e3269`: 59/59 registered perspective views,
+  80,603 Gaussian splats and 14,227 RGB points with the official Vulkan release
+  `v2026.11.27` (RTX 5070 Ti, Quick, 3 FPS, both outputs). The offline WebGPU
+  preview passed navigation, minimap and reset with zero external requests or
+  page errors. The test binary hash is
+  `48e3446c1b239bb7e7b7337e43e0a88a7332470d83a072af1dc1b95c2695638c`.
+- See [ADR 0016](docs/adr/0016-reconstruction-backend-registry.md) for setup,
+  input limitations and the distinction between the release and requested fork.

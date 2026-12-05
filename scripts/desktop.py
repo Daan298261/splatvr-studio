@@ -16,7 +16,18 @@ from queue import Empty, SimpleQueue
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, cast
 
-from reconstruct import ContinueCheck, RunInterrupted, continue_check, engine_tools, reconstruct
+from reconstruct import (
+    BACKENDS as BACKEND_REGISTRY,
+)
+from reconstruct import (
+    DEFAULT_BACKEND,
+    BackendRequest,
+    ContinueCheck,
+    RunInterrupted,
+    continue_check,
+    engine_tools,
+    run_backend,
+)
 
 from splatvr_studio import dnd, lingbot, lingbot_v2
 from splatvr_studio.checkpoints import RESUMABLE, attempts, set_aside_work
@@ -28,6 +39,7 @@ from splatvr_studio.masking import (
     DESKTOP_MASK_CHOICES,
     DESKTOP_VALUES,
     MaskMode,
+    MaskSettings,
     parse_mask_settings,
     preview_overlay,
 )
@@ -79,38 +91,22 @@ PRESETS = {
     "Quality": "high",
     "Ultra detail": "ultra",
 }
-# Reconstruction backends; a non-empty reason means the backend can't be chosen yet (ADR 0003).
-# LingBot-Map is optional: available once installed (ADR 0008), otherwise it offers the install.
-LINGBOT = "LingBot-Map (experimental) \u00b7 learned poses + Brush"
-LINGBOT_NOTE = (
-    "LingBot-Map (experimental, ADR 0008): learned camera poses and a predicted point cloud,"
-    " then Brush splats. Perspective videos and/or photos (proportional frame budget up to 400"
-    " frames). Its poses have no SfM evidence, so inspect the scene; OOOSplat stays the reference"
-    " pipeline."
-)
+# Backend choices and execution share the same registry as the CLI.
+BACKENDS = {backend.label: key for key, backend in BACKEND_REGISTRY.items()}
+LINGBOT_KEY = "lingbot-map"
+LINGBOT = BACKEND_REGISTRY[LINGBOT_KEY].label
 LINGBOT_INSTALL = (
     "LingBot-Map is not installed yet. Download it now? This is a one-time download of about"
     " 9 GB (PyTorch CUDA plus the 4.6 GB Apache-2.0 checkpoint, pinned by SHA-256) into your"
     " local app data. Afterwards it runs fully offline. Nothing is sent anywhere."
 )
-LINGBOT_V2 = "LingBot-Map v2 (experimental) \u00b7 learned poses + Brush"
-LINGBOT_V2_NOTE = (
-    "LingBot-Map v2 (experimental): a separate learned-pose model, then the same Brush publish"
-    f" path. {lingbot_v2.LICENSE_NOTICE}"
-)
+LINGBOT_V2_KEY = "lingbot-map-v2"
+LINGBOT_V2 = BACKEND_REGISTRY[LINGBOT_V2_KEY].label
+LINGBOT_V2_NOTE = BACKEND_REGISTRY[LINGBOT_V2_KEY].note
 LINGBOT_V2_INSTALL = (
     "LingBot-Map v2 is not installed yet. Download it now? "
     f"{lingbot_v2.LICENSE_NOTICE} Nothing is sent except this one-time download."
 )
-BACKENDS = {
-    "OOOSplat \u00b7 COLMAP + Brush": "",
-    LINGBOT: "",
-    "Hybrid LingBot poses + Brush \u00b7 unavailable": (
-        "Hybrid needs LingBot-Map first, plus validated pose alignment against COLMAP"
-        " (ADR 0003). Until then OOOSplat makes both the point cloud and the splats."
-    ),
-    LINGBOT_V2: "",
-}
 STAGES = {
     "Created": "Preparing input",
     "ProbingVideo": "Reading source metadata",
@@ -225,7 +221,8 @@ class CaseWorkspace:
         self.preview = tk.BooleanVar(value=True)
         self.want_cloud = tk.BooleanVar(value=True)
         self.want_splats = tk.BooleanVar(value=True)
-        self.backend = tk.StringVar(value=next(iter(BACKENDS)))
+        self.run_can_pause = False
+        self.backend = tk.StringVar(value=BACKEND_REGISTRY[DEFAULT_BACKEND].label)
         self.backend_note = tk.StringVar(value="")
         self.method_card = tk.StringVar(value="")
         self.also_v1 = tk.BooleanVar(value=False)
@@ -491,7 +488,9 @@ class CaseWorkspace:
             mask_row, from_=10, to=45, textvariable=self.nadir_angle, width=5, justify="center"
         )
         self.nadir_spin.pack(side="left", padx=(12, 0))
-        tk.Label(mask_row, text="nadir °", bg=PAPER, fg=MUTED, font=(FONT, 9)).pack(side="left", padx=(4, 0))
+        tk.Label(mask_row, text="nadir °", bg=PAPER, fg=MUTED, font=(FONT, 9)).pack(
+            side="left", padx=(4, 0)
+        )
         self.mask_preview = ttk.Button(
             mask_row, text="Preview sample mask", command=self.preview_mask_sample
         )
@@ -979,12 +978,13 @@ class CaseWorkspace:
 
     def refresh_mask_controls(self) -> None:
         mode = DESKTOP_VALUES.get(self.mask_mode.get(), MaskMode.OFF.value)
-        needs_nadir = mode in {"filmer-cone", "filmer", "both"} and PROJECTIONS[self.projection.get()] == "equirectangular"
+        needs_nadir = (
+            mode in {"filmer-cone", "filmer", "both"}
+            and PROJECTIONS[self.projection.get()] == "equirectangular"
+        )
         state = "normal" if needs_nadir else "disabled"
         self.nadir_spin.configure(state=state)
-        self.mask_preview.configure(
-            state="normal" if mode != MaskMode.OFF.value else "disabled"
-        )
+        self.mask_preview.configure(state="normal" if mode != MaskMode.OFF.value else "disabled")
 
     def preview_mask_sample(self) -> None:
         if self.project is None:
@@ -993,18 +993,26 @@ class CaseWorkspace:
         try:
             settings = self.mask_settings_for_ui()
             if not settings.mode.active:
-                messagebox.showinfo("Preview sample mask", "Choose an auto-mask mode first.", parent=self.root)
+                messagebox.showinfo(
+                    "Preview sample mask", "Choose an auto-mask mode first.", parent=self.root
+                )
                 return
             sources = project_sources(self.project)
             sample = next((path for path, _ in sources if path.is_file()), None)
             if sample is None:
                 for path, _ in sources:
                     if path.is_dir():
-                        images = sorted(p for p in path.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png"})
+                        images = sorted(
+                            p
+                            for p in path.iterdir()
+                            if p.suffix.lower() in {".jpg", ".jpeg", ".png"}
+                        )
                         sample = images[len(images) // 2] if images else None
                         break
             if sample is None:
-                raise ValueError("No still frame or photo is available for a mask preview yet.")
+                raise ValueError(  # noqa: TRY301 - surface the missing input in the common UI dialog
+                    "No still frame or photo is available for a mask preview yet."
+                )
             projection = PROJECTIONS[self.projection.get()]
             temp = Path(os.environ.get("TEMP", ".")) / "splatvr-mask-preview.png"
             preview_overlay(sample, settings, projection, temp)
@@ -1178,8 +1186,12 @@ class CaseWorkspace:
         learned = self.also_v1.get() or self.also_v2.get()
         learned = learned or self.backend.get() in {LINGBOT, LINGBOT_V2}
         methods = self.available_methods(self.chosen_methods(projection))
-        if projection == "equirectangular" and learned:
-            self.backend_note.set("360° runs use OOOSplat. LingBot-Map stays perspective only.")
+        if projection == "equirectangular" and (
+            learned or BACKENDS[self.backend.get()] == "spirula"
+        ):
+            self.backend_note.set(
+                "360\u00b0 runs use OOOSplat. Other methods are perspective only."
+            )
         if not methods:
             if self.backend.get() in {LINGBOT, LINGBOT_V2}:
                 self.backend.set(next(iter(BACKENDS)))
@@ -1198,75 +1210,64 @@ class CaseWorkspace:
             )
         ):
             return
-        if methods == ["lingbot-map"]:
-            self.run_lingbot(project, upstream, fps, quality, projection, preview=preview)
-            return
-        if methods == ["lingbot-map-v2"]:
-            self.run_lingbot_v2(project, upstream, fps, quality, projection, preview=preview)
-            return
-        if methods == ["ooosplat"]:
+        if len(methods) == 1:
+            key = methods[0]
             self.history_key = history_key(projection, quality)
             auto_budget = self.auto_budget.get()
+            mask_settings = self.mask_settings_for_ui()
             self.launch(
                 "Preparing reconstruction",
-                "Starting the local engine.",
-                lambda control: reconstruct(
+                BACKEND_REGISTRY[key].note or "Starting the local engine.",
+                lambda control: self._run_method(
+                    key,
                     project,
                     upstream,
                     fps,
                     quality,
-                    projection=projection,
-                    outputs=outputs,
-                    preview=preview,
-                    on_log=lambda path: self.events.put(("log", path)),
-                    control=control,
-                    auto_budget=auto_budget,
-                    mask_settings=self.mask_settings_for_ui(),
+                    projection,
+                    outputs,
+                    preview,
+                    control,
+                    auto_budget,
+                    mask_settings,
                 ),
+                can_pause=BACKEND_REGISTRY[key].can_pause,
             )
             return
         self.run_selected(project, upstream, methods, fps, quality, projection, outputs, preview)
 
-    def run_lingbot(
+    def _run_method(
         self,
+        key: str,
         project: Path,
         upstream: Path,
         fps: float,
         quality: str,
         projection: str,
-        *,
-        preview: bool = False,
-    ) -> None:
-        problem = lingbot.status()
-        if problem:
-            self.backend.set(next(iter(BACKENDS)))
-            self.backend_note.set(problem)
-            return
-        scripts = Path(__file__).resolve().parent
-        package = Path(lingbot.__file__).resolve().parents[1]
-
-        def work(control: RunControl) -> Path:
-            sources = project_sources(project)
-            lingbot.check_request(sources, projection, fps)
-            return lingbot.run(
+        outputs: str,
+        preview: bool,
+        control: RunControl,
+        auto_budget: bool,
+        mask_settings: MaskSettings | None,
+        frames: Path | None = None,
+    ) -> Path:
+        learned = key.startswith("lingbot")
+        return run_backend(
+            key,
+            BackendRequest(
                 project,
-                sources,
-                engine_tools(upstream),
+                upstream,
                 fps,
                 quality,
                 projection=projection,
+                outputs=outputs,
                 preview=preview,
-                upstream=upstream if preview else None,
-                scripts=scripts,
-                package=package,
-                on_log=lambda path: self.events.put(("log", path)),
                 control=control,
-            )
-
-        self.launch(
-            "Preparing LingBot-Map",
-            "Verifying sources and starting the local LingBot-Map backend (offline).",
-            work,
+                on_log=lambda path: self.events.put(("log", path)),
+                auto_budget=True if learned else auto_budget,
+                mask_settings=None if learned else mask_settings,
+                prepared_frames=frames if learned else None,
+            ),
         )
 
     def refresh_method_card(self) -> None:
@@ -1280,9 +1281,7 @@ class CaseWorkspace:
         return parse_capture_height_cm(self.capture_height.get())
 
     def chosen_methods(self, projection: str) -> list[str]:
-        primary = {LINGBOT: "lingbot-map", LINGBOT_V2: "lingbot-map-v2"}.get(
-            self.backend.get(), "ooosplat"
-        )
+        primary = BACKENDS[self.backend.get()]
         selected = [primary]
         if self.also_v1.get():
             selected.append("lingbot-map")
@@ -1299,6 +1298,8 @@ class CaseWorkspace:
                 problem = lingbot.status()
             elif name == "lingbot-map-v2":
                 problem = lingbot_v2.status()
+            elif name == "spirula":
+                problem = BACKEND_REGISTRY[name].availability()
             if problem:
                 notes.append(problem)
             else:
@@ -1306,87 +1307,6 @@ class CaseWorkspace:
         if notes:
             self.backend_note.set(" ".join(notes))
         return kept
-
-    def run_lingbot_v2(
-        self,
-        project: Path,
-        upstream: Path,
-        fps: float,
-        quality: str,
-        projection: str,
-        *,
-        preview: bool = False,
-    ) -> None:
-        problem = lingbot_v2.status()
-        if problem:
-            self.backend_note.set(problem)
-            return
-
-        def work(control: RunControl) -> Path:
-            return self._lingbot_call(
-                project,
-                upstream,
-                control,
-                "lingbot-map-v2",
-                None,
-                preview,
-                fps,
-                quality,
-                projection,
-            )
-
-        self.launch(
-            "Preparing LingBot-Map v2",
-            "Verifying sources and starting LingBot-Map v2 offline.",
-            work,
-        )
-
-    def _lingbot_call(
-        self,
-        project: Path,
-        upstream: Path,
-        control: RunControl,
-        backend: str,
-        frames: Path | None,
-        preview: bool,
-        fps: float,
-        quality: str,
-        projection: str,
-    ) -> Path:
-        sources = project_sources(project)
-        common: dict[str, object] = {
-            "projection": projection,
-            "preview": preview,
-            "upstream": upstream if preview else None,
-            "scripts": Path(__file__).resolve().parent,
-            "package": Path(lingbot.__file__).resolve().parents[1],
-            "on_log": lambda path: self.events.put(("log", path)),
-            "control": control,
-            "prepared_frames": frames,
-        }
-        if backend == "lingbot-map-v2":
-            return lingbot.run(
-                project,
-                sources,
-                engine_tools(upstream),
-                fps,
-                quality,
-                installation=lingbot_v2.installation(),
-                backend_name=lingbot_v2.BACKEND,
-                coordinate_world=lingbot_v2.COORDINATES,
-                job_prefix="lingbot-v2",
-                infer_script="lingbot_v2_infer.py",
-                status_check=lingbot_v2.status,
-                **common,  # type: ignore[arg-type]
-            )
-        return lingbot.run(
-            project,
-            sources,
-            engine_tools(upstream),
-            fps,
-            quality,
-            **common,  # type: ignore[arg-type]
-        )
 
     def run_selected(
         self,
@@ -1448,30 +1368,19 @@ class CaseWorkspace:
             def work(active: RunControl) -> Path:
                 if prep is not None and name != "ooosplat":
                     prep.join()
-                if name == "ooosplat":
-                    return reconstruct(
-                        project,
-                        upstream,
-                        fps,
-                        quality,
-                        projection=projection,
-                        outputs=outputs,
-                        preview=preview,
-                        on_log=lambda path: self.events.put(("log", path)),
-                        control=active,
-                        auto_budget=auto_budget,
-                        mask_settings=mask_settings,
-                    )
-                return self._lingbot_call(
+                return self._run_method(
+                    name,
                     project,
                     upstream,
-                    active,
-                    name,
-                    holder.get("frames"),
-                    preview,
                     fps,
                     quality,
                     projection,
+                    outputs,
+                    preview,
+                    active,
+                    auto_budget,
+                    mask_settings,
+                    holder.get("frames"),
                 )
 
             return work
@@ -1494,6 +1403,7 @@ class CaseWorkspace:
 
         self.log = None
         self.control = control
+        self.run_can_pause = all(BACKEND_REGISTRY[key].can_pause for key in methods)
         self.start(
             "Preparing reconstruction",
             "Running the selected methods one at a time on one GPU.",
@@ -1507,18 +1417,28 @@ class CaseWorkspace:
         self.launch(
             "Resuming reconstruction",
             "Validating saved checkpoints before continuing.",
-            lambda control: reconstruct(
-                project,
-                upstream,
-                0.0,
-                "fast",
-                resume=True,
-                on_log=lambda path: self.events.put(("log", path)),
-                control=control,
+            lambda control: run_backend(
+                DEFAULT_BACKEND,
+                BackendRequest(
+                    project,
+                    upstream,
+                    0.0,
+                    "fast",
+                    resume=True,
+                    on_log=lambda path: self.events.put(("log", path)),
+                    control=control,
+                ),
             ),
         )
 
-    def launch(self, stage: str, detail: str, run: Callable[[RunControl], Path]) -> None:
+    def launch(
+        self,
+        stage: str,
+        detail: str,
+        run: Callable[[RunControl], Path],
+        *,
+        can_pause: bool = True,
+    ) -> None:
         control = RunControl()
 
         def job() -> tuple[str, object]:
@@ -1532,10 +1452,11 @@ class CaseWorkspace:
 
         self.log = None
         self.control = control
+        self.run_can_pause = can_pause
         self.start(stage, detail, job)
 
     def pause(self) -> None:
-        if self.control is not None and self.busy:
+        if self.control is not None and self.busy and self.run_can_pause:
             self.control.request_pause()
             self.activity.set("Pausing after safe checkpoint")
 
@@ -1773,11 +1694,7 @@ class CaseWorkspace:
         if "scene" in exports:
             lines.append(f"{exports['scene']['vertices']:,} Gaussian splats")
         if "points" in exports:
-            kind_text = (
-                "predicted XYZ/RGB points"
-                if learned
-                else "sparse XYZ/RGB points"
-            )
+            kind_text = "predicted XYZ/RGB points" if learned else "sparse XYZ/RGB points"
             lines.append(f"{exports['points']['vertices']:,} {kind_text}")
         entry = "\n".join(lines)
         if final and not self.result_lines:
@@ -1795,7 +1712,7 @@ class CaseWorkspace:
             return
         if kind == "lingbot":
             self.backend.set(LINGBOT)
-            self.backend_note.set(LINGBOT_NOTE)
+            self.backend_note.set(BACKEND_REGISTRY[LINGBOT_KEY].note)
             self.activity.set("LingBot-Map installed")
             self.detail.set(f"Installed in {value}. It now runs offline.")
             self.refresh_controls()
@@ -1941,7 +1858,7 @@ class CaseWorkspace:
         )
         self.resume_button.state(["!disabled"] if can_resume else ["disabled"])
         running = self.busy and self.control is not None
-        self.pause_button.state(["!disabled"] if running else ["disabled"])
+        self.pause_button.state(["!disabled"] if running and self.run_can_pause else ["disabled"])
         self.stop_button.state(["!disabled"] if running else ["disabled"])
         self.history_button.state(["disabled"] if self.project is None else ["!disabled"])
         self.sources_button.state(
@@ -1967,25 +1884,21 @@ class CaseWorkspace:
         self.refresh_mask_controls()
 
     def choose_backend(self) -> None:
-        if self.backend.get() == LINGBOT:
-            problem = lingbot.status()
-            if not problem:
-                self.backend_note.set(LINGBOT_NOTE)
-                return
-            self.backend.set(next(iter(BACKENDS)))
-            self.backend_note.set(problem)
+        key = BACKENDS[self.backend.get()]
+        backend = BACKEND_REGISTRY[key]
+        problem = backend.availability()
+        self.backend_note.set(problem or backend.note)
+        if not backend.selectable:
+            self.backend.set(BACKEND_REGISTRY[DEFAULT_BACKEND].label)
+        if problem and key == LINGBOT_KEY:
+            self.backend.set(BACKEND_REGISTRY[DEFAULT_BACKEND].label)
             if not self.busy and messagebox.askyesno(
                 "Install LingBot-Map", LINGBOT_INSTALL, parent=self.root
             ):
                 self.install_lingbot()
             return
-        if self.backend.get() == LINGBOT_V2:
-            problem = lingbot_v2.status()
-            if not problem:
-                self.backend_note.set(LINGBOT_V2_NOTE)
-                return
-            self.backend.set(next(iter(BACKENDS)))
-            self.backend_note.set(problem)
+        if problem and key == LINGBOT_V2_KEY:
+            self.backend.set(BACKEND_REGISTRY[DEFAULT_BACKEND].label)
             if (
                 problem != lingbot_v2.FLASHINFER_MISSING
                 and not self.busy
@@ -1994,11 +1907,7 @@ class CaseWorkspace:
                 )
             ):
                 self.install_lingbot_v2()
-            return
-        reason = BACKENDS.get(self.backend.get(), "")
-        if reason:
-            self.backend.set(next(iter(BACKENDS)))
-        self.backend_note.set(reason)
+        self.refresh_method_card()
 
     def install_lingbot(self) -> None:
         if self.busy:
@@ -2142,9 +2051,7 @@ class CaseWorkspace:
             actions,
             text="Add folder (videos & photos)\u2026",
             command=self.add_source_folder,
-        ).pack(
-            side="left", padx=(0, 7)
-        )
+        ).pack(side="left", padx=(0, 7))
         ttk.Button(actions, text="Remove selected", command=self.remove_selected_sources).pack(
             side="left"
         )

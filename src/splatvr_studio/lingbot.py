@@ -19,7 +19,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .local_files import local_path
-from .native_process import NativeHung, NativeStopped, RunControl, run_supervised
+from .native_process import (
+    DEFAULT_IDLE_LIMIT_S,
+    NativeHung,
+    NativeStopped,
+    RunControl,
+    run_supervised,
+)
 from .ply import PlyInfo, validate_ply
 from .resources import free_vram_mib, vram_preflight_warning
 from .sharpness import keep_sharpest
@@ -616,8 +622,12 @@ def run(
     request_check: Callable[..., None] | None = None,
     status_check: Callable[..., str] | None = None,
     prepared_frames: Path | None = None,
+    outputs: str = "both",
+    idle_limit_s: float = DEFAULT_IDLE_LIMIT_S,
 ) -> Path:
     """Run LingBot-Map then Brush into runs/<id>/result; returns its result.json."""
+    if outputs not in {"both", "cloud", "splat"} or (preview and outputs == "cloud"):
+        raise ValueError("Choose an output. The HTML preview requires Gaussian splats.")
     inst = installation or Installation(home())
     problem = (status_check or status)(inst)
     if problem:
@@ -656,6 +666,7 @@ def run(
                 env=env,
                 log=log,
                 control=control,
+                idle_limit_s=idle_limit_s,
                 finish_when=control.pause.is_set,
             )
         except NativeStopped as stopped:
@@ -705,13 +716,17 @@ def run(
             if isinstance(doc, dict):
                 doc["clipRanges"] = clip_ranges
                 transforms_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-    available_vram = vram_mib_probe()
-    note(35, "TrainingSplats", "Training Gaussian splats with Brush from LingBot-Map poses")
-    step(brush_command(tools["brush"], dataset, staged, quality, available_vram_mib=available_vram))
+    scene_info = None
+    if outputs != "cloud":
+        available_vram = vram_mib_probe()
+        note(35, "TrainingSplats", "Training Gaussian splats with Brush from LingBot-Map poses")
+        step(
+            brush_command(
+                tools["brush"], dataset, staged, quality, available_vram_mib=available_vram
+            )
+        )
+        scene_info = validate_ply(staged / "scene.ply", "gaussian")
     note(97, "Exporting", "Validating exports")
-    scene_info = validate_ply(staged / "scene.ply", "gaussian")
-    _link_or_copy(dataset / "points.ply", staged / "points_predicted.ply")
-    points_info = validate_ply(staged / "points_predicted.ply", "sparse")
 
     def entry(path: str, kind: str, info: PlyInfo) -> dict[str, object]:
         return {
@@ -727,10 +742,14 @@ def run(
         "schemaVersion": 1,
         "backend": backend_name,
         "coordinateFrame": {"world": coordinate_world, "scale": "arbitrary"},
-        "scene": entry("scene.ply", "gaussian-ply", scene_info),
-        "points": entry("points_predicted.ply", "lingbot-predicted-rgb-ply", points_info),
     }
-    if preview_upstream is not None:
+    if scene_info is not None:
+        exports["scene"] = entry("scene.ply", "gaussian-ply", scene_info)
+    points_info = validate_ply(dataset / "points.ply", "sparse")
+    if outputs != "splat":
+        _link_or_copy(dataset / "points.ply", staged / "points_predicted.ply")
+        exports["points"] = entry("points_predicted.ply", "lingbot-predicted-rgb-ply", points_info)
+    if preview_upstream is not None and scene_info is not None:
         note(98, "Exporting", "Building offline HTML preview with LingBot-Map minimap")
         python = Path(sys.executable)
         if python.name.lower() == "pythonw.exe":
@@ -770,7 +789,7 @@ def run(
                 "clipRanges": clip_ranges,
             }
         ),
-        "requestedOutputs": "both",
+        "requestedOutputs": outputs,
         "quality": quality,
         "projection": projection,
         "samplingFps": fps,
