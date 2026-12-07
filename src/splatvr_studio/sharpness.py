@@ -1,7 +1,7 @@
 """Burst sharpness-aware frame picking (Wave 6A).
 
-Scores candidate frames with Tenengrad + Laplacian variance on center-weighted luma
-and keeps the sharpest frame in each micro-burst around a target timestamp.
+Scores only a standardised analysis thumbnail, then selects original frames
+near uniformly spaced clip anchors. Training pixels are not filtered.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 from .local_files import local_path
 
@@ -22,25 +22,35 @@ class BurstPickSettings:
     center_weight: float = 0.55
 
 
+SCORE_LONG_EDGE = 256
+SCORE_MIN_IMPROVEMENT = 1.0
+
+
 def _load_luma(path: Path) -> np.ndarray:
-    with Image.open(local_path(path)) as im:
-        rgb = np.asarray(im.convert("RGB"), dtype=np.float32)
-    return np.asarray(0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2])
+    with Image.open(local_path(path)) as image:
+        scale = SCORE_LONG_EDGE / max(image.size)
+        size = tuple(max(1, round(length * scale)) for length in image.size)
+        thumb = image.convert("L").resize((size[0], size[1]), Image.Resampling.BOX)
+        # Work only on this bounded luma copy; filtering reduces single-pixel noise.
+        return np.asarray(thumb.filter(ImageFilter.GaussianBlur(radius=1.1)), dtype=np.float32)
 
 
 def sharpness_score(path: Path, *, center_weight: float) -> float:
+    """Rank nearby views by edge detail, not image size, brightness or fine-grain noise."""
+    if not 0.0 <= center_weight <= 1.0:
+        raise ValueError("center_weight must be between zero and one")
     y = _load_luma(path)
-    gy, gx = np.gradient(y)
-    tenengrad = float(np.sum(gx * gx + gy * gy))
-    lap = -4 * y[1:-1, 1:-1] + y[:-2, 1:-1] + y[2:, 1:-1] + y[1:-1, :-2] + y[1:-1, 2:]
-    lap_var = float(np.var(lap))
     h, w = y.shape
-    yy, xx = np.mgrid[0:h, 0:w]
-    cy, cx = (h - 1) / 2.0, (w - 1) / 2.0
-    dist = np.hypot(yy - cy, xx - cx) / max(np.hypot(cy, cx), 1.0)
-    weight = 1.0 - (1.0 - center_weight) * dist
-    weighted = float(np.mean(y * weight))
-    return tenengrad + lap_var + 0.25 * weighted
+    if min(h, w) < 3:
+        return 0.0
+    gy, gx = np.gradient(y)
+    # Downweight fine noise and cap very strong edges so a single contrast boundary
+    # (glare or a letterbox) does not dominate structure distributed over the frame.
+    edge = np.clip(np.hypot(gx, gy) - 1.5, 0.0, 40.0)
+    yy, xx = np.ogrid[:h, :w]
+    dist = np.hypot((yy - (h - 1) / 2) / h, (xx - (w - 1) / 2) / w)
+    weight = 1.0 - (1.0 - center_weight) * np.minimum(1.0, dist * 1.414214)
+    return float(np.sum(edge * weight) / np.sum(weight))
 
 
 def pick_sharpest_burst(
@@ -149,12 +159,40 @@ def _even_sample(paths: Sequence[Path], count: int) -> list[Path]:
     return [ordered[round(index * stride)] for index in range(count)]
 
 
-def keep_sharpest(paths: Sequence[Path], count: int) -> list[Path]:
-    """Keep ``count`` frames, preferring sharp ones that stay spread across the clip.
+def bounded_clip_indices(scores: Sequence[float], count: int) -> list[int]:
+    """Keep clip endpoints and move interior anchors by at most quarter cadence.
 
-    Unreadable files fall back to an even sample so a placeholder frame list still stages.
+    This preserves each clip's requested count and bounds gaps between retained
+    frames to roughly 0.5-1.5 times the nominal cadence, allowing an extra candidate for rounding.
+    A small score improvement cannot move an anchor in a low-texture interval.
     """
+    frame_count = len(scores)
+    if count <= 0 or frame_count == 0:
+        return []
+    if count >= frame_count:
+        return list(range(frame_count))
+    if count == 1:
+        return select_best_n(scores, count)
+    stride = (frame_count - 1) / (count - 1)
+    radius = int(stride / 4 + 0.5) if stride >= 2 else 0
+    selected = [0]
+    for slot in range(1, count - 1):
+        anchor = round(slot * stride)
+        start = max(selected[-1] + 1, anchor - radius)
+        end = min(round((slot + 1) * stride) - 1, anchor + radius)
+        best = max(
+            range(start, end + 1),
+            key=lambda index: (scores[index], -abs(index - anchor), -index),
+        )
+        selected.append(best if scores[best] >= scores[anchor] + SCORE_MIN_IMPROVEMENT else anchor)
+    return [*selected, frame_count - 1]
+
+
+def keep_sharpest(paths: Sequence[Path], count: int) -> list[Path]:
+    """Keep original frames near cadence anchors; unreadable scores use even spacing."""
     ordered = list(paths)
+    if count <= 0:
+        return []
     if count >= len(ordered):
         return ordered
     scores: list[float] = []
@@ -163,4 +201,4 @@ def keep_sharpest(paths: Sequence[Path], count: int) -> list[Path]:
             scores.append(sharpness_score(path, center_weight=0.55))
         except (OSError, ValueError):
             return _even_sample(ordered, count)
-    return [ordered[index] for index in select_best_n(scores, count)]
+    return [ordered[index] for index in bounded_clip_indices(scores, count)]
