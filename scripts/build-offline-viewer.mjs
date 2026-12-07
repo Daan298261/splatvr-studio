@@ -90,6 +90,27 @@ const translateMethod = `  orbitBy(degrees: number) {
 const navigation = `
     const nav = document.querySelector("nav")!;
     nav.setAttribute("aria-label", "Viewer controls");
+    const quality = document.createElement("button");
+    quality.type = "button";
+    quality.textContent = "Maximum quality";
+    quality.setAttribute("aria-pressed", "false");
+    quality.title = "Supersample the 3D preview where the GPU and viewport permit. Uses the same embedded scene.";
+    const qualityStatus = document.createElement("span");
+    qualityStatus.id = "preview-quality-status";
+    qualityStatus.setAttribute("role", "status");
+    qualityStatus.hidden = true;
+    qualityStatus.style.cssText = "position:absolute;bottom:34px;left:16px;max-width:70vw;padding:4px 6px;background:#0e1117;color:#e8edf6;font-size:12px;pointer-events:none";
+    document.body.appendChild(qualityStatus);
+    quality.setAttribute("aria-describedby", qualityStatus.id);
+    quality.onclick = () => {
+        const enabled = quality.getAttribute("aria-pressed") !== "true";
+        quality.setAttribute("aria-pressed", String(enabled));
+        qualityStatus.hidden = !enabled;
+        refreshResolution(enabled, (width, height, limit) => {
+            qualityStatus.textContent = \`\${width} × \${height} render pixels\${limit ? " (" + limit + ")" : ""} · \${config.assetFilename ?? "model.ply"}\`;
+        });
+    };
+    nav.insertBefore(quality, reset);
     const isEditableTarget = (target: EventTarget | null) =>
         target instanceof HTMLElement &&
         (target.isContentEditable || target.matches("input, select, textarea"));
@@ -427,6 +448,10 @@ await build({
           `const config = JSON.parse(document.getElementById("viewer-config")!.textContent!) as {\n    locale: "zh-CN" | "en";\n    view: GaussianHtmlView;\n    splatCount: number;\n};`,
           configTypeWithMinimap,
         );
+        result = replaceOnce(result, "releaseResolution = configureViewerResolution(app);",
+          `const resolution = configureViewerResolution(app);
+    releaseResolution = resolution.dispose;
+    const refreshResolution = resolution.setMaximumQuality;`);
         result = replaceOnce(result, "controls.enabled = true;", "controls.enabled = true;\n" + navigation);
         result = replaceOnce(result, "Left: rotate · Right: pan · Wheel: zoom",
           "Drag: orbit · Shift+drag or right drag: pan · WASD: move · Q/E: up/down · Scroll or +/−: zoom · R: reset");
@@ -455,6 +480,62 @@ await build({
           'asset = new Asset("Gaussian model", "gsplat", { url: objectUrl, filename: config.assetFilename ?? "model.ply" }, { reorder: false });',
         );
         return result;
+      }
+      if (file.endsWith("/html-viewer/resolution.ts")) {
+        let result = replaceOnce(source.replaceAll("\r\n", "\n"),
+          "configureViewerResolution(app: Application): () => void {",
+          "configureViewerResolution(app: Application) {\n  let maximumQuality = false;\n  let reportQuality: ((width: number, height: number, limit: string) => void) | undefined;");
+        result = replaceOnce(result,
+          "device.maxPixelRatio = viewerPixelRatio(width, height, window.devicePixelRatio, device.maxTextureSize, bufferLimit);",
+          `const nativeRatio = viewerPixelRatio(width, height, window.devicePixelRatio, device.maxTextureSize, bufferLimit);
+    // 4K's pixel budget bounds the optional overdraw and color/depth targets.
+    // Never lower the existing native resolution, even above this budget.
+    const cappedRatio = Math.sqrt((3840 * 2160) / (width * height));
+    const requested = maximumQuality ? Math.max(nativeRatio, Math.min(2 * nativeRatio, cappedRatio)) : nativeRatio;
+    device.maxPixelRatio = viewerPixelRatio(width, height, requested, device.maxTextureSize, bufferLimit);`);
+        result = replaceOnce(result, "FILLMODE_FILL_WINDOW, RESOLUTION_AUTO,",
+          "FILLMODE_FILL_WINDOW, RESOLUTION_AUTO, RESOLUTION_FIXED,");
+        result = replaceOnce(result,
+          "  let maximumQuality = false;",
+          "  let maximumQuality = false;\n  let fixedResolution = false;");
+        result = replaceOnce(result,
+          "    app.setCanvasResolution(RESOLUTION_AUTO, width, height);\n    app.resizeCanvas(width, height);",
+          `    if (maximumQuality) {
+      // PlayCanvas AUTO always clamps to the browser's DPR. FIXED keeps
+      // physical sampling independent of the canvas's CSS dimensions.
+      if (!fixedResolution) {
+        app.setCanvasResolution(RESOLUTION_FIXED, width, height);
+        fixedResolution = true;
+      }
+      app.resizeCanvas(width, height);
+      const pixelWidth = Math.max(1, Math.floor(width * device.maxPixelRatio));
+      const pixelHeight = Math.max(1, Math.floor(height * device.maxPixelRatio));
+      if (device.width !== pixelWidth || device.height !== pixelHeight) {
+        device.setResolution(pixelWidth, pixelHeight);
+      }
+      const limit = device.maxPixelRatio <= nativeRatio
+        ? "native only: render limit"
+        : device.maxPixelRatio < 2 * nativeRatio ? "supersampling capped" : "";
+      reportQuality?.(device.width, device.height, limit);
+    } else {
+      app.setCanvasResolution(RESOLUTION_AUTO, width, height);
+      fixedResolution = false;
+      app.resizeCanvas(width, height);
+    }`);
+        return replaceOnce(result,
+          '  return () => {\n    window.removeEventListener("resize", resize);\n    pixelRatioQuery?.removeEventListener("change", onPixelRatioChange);\n    pixelRatioQuery = undefined;\n  };',
+          `  return {
+    setMaximumQuality(value: boolean, report: (width: number, height: number, limit: string) => void) {
+      maximumQuality = value;
+      reportQuality = value ? report : undefined;
+      resize();
+    },
+    dispose() {
+      window.removeEventListener("resize", resize);
+      pixelRatioQuery?.removeEventListener("change", onPixelRatioChange);
+      pixelRatioQuery = undefined;
+    }
+  };`);
       }
       if (file.endsWith("/GaussianViewer/ViewerControls.ts")) {
         let result = replaceOnce(source.replaceAll("\r\n", "\n"),

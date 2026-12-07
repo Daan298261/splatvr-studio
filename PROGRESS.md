@@ -6,6 +6,10 @@ Workspace attachment SplatVR Studio Requirements & Implementation Guide v1.2, 24
 
 Topic branch windows-installer-mvp continues desktop-case-workspace. Follow [AGENTS.md](AGENTS.md), [README.md](README.md) and [BACKLOG.md](BACKLOG.md). The origin is the private GitHub repository Daan298261/splatvr-studio. Run quality gates locally per the owner's instruction to skip hosted CI and GitHub spending.
 
+## Browser preview detail
+
+The offline viewer has an optional, bounded supersampling mode. Normal render output is unchanged; two matched raw-PLY/WebGPU browser runs are documented in [OFFLINE-PREVIEW-QUALITY.md](docs/OFFLINE-PREVIEW-QUALITY.md).
+
 ## Verified locally
 
 - LingBot-Map v2: the existing shared registry now has an executable optional installer, pinned source and separate Safetensors integrity checks, a Windows Torch SDPA path, and the summary required to hand predictions to Brush. Kept experimental and internal research only; no v2 model or upstream code bundled. See [v2 Windows evidence](docs/LINGBOT-V2-EVIDENCE.md).

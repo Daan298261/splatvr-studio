@@ -4,6 +4,7 @@ Priority is execution order within Phase 0, followed by the guide's P0/P1/P2. Up
 
 | ID | Priority / status | Guide trace | Acceptance criteria |
 |---|---|---|---|
+| PREVIEW-DETAIL | Verified offline (sampling) | Browser preview quality | Optional 2x bounded Gaussian sampling; preserve normal pixels and raw PLY export. [Evidence](docs/OFFLINE-PREVIEW-QUALITY.md). |
 | ZERO-01 | P0 / VERIFIED locally | §4, §5, §11, §17 | Record reviewed repositories, actual CLI and license constraints, pinned OOOSplat SHA, wrapper ADR, build instructions and a clean topic branch. |
 | LING-01 | Phase 0 / VERIFIED locally | FR-006/008/013, NFR-001/003/009/010, independent research | Audit pinned LingBot-Map code and exact checkpoint terms. Use matched frames to record Windows SDPA, VRAM, pose and geometry agreement, inspect XYZ/RGB export and exercise a real Brush handoff where feasible. Publish an ADR with an evidence-based go/no-go. This investigation is separate from MVP delivery. [ADR](docs/adr/0003-evaluate-lingbot-map.md) and [results](docs/LINGBOT-MAP-EVIDENCE.md). |
 | LING-03 | P1 / VERIFIED locally (Preview22: GPU run 59/59 cameras, 2.77 M splats; installed-app run; see VERIFICATION-PREVIEW22) | FR-006/008/013 | Optional LingBot-Map backend in the selector: one-time pinned download (code Apache-2.0, publisher-stated Apache-2.0 checkpoint), offline run, learned poses + Brush, graceful fallback. [ADR 0008](docs/adr/0008-lingbot-map-optional-backend.md) |
