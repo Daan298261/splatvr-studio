@@ -12,9 +12,7 @@ def test_prepared_project_uses_the_capture_height(
     scene = tmp_path / "scene"
     scene.mkdir()
     (scene / "scene.ply").write_bytes(b"ply")
-    (scene / "vive-scene.json").write_text(
-        json.dumps({"captureHeightM": 1.65}), encoding="utf-8"
-    )
+    (scene / "vive-scene.json").write_text(json.dumps({"captureHeightM": 1.65}), encoding="utf-8")
     project = prepare_from_package(scene, tmp_path / "godot")
     project_text = (project / "project.godot").read_text(encoding="utf-8")
     assert "forward_plus" in project_text and 'rendering/backend="Raster"' in project_text

@@ -1,4 +1,4 @@
-"""Optional post-SfM deblur / conservative 2× SR (Wave 6B, deferred without spandrel wheel)."""
+"""Optional post-SfM deblur / conservative 2x SR (Wave 6B, deferred without spandrel wheel)."""
 
 from __future__ import annotations
 

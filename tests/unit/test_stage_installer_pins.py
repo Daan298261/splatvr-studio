@@ -66,7 +66,7 @@ def test_masking_wheels_are_staged_into_site_packages(tmp_path: Path) -> None:
     assert (site / "numpy").is_dir() and (site / "PIL").is_dir()
     licences = app / "vendor/licenses"
     assert (licences / "numpy-2.4.6-LICENSE.txt").is_file()
-    assert (licences / "pillow-12.3.0-LICENSE.txt").is_file()
+    assert (licences / "pillow-13.0.0-LICENSE.txt").is_file()
 
 
 def test_tkdnd_is_staged_from_the_pinned_wheel(tmp_path: Path) -> None:

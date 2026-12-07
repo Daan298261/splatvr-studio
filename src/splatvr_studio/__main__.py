@@ -58,9 +58,7 @@ def main() -> int:
         elif args.command == "pack-scene":
             sys.stdout.write(f"{export_package(args.result, args.output)}\n")
         elif args.command == "pack-vive":
-            sys.stdout.write(
-                f"{export_vive_package(args.result, args.output, args.height_cm)}\n"
-            )
+            sys.stdout.write(f"{export_vive_package(args.result, args.output, args.height_cm)}\n")
         elif args.command == "pack-vive-folder":
             sys.stdout.write(
                 f"{write_dropin_from_result(args.result, args.output, args.height_cm)}\n"

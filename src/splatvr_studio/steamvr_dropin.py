@@ -4,7 +4,7 @@ SteamVR does the headset connection and the two-base-station tracking. This
 folder is the custom application SteamVR launches. Stock Godot can open the
 project; Gaussian rendering still needs a GDGS build.
 
-# TODO: pin a GDGS Godot export and place that exe in the viewer folder.
+A pinned GDGS Godot export for the viewer folder is still required.
 """
 
 from __future__ import annotations

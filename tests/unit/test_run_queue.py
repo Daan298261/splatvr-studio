@@ -38,8 +38,6 @@ def test_stop_does_not_start_the_next_method() -> None:
 
 
 def test_equirectangular_keeps_only_ooosplat() -> None:
-    selected = ordered_methods(
-        ["lingbot-map-v2", "ooosplat", "lingbot-map"], equirectangular=False
-    )
+    selected = ordered_methods(["lingbot-map-v2", "ooosplat", "lingbot-map"], equirectangular=False)
     assert selected == ["ooosplat", "lingbot-map", "lingbot-map-v2"]
     assert ordered_methods(selected, equirectangular=True) == ["ooosplat"]

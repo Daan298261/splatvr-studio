@@ -222,9 +222,5 @@ def _verify(stage: Path, document: dict[str, Any]) -> None:
     if entry.get("sha256") != info.sha256 or entry.get("vertices") != info.vertices:
         raise ValueError("scene.ply checksum or vertex count differs.")
     height = document.get("captureHeightM")
-    if (
-        not isinstance(height, int | float)
-        or isinstance(height, bool)
-        or not 1.5 <= height <= 1.8
-    ):
+    if not isinstance(height, int | float) or isinstance(height, bool) or not 1.5 <= height <= 1.8:
         raise ValueError("Vive package camera height is outside 1.5 to 1.8 m.")

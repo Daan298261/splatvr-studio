@@ -1,7 +1,7 @@
 """Local record of what a headset session still has to prove.
 
-# TODO: AT-20 is a person's go/no-go. This file must not invent that signature.
-# TODO: POC-03 stays open until the physical Vive pass is recorded.
+AT-20 requires a person's go/no-go; this file does not supply their signature.
+POC-03 stays open until a physical Vive test is recorded.
 """
 
 from __future__ import annotations

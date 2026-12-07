@@ -84,7 +84,7 @@ TKDND_LICENSE = (
 )
 # Wave 5 filmer-cone masking (ADR 0013): NumPy and Pillow in the bundled CPython so
 # splatvr_studio.masking works without the optional LingBot venv. Provision with:
-#   pip download numpy==2.4.6 pillow==12.3.0 --only-binary=:all: --platform win_amd64
+#   pip download numpy==2.4.6 pillow==13.0.0 --only-binary=:all: --platform win_amd64
 #   --python-version 311 --no-deps -d .verify/vendor
 MASKING_WHEELS = (
     (
@@ -93,9 +93,9 @@ MASKING_WHEELS = (
         "2.4.6",
     ),
     (
-        ".verify/vendor/pillow-12.3.0-cp311-cp311-win_amd64.whl",
-        "8e95e1385e4998ae9694eeaa4730ba5457ff61185b3a55e2e7bea0880aef452a",
-        "12.3.0",
+        ".verify/vendor/pillow-13.0.0-cp311-cp311-win_amd64.whl",
+        "d7710eb676e9bb68965cb045be0d333b4c0d7f9dfbaa7fbf121385b1588683d3",
+        "13.0.0",
     ),
 )
 APP_SCRIPTS = (

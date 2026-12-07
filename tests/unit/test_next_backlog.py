@@ -51,9 +51,7 @@ def test_steamvr_dropin_is_a_copyable_folder(tmp_path: Path) -> None:
     scene = tmp_path / "scene"
     scene.mkdir()
     (scene / "scene.ply").write_bytes(b"ply-bytes")
-    (scene / "vive-scene.json").write_text(
-        json.dumps({"captureHeightM": 1.65}), encoding="utf-8"
-    )
+    (scene / "vive-scene.json").write_text(json.dumps({"captureHeightM": 1.65}), encoding="utf-8")
     folder = write_dropin(scene, tmp_path / "SplatVR-Room")
     manifest = json.loads((folder / "steamvr" / "splatvr.vrmanifest").read_text(encoding="utf-8"))
     app = manifest["applications"][0]

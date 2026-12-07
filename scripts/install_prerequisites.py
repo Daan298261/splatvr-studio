@@ -90,10 +90,9 @@ def fetch_wheels(destination: Path) -> list[Path]:
     """Download the Windows wheels the installer copies, then check their pins."""
     installer = _installer_module()
     destination.mkdir(parents=True, exist_ok=True)
-    packages = {"numpy": "2.4.6", "pillow": "12.3.0", "tkinterdnd2": "0.7.0"}
+    packages = {"numpy": "2.4.6", "pillow": "13.0.0", "tkinterdnd2": "0.7.0"}
     expected = [
-        (Path(relative).name, digest)
-        for relative, digest, _version in installer.MASKING_WHEELS
+        (Path(relative).name, digest) for relative, digest, _version in installer.MASKING_WHEELS
     ]
     expected.append((Path(installer.DND_WHEEL[0]).name, installer.DND_WHEEL[1]))
     found: list[Path] = []

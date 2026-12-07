@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 from PIL import Image
@@ -23,7 +25,7 @@ def test_mask_mode_parse_and_aliases() -> None:
     assert MaskMode.parse("people").needs_neural
 
 
-def test_nadir_cone_masks_south_pole_band(tmp_path) -> None:
+def test_nadir_cone_masks_south_pole_band(tmp_path: Path) -> None:
     width, height = 384, 192
     keep = erp_nadir_cone_mask(width, height, 22.0)
     assert keep.shape == (height, width)
@@ -31,7 +33,7 @@ def test_nadir_cone_masks_south_pole_band(tmp_path) -> None:
     assert keep[0].mean() > 200
 
 
-def test_filmer_cone_writes_rgba_and_masks(tmp_path) -> None:
+def test_filmer_cone_writes_rgba_and_masks(tmp_path: Path) -> None:
     frame = tmp_path / "frame_000001.png"
     rgb = np.zeros((64, 128, 3), dtype=np.uint8)
     rgb[:, :] = (40, 80, 120)

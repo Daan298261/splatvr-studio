@@ -8,12 +8,16 @@ import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from importlib import import_module
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from PIL import Image
 
+from splatvr_studio.frame_budget import ClipSpec, FrameBudgetPlan
 from splatvr_studio.lingbot import Installation
+from splatvr_studio.lingbot import home as lingbot_home
 from splatvr_studio.lingbot import status as lingbot_status
 from splatvr_studio.local_files import local_path
 
@@ -128,7 +132,7 @@ def vision_python() -> Path | None:
     """Return the pinned LingBot-Map interpreter when offline, else None."""
     if lingbot_status():
         return None
-    python = Installation().python
+    python = Installation(lingbot_home()).python
     return python if local_path(python).is_file() else None
 
 
@@ -147,22 +151,22 @@ def erp_nadir_cone_mask(width: int, height: int, nadir_degrees: float) -> np.nda
 def _dilate_numpy(mask: np.ndarray, radius: int) -> np.ndarray:
     padded = np.pad(mask, radius, mode="constant")
     windows = np.lib.stride_tricks.sliding_window_view(padded, (2 * radius + 1, 2 * radius + 1))
-    return windows.max(axis=(-1, -2)).astype(np.uint8)
+    return np.asarray(windows.max(axis=(-1, -2)), dtype=np.uint8)
 
 
 def _dilate_mask(mask: np.ndarray, radius: int) -> np.ndarray:
     if radius <= 0:
         return mask
     try:
-        import torch
-        import torch.nn.functional as F
+        torch = import_module("torch")
+        F = import_module("torch.nn.functional")
 
         tensor = torch.from_numpy(mask).float().unsqueeze(0).unsqueeze(0)
         if torch.cuda.is_available():
             tensor = tensor.cuda()
         kernel = 2 * radius + 1
         dilated = F.max_pool2d(tensor, kernel_size=kernel, stride=1, padding=radius)
-        return (dilated.squeeze().cpu().numpy() >= 128).astype(np.uint8) * 255
+        return np.asarray((dilated.squeeze().cpu().numpy() >= 128) * 255, dtype=np.uint8)
     except ImportError:
         return _dilate_numpy(mask, radius)
 
@@ -175,17 +179,13 @@ def _load_rgb(path: Path) -> tuple[np.ndarray, bool]:
 
 
 def _segment_people(rgb: np.ndarray, settings: MaskSettings, device: str) -> np.ndarray:
-    import torch
-    import torchvision.transforms as T
-    from torchvision.models.segmentation import (
-        DeepLabV3_MobileNet_V3_Large_Weights,
-        deeplabv3_mobilenet_v3_large,
-        maskrcnn_resnet50_fpn_v2,
-    )
+    torch = import_module("torch")
+    T = import_module("torchvision.transforms")
+    segmentation = import_module("torchvision.models.segmentation")
 
     if settings.model == "accurate":
         weights = None
-        model = maskrcnn_resnet50_fpn_v2(weights=weights)
+        model = segmentation.maskrcnn_resnet50_fpn_v2(weights=weights)
         model.eval().to(device)
         transform = T.Compose([T.ToTensor()])
         tensor = transform(rgb).to(device)
@@ -200,8 +200,8 @@ def _segment_people(rgb: np.ndarray, settings: MaskSettings, device: str) -> np.
         combined = torch.any(masks, dim=0).float()
         person = (combined.cpu().numpy() * 255).astype(np.uint8)
     else:
-        weights = DeepLabV3_MobileNet_V3_Large_Weights.DEFAULT
-        model = deeplabv3_mobilenet_v3_large(weights=weights)
+        weights = segmentation.DeepLabV3_MobileNet_V3_Large_Weights.DEFAULT
+        model = segmentation.deeplabv3_mobilenet_v3_large(weights=weights)
         model.eval().to(device)
         transform = weights.transforms()
         tensor = transform(Image.fromarray(rgb)).unsqueeze(0).to(device)
@@ -209,14 +209,14 @@ def _segment_people(rgb: np.ndarray, settings: MaskSettings, device: str) -> np.
             logits = model(tensor)["out"]
         labels = logits.argmax(1).squeeze(0)
         person = (labels == PERSON_CLASS).cpu().numpy().astype(np.uint8) * 255
-    return person
+    return np.asarray(person, dtype=np.uint8)
 
 
 def _erp_people_mask(
     rgb: np.ndarray, settings: MaskSettings, device: str, nadir_keep: np.ndarray | None
 ) -> np.ndarray:
-    import torch
-    import torch.nn.functional as F
+    torch = import_module("torch")
+    F = import_module("torch.nn.functional")
 
     height, width = rgb.shape[:2]
     size = 768 if settings.model == "accurate" else settings.face_size
@@ -233,7 +233,7 @@ def _erp_people_mask(
     if device == "cuda":
         rgb_tensor = rgb_tensor.cuda()
 
-    def face_grid(yaw: float, pitch: float) -> torch.Tensor:
+    def face_grid(yaw: float, pitch: float) -> Any:
         ys = torch.linspace(1.0, -1.0, size, device=rgb_tensor.device)
         xs = torch.linspace(-1.0, 1.0, size, device=rgb_tensor.device)
         grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
@@ -327,7 +327,7 @@ def _resolve_device(settings: MaskSettings) -> str | None:
     if not settings.mode.needs_neural:
         return None
     try:
-        import torch
+        torch = import_module("torch")
 
         return "cuda" if torch.cuda.is_available() else "cpu"
     except ImportError:
@@ -336,7 +336,8 @@ def _resolve_device(settings: MaskSettings) -> str | None:
             raise RuntimeError(
                 "Install LingBot-Map before AI person masking, or choose filmer-cone-only mode."
             ) from None
-        probe = subprocess.run(
+        # The executable comes from the verified local LingBot installation.
+        probe = subprocess.run(  # noqa: S603
             [
                 str(vision),
                 "-c",
@@ -379,7 +380,8 @@ def _delegate_auto_mask_script(
         "--dilation",
         str(settings.dilation_px),
     ]
-    completed = subprocess.run(
+    # Local Python and packaged script; arguments are not interpreted by a shell.
+    completed = subprocess.run(  # noqa: S603
         command,
         check=True,
         capture_output=True,
@@ -412,7 +414,7 @@ def apply_masks_to_directory(
     masks_dir = local_path(masks_dir)
     masks_dir.mkdir(parents=True, exist_ok=True)
     try:
-        import torch  # noqa: F401
+        import_module("torch")
     except ImportError:
         if settings.mode.needs_neural:
             return _delegate_auto_mask_script(
@@ -494,7 +496,7 @@ def extract_video_for_masking(
     frames = extract_root / "frames"
     frames.mkdir(parents=True, exist_ok=True)
     command = [
-        str(cli),
+        str(local_path(cli)),
         "--engine-dir",
         str(engines),
         "extract",
@@ -506,7 +508,8 @@ def extract_video_for_masking(
         str(sampling_fps),
     ]
     with log.open("a", encoding="utf-8") as stream:
-        subprocess.run(
+        # The adapter supplies the verified local OOOSplat binary, never shell text.
+        subprocess.run(  # noqa: S603
             command,
             cwd=extract_root,
             env=env,
@@ -520,7 +523,7 @@ def extract_video_for_masking(
 
 def prepare_sources_for_masking(
     staged: Sequence[str],
-    specs: Sequence,
+    specs: Sequence[ClipSpec],
     *,
     work: Path,
     cli: Path,
@@ -529,7 +532,7 @@ def prepare_sources_for_masking(
     projection: str,
     quality: str,
     fps: float,
-    budget_plan,
+    budget_plan: FrameBudgetPlan | None,
     env: dict[str, str],
     log: Path,
     on_progress: Callable[[str], None] | None = None,

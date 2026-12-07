@@ -24,4 +24,6 @@ The original 1080 x 2336 portrait is cropped to 1080 x 608 before the saved came
 
 - Setup also needs full local CPython with ensurepip and about 16 GB free; the embedded app Python is not sufficient. The install marker is written only after a real fused CUDA BF16 call.
 - Same Windows offline model weights yielded seven independent small CPU attention/cache parity checks covering eviction and rollback. Full provisioned Python suite: 218 passed, 2 optional installer-wheel tests skipped. Targeted v2 lint/type checks pass.
-- The legacy engineering verifier remains red on existing format/lint/type/stub, dependency provisioning, and dependency-audit issues (including the existing lockfile's filelock pin). No engineering or security gate is waived by the v2 evidence.
+- Upgraded development and runtime dependency pins to audited filelock 4.3.3 and Pillow 13.0.0. A fresh v2 setup and 9-frame native inference smoke then yielded 9 cameras and 12,840 RGB points with these updated pins. The 59-frame timing runs happened before this dependency refresh.
+- The Chrome offline renderer loaded and drew the run 2 HTML on a canvas with all network unavailable. This is a preview smoke test, not a physical headset test.
+- The mandatory 85% repository-wide coverage gate remains open (79.86% on pristine main, 78.60% on this branch with the v2 adapter). Format, lint, stub and type checks passed after baseline maintenance; the strict dependency audit reported no known vulnerabilities. No gate was waived.

@@ -132,3 +132,7 @@ Sharp-frame selection keeps a spread of the sharper frames when a LingBot photo 
   including navigation/minimap/reset. Executable SHA-256:
   `6eea363c79c0c5881cfaaef36d5e8823329e2548732a687acf7d502d8fd44a8c`.
   This build is configured locally; the verified release remains a separate fallback.
+
+## Baseline quality maintenance (v2 follow-up)
+
+Restored dependency provisioning and exact vendor checks, including Pillow 13.0.0 and filelock 4.3.3. Fixed strict typing, justified trusted subprocess arguments individually, and applied the repository's existing formatter. The repository-wide coverage threshold remains unchanged; see the linked v2 verification evidence before merge.

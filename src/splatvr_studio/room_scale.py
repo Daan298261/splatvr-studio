@@ -114,9 +114,7 @@ def colmap_bin_camera_centers(path: Path) -> list[Vector]:
         if offset + skip > len(data):
             raise ValueError("COLMAP images.bin ended during its point list.")
         offset += skip
-        center, _, _ = _axes(
-            [str(qw), str(qx), str(qy), str(qz), str(tx), str(ty), str(tz)]
-        )
+        center, _, _ = _axes([str(qw), str(qx), str(qy), str(qz), str(tx), str(ty), str(tz)])
         found.append((name, center))
     found.sort(key=lambda item: item[0])
     if not found:

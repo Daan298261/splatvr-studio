@@ -56,7 +56,8 @@ NOT_INSTALLED = (
 TORCH_REQUIREMENT = "torch==2.11.0+cu128"
 REQUIREMENTS = (
     "numpy==2.4.6",
-    "pillow==12.3.0",
+    "pillow==13.0.0",
+    "filelock==4.3.3",
     "einops==0.8.2",
     "safetensors==0.8.0",
     "huggingface-hub==0.36.2",
