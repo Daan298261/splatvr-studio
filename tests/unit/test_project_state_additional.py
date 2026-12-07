@@ -26,7 +26,8 @@ def test_recent_location_unset_and_saved_rows_are_filtered(
     (real / "project.json").write_text("{}", encoding="utf-8")
     store = tmp_path / "prefs" / "recent-projects.json"
     store.parent.mkdir()
-    for incomplete in ([], {"projects": None}, {"projects": "not a list"}):
+    invalid_stores: tuple[object, ...] = ([], {"projects": None}, {"projects": "not a list"})
+    for incomplete in invalid_stores:
         store.write_text(json.dumps(incomplete), encoding="utf-8")
         assert recent(path=store) == []
     store.write_text(
