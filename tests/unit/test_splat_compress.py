@@ -20,6 +20,7 @@ def test_detail_preview_keeps_original_for_bounded_scene() -> None:
     assert splat_compress.detail_preview_format(limit) == "ply"
     assert splat_compress.detail_preview_format(limit + 1) == "auto"
 
+
 REPO = Path(__file__).resolve().parents[2]
 GAUSSIAN_FIELDS = (
     "x",
