@@ -57,10 +57,7 @@ def _select_task(native: Path, task_id: str) -> Path | None:
         return None
     # External training stops the native task after sparse; the app marks completion.
     matches = [task for task in rows if isinstance(task, dict) and task.get("task_id") == task_id]
-    if (
-        len(matches) != 1
-        or not isinstance(matches[0].get("project_path"), str)
-    ):
+    if len(matches) != 1 or not isinstance(matches[0].get("project_path"), str):
         return None
     project_path = Path(matches[0]["project_path"])
     if not project_path.is_absolute() or project_path.parent != native:
