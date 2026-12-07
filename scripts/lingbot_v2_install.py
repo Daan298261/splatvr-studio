@@ -17,7 +17,7 @@ import time
 import urllib.request
 import zipfile
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 HERE = Path(__file__).resolve()
 for candidate in (HERE.parents[1] / "src", HERE.parents[1]):
@@ -62,7 +62,7 @@ def download(url: str, target: Path, size: int | None, digest: str, label: str) 
                 ) from error
             print(f"  {label}: {error}; resuming (attempt {attempt + 1})", flush=True)
             time.sleep(min(30, 2**attempt))
-    if sha256(part) != digest:
+    if (size is not None and part.stat().st_size != size) or sha256(part) != digest:
         part.unlink()
         raise SystemExit(f"{label} failed its SHA-256 check; nothing was installed.")
     part.replace(target)
@@ -72,10 +72,15 @@ def fetch(url: str, part: Path, size: int | None, label: str) -> None:
     have = part.stat().st_size if part.is_file() else 0
     if size is not None and have == size:
         return
+    if size is not None and have > size:
+        have = 0
     request = urllib.request.Request(url, headers={"Range": f"bytes={have}-"} if have else {})
     with urllib.request.urlopen(request, timeout=60) as response:
-        if have and response.status != 206:
-            have = 0
+        if have:
+            if response.status != 206:
+                have = 0
+            elif not response.headers.get("Content-Range", "").startswith(f"bytes {have}-"):
+                raise OSError("the download server returned a mismatched byte range")
         with part.open("ab" if have else "wb") as stream:
             done = have
             while block := response.read(CHUNK):
@@ -108,90 +113,87 @@ def main() -> int:
         raise SystemExit("Pass --accept-license after reading the CC BY-NC 4.0 and FAIR terms.")
     inst = lingbot_v2.installation(args.root)
     inst.root.mkdir(parents=True, exist_ok=True)
-    inst.marker.unlink(missing_ok=True)
+    if not lingbot_v2.status(inst):
+        say(100, f"LingBot-Map v2 is already installed in {inst.root}")
+        return 0
     if shutil.disk_usage(inst.root).free < FREE_BYTES:
         raise SystemExit(f"LingBot-Map v2 needs about 16 GB free under {inst.root}.")
     python = base_python(args.python)
     say(2, "creating the isolated Python environment")
     if not inst.python.is_file():
         subprocess.run([*python, "-m", "venv", str(inst.root / "env")], check=True)
-    say(5, "installing PyTorch CUDA and pinned packages")
+    say(5, "installing pinned PyTorch CUDA from the PyTorch wheel index")
+    pip = [str(inst.python), "-m", "pip", "install", "--disable-pip-version-check", "--no-input"]
     subprocess.run(
-        [
-            str(inst.python),
-            "-m",
-            "pip",
-            "install",
-            "--disable-pip-version-check",
-            "--no-input",
-            "--extra-index-url",
-            lingbot.TORCH_INDEX,
-            *lingbot_v2.REQUIREMENTS,
-        ],
+        [*pip, "--index-url", lingbot.TORCH_INDEX, lingbot_v2.TORCH_REQUIREMENT],
         check=True,
+        timeout=1200,
     )
-    flash = subprocess.run(
-        [
-            str(inst.python),
-            "-m",
-            "pip",
-            "install",
-            "--disable-pip-version-check",
-            "--no-input",
-            lingbot_v2.FLASHINFER_REQUIREMENT,
-        ],
-        check=False,
-    )
+    subprocess.run([*pip, *lingbot_v2.REQUIREMENTS], check=True, timeout=600)
     say(40, "downloading the pinned LingBot-Map v2 source")
     archive = inst.root / "lingbot-map-v2-source.zip"
-    part = archive.with_name(archive.name + ".part")
-    part.unlink(missing_ok=True)
-    fetch(lingbot_v2.SOURCE_URL, part, None, "LingBot-Map v2 source")
-    part.replace(archive)
-    shutil.rmtree(inst.source, ignore_errors=True)
+    download(
+        lingbot_v2.SOURCE_URL, archive, None, lingbot_v2.SOURCE_SHA256, "LingBot-Map v2 source"
+    )
     with zipfile.ZipFile(archive) as bundle:
         for member in bundle.infolist():
-            parts = Path(member.filename).parts[1:]
-            if member.is_dir() or not parts or ".." in parts:
+            parts = PurePosixPath(member.filename).parts[1:]
+            if (
+                member.is_dir()
+                or not parts
+                or ".." in parts
+                or any("\\" in part or ":" in part for part in parts)
+            ):
                 continue
-            keep = parts[0] == "lingbot_map2" or parts == ("LICENSE.txt",)
-            keep = keep or parts == Path(lingbot_v2.CONFIG_FILE).parts
+            keep = parts[0] in {"lingbot_map2", "LICENSES"} or parts == ("LICENSE.txt",)
+            keep = keep or parts == PurePosixPath(lingbot_v2.CONFIG_FILE).parts
             if keep:
                 target = inst.source.joinpath(*parts)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(bundle.read(member))
-    archive.unlink()
     config = inst.source / lingbot_v2.CONFIG_FILE
     if sha256(config) != lingbot_v2.CONFIG_SHA256:
         raise SystemExit("base-streaming.json failed its SHA-256 check; nothing was installed.")
     document = json.loads(config.read_text("utf-8"))
-    if document.get("sha256") != lingbot_v2.WEIGHTS_SHA256:
+    if document.get("sha256") != lingbot_v2.TORCH_WEIGHTS_SHA256:
         raise SystemExit("The published weights digest in the v2 config is not the pinned value.")
     say(50, "downloading the LingBot-Map v2 weights (CC BY-NC 4.0, internal educational use)")
     inst.checkpoint.parent.mkdir(parents=True, exist_ok=True)
     download(
         lingbot_v2.CHECKPOINT_URL,
         inst.checkpoint,
-        None,
+        lingbot_v2.CHECKPOINT_BYTES,
         lingbot_v2.WEIGHTS_SHA256,
         "LingBot-Map v2 weights",
     )
+    inst.checkpoint.with_name("SHA256SUMS").write_text(
+        lingbot_v2.checkpoint_manifest(), encoding="utf-8"
+    )
+    say(95, "checking the offline CUDA/BF16 environment")
+    check = (
+        "import sys; sys.path[:0] = sys.argv[1:3]; "
+        "import cv2, torch; from lingbot_map2.models.gcr_stream import load_model; "
+        "from splatvr_studio.lingbot_v2_attention import probe_cuda_attention; "
+        "probe_cuda_attention(torch); "
+        "print(torch.__version__)"
+    )
     probe = subprocess.run(
-        [str(inst.python), "-I", "-c", "import flashinfer"],
+        [
+            str(inst.python),
+            "-I",
+            "-c",
+            check,
+            str(inst.source),
+            str(Path(lingbot_v2.__file__).resolve().parents[1]),
+        ],
         check=False,
         capture_output=True,
+        text=True,
+        timeout=60,
     )
-    flashinfer_ok = flash.returncode == 0 and probe.returncode == 0
-    if not flashinfer_ok:
-        print(lingbot_v2.FLASHINFER_MISSING, flush=True)
-    say(95, "checking the environment")
-    check = (
-        "import torch; assert torch.cuda.is_available(), 'CUDA unavailable';"
-        " print(torch.__version__)"
-    )
-    torch_version = subprocess.run(
-        [str(inst.python), "-I", "-c", check], check=True, capture_output=True, text=True
-    ).stdout.strip()
+    if probe.returncode:
+        raise SystemExit(f"LingBot-Map v2 CUDA/SDPA probe failed: {probe.stderr.strip()}")
+    torch_version = probe.stdout.strip()
     freeze = subprocess.run(
         [str(inst.python), "-m", "pip", "freeze"], check=True, capture_output=True, text=True
     ).stdout.split()
@@ -201,7 +203,9 @@ def main() -> int:
         "configSha256": lingbot_v2.CONFIG_SHA256,
         "checkpointSha256": lingbot_v2.WEIGHTS_SHA256,
         "checkpointBytes": inst.checkpoint.stat().st_size,
-        "flashinfer": flashinfer_ok,
+        "attention": lingbot_v2.ATTENTION_NAME,
+        "modelRevision": lingbot_v2.MODEL_REVISION,
+        "sourceSha256": lingbot_v2.SOURCE_SHA256,
         "torch": torch_version,
         "packages": freeze,
         "license": (
@@ -210,6 +214,12 @@ def main() -> int:
         ),
         "installedAt": datetime.now(UTC).isoformat(),
     }
-    inst.marker.write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
+    temporary_marker = inst.marker.with_suffix(".json.tmp")
+    temporary_marker.write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
+    temporary_marker.replace(inst.marker)
     say(100, f"LingBot-Map v2 installed in {inst.root}")
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

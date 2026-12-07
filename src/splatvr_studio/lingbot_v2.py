@@ -20,38 +20,41 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 SOURCE_COMMIT = "6d38be3d17a5ed926d6e1f9edc2eb23e9e7d94cf"
+SOURCE_SHA256 = "57c1992d70edf1c8e56564d112031181f91b163d3b967e8d5520b318758c2532"
 SOURCE_URL = f"https://codeload.github.com/Robbyant/lingbot-map-v2/zip/{SOURCE_COMMIT}"
 # Digest of configs/base-streaming.json at that commit. The file's own "sha256" field is the
 # published weights digest below, not the digest of the JSON bytes.
 CONFIG_FILE = "configs/base-streaming.json"
 CONFIG_SHA256 = "e42d91271d05bf28e87f224713f2848af6d6b23ce70f94e06117c216b6e8f491"
-WEIGHTS_SHA256 = "d3ae62a09d3caaeb0947c4372f6fb23a4c0e85304867fa9702948ba030310e27"
+TORCH_WEIGHTS_SHA256 = "d3ae62a09d3caaeb0947c4372f6fb23a4c0e85304867fa9702948ba030310e27"
+WEIGHTS_SHA256 = "9dcd47971f8915e731f19ff50cc42bbdbca97ffd50e3fa138d1e98f707732aeb"
+MODEL_REVISION = "b089a8a9a0899aadfcff2a632effd4abe78913aa"
+CHECKPOINT_BYTES = 4_627_343_400
+ATTENTION_NAME = "torch-sdpa-cpu-kv"
 CHECKPOINT = "model.safetensors"
 CHECKPOINT_URL = (
-    "https://huggingface.co/robbyant/lingbot-map-v2-base-streaming/resolve/main/model.safetensors"
+    "https://huggingface.co/robbyant/lingbot-map-v2-base-streaming"
+    f"/resolve/{MODEL_REVISION}/{CHECKPOINT}"
 )
 MODEL_WIDTH = 512
 MODEL_HEIGHT = 288
 PREFIX_FRAMES = 8
-MARKER_SCHEMA = 1
+WINDOW = 64
+MAX_FRAMES = 1024
+MARKER_SCHEMA = 2
 BACKEND = "lingbot-map-v2"
 COORDINATES = "lingbot-map-v2-prediction"
 LICENSE_NOTICE = (
-    "LingBot-Map v2 code is CC BY-NC 4.0. Its DINOv3 layers are under the FAIR Noncommercial"
-    " Research License. This install is for internal educational use, not commercial use."
+    "LingBot-Map v2 code and model weights are CC BY-NC 4.0. Its DINOv3 layers are under the FAIR"
+    " Noncommercial Research License. This install is for internal research, not commercial use."
     " The weights download once, stay on this machine, and then run offline."
 )
 NOT_INSTALLED = (
     "LingBot-Map v2 is not installed. Choose it again to download it once into local app data."
     " " + LICENSE_NOTICE
 )
-FLASHINFER_MISSING = (
-    "LingBot-Map v2 is installed, but FlashInfer did not import, so v2 stays unavailable."
-    " OOOSplat and LingBot-Map v1 can still run."
-)
+TORCH_REQUIREMENT = "torch==2.11.0+cu128"
 REQUIREMENTS = (
-    "torch==2.11.0+cu128",
-    "torchvision==0.26.0+cu128",
     "numpy==2.4.6",
     "pillow==12.3.0",
     "einops==0.8.2",
@@ -59,7 +62,18 @@ REQUIREMENTS = (
     "huggingface-hub==0.36.2",
     "opencv-python-headless==4.11.0.86",
 )
-FLASHINFER_REQUIREMENT = "flashinfer-python"
+
+
+def checkpoint_manifest() -> str:
+    """The two independent hashes from the upstream checkpoint's pinned SHA256SUMS."""
+    return f"{TORCH_WEIGHTS_SHA256}  model_weights.pt\n{WEIGHTS_SHA256}  {CHECKPOINT}\n"
+
+
+def cache_patch_indices(index: int, prefix: int, window: int) -> tuple[int, ...]:
+    """The model retains prefix patches plus its newest window, including this frame."""
+    return tuple(range(min(index + 1, prefix))) + tuple(
+        range(max(prefix, index + 1 - window), index + 1)
+    )
 
 
 def home() -> Path:
@@ -74,7 +88,7 @@ def installation(root: Path | None = None) -> lingbot.Installation:
 
 
 def status(installed: lingbot.Installation | None = None) -> str:
-    """Empty when v2 can run offline. A missing FlashInfer import disables only v2."""
+    """Empty when the installed v2 runtime can run offline."""
     inst = installed or installation()
     try:
         marker = json.loads(local_path(inst.marker).read_text("utf-8"))
@@ -85,7 +99,8 @@ def status(installed: lingbot.Installation | None = None) -> str:
         marker.get("sourceCommit"),
         marker.get("checkpointSha256"),
         marker.get("configSha256"),
-    ) != (MARKER_SCHEMA, SOURCE_COMMIT, WEIGHTS_SHA256, CONFIG_SHA256):
+        marker.get("attention"),
+    ) != (MARKER_SCHEMA, SOURCE_COMMIT, WEIGHTS_SHA256, CONFIG_SHA256, ATTENTION_NAME):
         return "The LingBot-Map v2 installation is from another version. Choose it to reinstall."
     config = local_path(inst.source / CONFIG_FILE)
     package = local_path(inst.source / "lingbot_map2/__init__.py")
@@ -95,10 +110,14 @@ def status(installed: lingbot.Installation | None = None) -> str:
         size = local_path(inst.checkpoint).stat().st_size
     except OSError:
         size = -1
-    if size < 1 or size != marker.get("checkpointBytes"):
+    if size != CHECKPOINT_BYTES or size != marker.get("checkpointBytes"):
         return "The LingBot-Map v2 checkpoint is missing or incomplete. Choose it to reinstall."
-    if marker.get("flashinfer") is not True:
-        return FLASHINFER_MISSING
+    try:
+        manifest = local_path(inst.checkpoint.with_name("SHA256SUMS")).read_text("utf-8")
+    except (OSError, ValueError):
+        return "LingBot-Map v2 is missing the checkpoint manifest. Choose it to reinstall."
+    if manifest != checkpoint_manifest():
+        return "The LingBot-Map v2 checkpoint manifest is invalid. Choose it to reinstall."
     return ""
 
 
@@ -138,15 +157,16 @@ def cover_intrinsics(
 ) -> list[list[float]]:
     """Map 512x288 intrinsics onto the saved full-resolution crop.
 
-    The crop origin removes the same offset that the center crop added, so each of
-    ``fx``, ``fy``, ``cx`` and ``cy`` is divided by the cover scale.
+    Undo the network crop offset before applying the rounded full-resolution crop origin.
+    Focal lengths scale independently along each image axis.
     """
-    scale_x, scale_y, _crop_x, _crop_y = cover_geometry(original)
+    scale_x, scale_y, crop_x, crop_y = cover_geometry(original)
+    left, top, _, _ = cover_crop_box(original)
     fx = float(intrinsic[0][0]) / scale_x
     fy = float(intrinsic[1][1]) / scale_y
-    cx = float(intrinsic[0][2]) / scale_x
-    cy = float(intrinsic[1][2]) / scale_y
-    if not (fx > 0 and fy > 0 and math.isfinite(cx) and math.isfinite(cy)):
+    cx = (float(intrinsic[0][2]) + crop_x) / scale_x - left
+    cy = (float(intrinsic[1][2]) + crop_y) / scale_y - top
+    if not (fx > 0 and fy > 0 and all(math.isfinite(x) for x in (fx, fy, cx, cy))):
         raise ValueError("Cover-crop intrinsics are invalid.")
     return [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]]
 

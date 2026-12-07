@@ -1899,12 +1899,8 @@ class CaseWorkspace:
             return
         if problem and key == LINGBOT_V2_KEY:
             self.backend.set(BACKEND_REGISTRY[DEFAULT_BACKEND].label)
-            if (
-                problem != lingbot_v2.FLASHINFER_MISSING
-                and not self.busy
-                and messagebox.askyesno(
-                    "Install LingBot-Map v2", LINGBOT_V2_INSTALL, parent=self.root
-                )
+            if not self.busy and messagebox.askyesno(
+                "Install LingBot-Map v2", LINGBOT_V2_INSTALL, parent=self.root
             ):
                 self.install_lingbot_v2()
         self.refresh_method_card()
@@ -1981,8 +1977,6 @@ class CaseWorkspace:
             problem = lingbot_v2.status()
             if report.outcome != "completed" or problem == lingbot_v2.NOT_INSTALLED:
                 return "error", f"LingBot-Map v2 install failed. See {log}"
-            if problem == lingbot_v2.FLASHINFER_MISSING:
-                return "error", problem
             if problem:
                 return "error", problem
             return "lingbot-v2", str(root)

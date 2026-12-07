@@ -53,8 +53,8 @@ Published result contract, one directory per method:
 v2 pins, checked before the marker is written:
 
 - Source commit `6d38be3d17a5ed926d6e1f9edc2eb23e9e7d94cf` of `Robbyant/lingbot-map-v2`
-- Config SHA-256 `d3ae62a09d3caaeb0947c4372f6fb23a4c0e85304867fa9702948ba030310e27` (`configs/base-streaming.json`: `dinov3_vitl16_causal24`, 512×288, 8 scale frames, window 64)
-- `model_weights.pt` SHA-256 recorded from the publisher file at install time and stored in the marker. A mismatch refuses to mark the install ready.
+- Config SHA-256 `e42d91271d05bf28e87f224713f2848af6d6b23ce70f94e06117c216b6e8f491` (`configs/base-streaming.json`: `dinov3_vitl16_causal24`, 512×288, 8 scale frames, window 64)
+- The installed `model.safetensors` is pinned to SHA-256 `9dcd47971f8915e731f19ff50cc42bbdbca97ffd50e3fa138d1e98f707732aeb`. The config contains the separate digest for `model_weights.pt`, which is not installed.
 
 ## Design
 
@@ -64,9 +64,9 @@ Each method is an object with the same four steps. The desktop and the queue cal
 
 v1 is the current `lingbot.run` path moved behind the port, still spawning `lingbot_infer.py` in the v1 venv. Behavior, pins and the 16 GB cache stay.
 
-v2 is a second object. Its install root, venv and marker are independent. Inference loads `lingbot_map2.GCRStream` from the local checkpoint with `local_files_only=True` and `compile=False`. Sockets are refused before the model is built, as in v1. The stream is fed one frame at a time. The first seven calls return nothing; the eighth returns the prefix; later calls return one frame. The adapter buffers those calls and emits one pose, K, depth and confidence per input frame. v2's `poses_c2w` are OpenCV camera-to-world (x right, y down, z forward). The adapter inverts them to world-to-camera and passes that through the existing `opengl_c2w`. Intrinsics are scaled from 512×288 to the Brush training image with the same full-res crop rules, using multiples of 16 instead of the v1 patch-14 grid. Brush then trains with the selected preset, including Ultra.
+v2 is a second object. Its install root, venv and marker are independent. Inference loads `lingbot_map2.GCRStream` from the local checkpoint with `compile=False` and sockets refused. Sockets are refused before the model is built, as in v1. The stream is fed one frame at a time. The first seven calls return nothing; the eighth returns the prefix; later calls return one frame. The adapter buffers those calls and emits one pose, K, depth and confidence per input frame. v2's `poses_c2w` are OpenCV camera-to-world (x right, y down, z forward). The adapter inverts them to world-to-camera and passes that through the existing `opengl_c2w`. Intrinsics are scaled from 512×288 to the Brush training image with the same full-res crop rules, using multiples of 16 instead of the v1 patch-14 grid. Brush then trains with the selected preset, including Ultra.
 
-If FlashInfer does not import in the v2 venv, v2 reports unavailable and the queue skips it. v1 stays on SDPA and does not gain a FlashInfer dependency.
+v2 uses fused PyTorch SDPA with a CPU-offloaded K/V cache on native Windows. Both versions operate without FlashInfer.
 
 ### One GPU, live results
 
@@ -103,7 +103,7 @@ The preset chosen in the desktop applies to every Brush in the queue. Ultra is t
 
 - v2 download interrupted: marker is written last, so status stays not installed. v1 is unchanged. Retry resumes the checkpoint file.
 - Checkpoint hash mismatch: install fails, no marker, queue skips v2.
-- FlashInfer missing or not importable on Windows: v2 unavailable with that reason. Other selected methods still run.
+- Missing CUDA/BF16: v2 installation is not marked ready. Other selected methods still run.
 - CUDA missing: learned methods unavailable. OOOSplat follows its existing GPU check.
 - OOM during v2 inference: that job fails, its partial directory is not published, earlier results remain, the queue stops.
 - No confident depth points: same as v1 today, that method fails without a PLY.
@@ -143,21 +143,21 @@ Desktop, fake engines, no GPU:
 GPU, when a card and the installed weights are present, recorded separately from the unit gate:
 
 - v1-only run matches a current LingBot result on the same frames (camera count and a finite Brush PLY).
-- v2-only run writes the Brush dataset and a Gaussian PLY, or records the FlashInfer gap and skips cleanly.
+- v2-only run writes the Brush dataset and a Gaussian PLY, or records the runtime error and leaves other results in place.
 - Combined run: OOOSplat result appears first; its duration stays within 10% of an OOOSplat-only run on the same preset.
 
 Physical Vive (POC-03, not this design's exit gate): open one OOOSplat package and one learned package in GDGS on the blue Vive with both base stations active. Record stereo, tracking, both controllers, recenter, scale, and frame time at 90 Hz with supersampling 1.5.
 
 ## Rollout and rollback
 
-Ship behind the method checkboxes. Default selection remains OOOSplat alone, so an unchanged operator gets today's run. v2 starts unavailable until its marker exists and FlashInfer imports. Rollback is deleting the v2 root and hiding the v2 checkbox. v1 markers, OOOSplat projects and existing scene ZIPs stay valid. Vive ZIPs are additive files. No manifest version already in the wild changes.
+Ship behind the method checkboxes. Default selection remains OOOSplat alone, so an unchanged operator gets today's run. v2 starts unavailable until its marker exists with a CUDA/BF16 runtime. Rollback is deleting the v2 root and hiding the v2 checkbox. v1 markers, OOOSplat projects and existing scene ZIPs stay valid. Vive ZIPs are additive files. No manifest version already in the wild changes.
 
 ## Implementation order
 
 1. Extract the port and put v1 behind it, with tests that the single-backend desktop path is unchanged.
 2. Add the queue, the result list, and the fake-engine desktop tests.
 3. Add the Vive ZIP for any validated Gaussian result, including today's OOOSplat and v1 outputs.
-4. Add the v2 install and infer adapter, skip-on-missing-FlashInfer, and the license prompt.
+4. Add the v2 install and infer adapter, CUDA/BF16 check, and the license prompt.
 5. Measure criterion 4 on VRPC. Hand the Vive packages to POC-03 when a headset is attached.
 
 ## Out of scope

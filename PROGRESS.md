@@ -8,6 +8,8 @@ Topic branch windows-installer-mvp continues desktop-case-workspace. Follow [AGE
 
 ## Verified locally
 
+- LingBot-Map v2: the existing shared registry now has an executable optional installer, pinned source and separate Safetensors integrity checks, a Windows Torch SDPA path, and the summary required to hand predictions to Brush. Kept experimental and internal research only; no v2 model or upstream code bundled. See [v2 Windows evidence](docs/LINGBOT-V2-EVIDENCE.md).
+
 - Windows 11 x64 CPython 3.11.9 toolchain, locked development tooling and pinned FFmpeg. scripts/verify.ps1 passed every applicable mandatory gate; there is no database. Coverage gate reported 89.02% with branch measurement. Detailed logs and machine-readable report are in .verify/.
 - MP4 and MOV import via the CLI, including source copy, SHA-256, metadata, relative manifest, rotation, rejection of bad or missing media, no partial project publication and preservation on duplicate/collision. There is a local doctor command.
 - ES-REVIEW: APPROVE — independent review session /root/review. Verified fixes for alternate data streams, UNC/reparse traversal, local executable discovery and locked wheel development workflows.
@@ -91,7 +93,7 @@ The installed build passed the payload check, the launch, the drop harness, a ti
 
 ## Room scale, Vive package, and one-GPU queue
 
-Local unit tests, not a headset pass. The camera-height field accepts 150–180 cm and starts at 165. A known camera and floor produce scale `1.65 / camera height`, and a one-vertex Gaussian PLY bakes to Y-up metres with `ln(scale)` added to `scale_*`; the original `scene.ply` is unchanged. The Vive ZIP round-trips that hash and rejects a sparse-only directory. `pack-scene` is unchanged. A fake queue keeps the first result when the second fails and does not start the next job after stop. A v1 install marker stays valid when the v2 root is missing or has another hash, and an OpenCV camera-to-world identity matches `opengl_c2w`. With Tk available, the desktop field starts at 165 and two selected fake methods show the first result before the second returns. LingBot-Map v2 is a separate install (`6d38be3`, weights digest `d3ae62a0…`) and stays unavailable when FlashInfer does not import. The Godot project is prepared locally; `SPLATVR_GODOT` was not present, so nothing was launched. POC-03 and VR-01 stay open. [Design](docs/design/multi-backend-queue-vive.md).
+Local unit tests, not a headset pass. The camera-height field accepts 150–180 cm and starts at 165. A known camera and floor produce scale `1.65 / camera height`, and a one-vertex Gaussian PLY bakes to Y-up metres with `ln(scale)` added to `scale_*`; the original `scene.ply` is unchanged. The Vive ZIP round-trips that hash and rejects a sparse-only directory. `pack-scene` is unchanged. A fake queue keeps the first result when the second fails and does not start the next job after stop. A v1 install marker stays valid when the v2 root is missing or has another hash, and an OpenCV camera-to-world identity matches `opengl_c2w`. With Tk available, the desktop field starts at 165 and two selected fake methods show the first result before the second returns. This older preview originally used a FlashInfer gate; the Windows SDPA path and current v2 pins are recorded above. The Godot project is prepared locally; `SPLATVR_GODOT` was not present, so nothing was launched. POC-03 and VR-01 stay open. [Design](docs/design/multi-backend-queue-vive.md).
 
 ## SteamVR folder, method card, and the next open items
 

@@ -55,35 +55,42 @@ def main() -> int:
         parser.error("--max-points must be >= 1")
     sys.path[:0] = [str(args.source), str(args.package)]
     refuse_network()
-    try:
-        import flashinfer  # noqa: F401
-    except ImportError:
-        sys.stderr.write("LingBot-Map v2 needs FlashInfer, which did not import.\n")
-        return 4
-
     import numpy as np
     import torch
+    from lingbot_map2.aggregator import stream as native_stream
     from lingbot_map2.models.gcr_stream import load_model
     from PIL import Image, ImageOps
 
     from splatvr_studio.lingbot import transforms_document
     from splatvr_studio.lingbot_v2 import (
+        ATTENTION_NAME,
         CONFIG_FILE,
+        MAX_FRAMES,
         MODEL_HEIGHT,
+        MODEL_REVISION,
         MODEL_WIDTH,
+        PREFIX_FRAMES,
+        SOURCE_COMMIT,
+        WEIGHTS_SHA256,
+        WINDOW,
         cover_crop_box,
         cover_intrinsics,
         opencv_c2w_to_w2c,
     )
+    from splatvr_studio.lingbot_v2_attention import make_paged_cache
 
     if not torch.cuda.is_available():
         sys.stderr.write("LingBot-Map v2 needs a CUDA GPU; none is available.\n")
         return 2
+    if not torch.cuda.is_bf16_supported():
+        sys.stderr.write("LingBot-Map v2 needs a BF16-capable CUDA GPU.\n")
+        return 2
+    native_stream.PagedKVCache = make_paged_cache(torch)
     paths = sorted(
         path for path in args.frames.iterdir() if path.suffix.lower() in {".jpg", ".jpeg", ".png"}
     )
-    if len(paths) < 8:
-        sys.stderr.write("LingBot-Map v2 needs its 8-frame prefix before it can reconstruct.\n")
+    if not PREFIX_FRAMES <= len(paths) <= MAX_FRAMES:
+        sys.stderr.write(f"LingBot-Map v2 expects {PREFIX_FRAMES} to {MAX_FRAMES} frames.\n")
         return 2
     started = time.monotonic()
     model = load_model(
@@ -92,12 +99,15 @@ def main() -> int:
         compile=False,
         width=MODEL_WIDTH,
         height=MODEL_HEIGHT,
+        backbone_bf16=True,
+        max_frames=len(paths),
     )
-    print(f"Model ready in {time.monotonic() - started:.1f}s", flush=True)
+    load_s = time.monotonic() - started
+    print(f"Model ready in {load_s:.1f}s ({ATTENTION_NAME})", flush=True)
     poses, intrinsics, depths, confidences, pixels = [], [], [], [], []
     inferred = time.monotonic()
-    with model.create_stream(output_device="cpu") as stream:
-        for path in paths:
+    with model.create_stream(output_device="cpu", offload_kv=True, depth_chunk_size=1) as stream:
+        for frame_index, path in enumerate(paths):
             with Image.open(path) as opened:
                 frame = np.asarray(ImageOps.exif_transpose(opened).convert("RGB"))
             result = stream.online(frame, persistent=True)
@@ -105,25 +115,31 @@ def main() -> int:
                 continue
             batch_poses = np.asarray(result["poses_c2w"])
             batch_k = np.asarray(result["intrinsics"])
-            batch_depth = np.squeeze(np.asarray(result["depth"]))
-            batch_conf = np.squeeze(np.asarray(result["depth_conf"]))
-            if batch_poses.ndim == 2:
-                batch_poses = batch_poses[None, ...]
-                batch_k = batch_k[None, ...]
-                batch_depth = batch_depth[None, ...]
-                batch_conf = batch_conf[None, ...]
+            batch_depth = np.asarray(result["depth"]).reshape(-1, MODEL_HEIGHT, MODEL_WIDTH)
+            batch_conf = np.asarray(result["depth_conf"]).reshape(-1, MODEL_HEIGHT, MODEL_WIDTH)
+            indices = np.asarray(result["frame_indices"]).tolist()
+            if indices != list(range(len(poses), len(poses) + len(batch_poses))):
+                raise ValueError("LingBot-Map v2 returned out-of-order frame results.")
+            if not len(batch_poses) == len(batch_k) == len(batch_depth) == len(batch_conf):
+                raise ValueError("LingBot-Map v2 returned inconsistent batch dimensions.")
             for index in range(len(batch_poses)):
                 poses.append(batch_poses[index])
                 intrinsics.append(batch_k[index])
                 depths.append(batch_depth[index])
                 confidences.append(batch_conf[index])
+            if (frame_index + 1) % 8 == 0 or frame_index + 1 == len(paths):
+                pct = 16 + 17 * (frame_index + 1) / len(paths)
+                message = f"{pct:.1f}% Reconstructing: {frame_index + 1}/{len(paths)} v2 views"
+                print(message, flush=True)
     if len(poses) != len(paths):
         sys.stderr.write("LingBot-Map v2 did not return one pose per frame.\n")
         return 3
+    torch.cuda.synchronize()
     inference_s = time.monotonic() - inferred
     peak = torch.cuda.max_memory_allocated() / 2**30
     print(f"Inference done in {inference_s:.1f}s, peak {peak:.2f} GiB", flush=True)
 
+    exporting = time.monotonic()
     target = args.dataset / "images"
     target.mkdir(parents=True)
     names = [f"{index:06d}.jpg" for index in range(len(paths))]
@@ -149,7 +165,7 @@ def main() -> int:
         if depth.ndim == 3:
             depth, confidence = depth[..., 0], confidence[..., 0]
         d, c = depth[vs, us], confidence[vs, us]
-        keep = np.isfinite(d) & (d > 0) & (c >= CONFIDENCE)
+        keep = np.isfinite(d) & (d > 0) & np.isfinite(c) & (c >= CONFIDENCE)
         u, v, z = us[keep], vs[keep], d[keep]
         matrix = intrinsics[index]
         fx, fy, cx, cy = matrix[0, 0], matrix[1, 1], matrix[0, 2], matrix[1, 2]
@@ -165,12 +181,27 @@ def main() -> int:
     if len(xyz) > args.max_points:
         pick = np.linspace(0, len(xyz) - 1, args.max_points, dtype=np.int64)
         xyz, rgb = xyz[pick], rgb[pick]
-    count = write_points(args.dataset / "points.ply", xyz, rgb)
-    if count == 0:
+    if len(xyz) == 0:
         sys.stderr.write("LingBot-Map v2 produced no confident depth points.\n")
         return 3
+    count = write_points(args.dataset / "points.ply", xyz, rgb)
     document = transforms_document(names, w2c, full_intrinsics, full_sizes)
     (args.dataset / "transforms.json").write_text(json.dumps(document), encoding="utf-8")
+    summary = {
+        "sourceCommit": SOURCE_COMMIT,
+        "modelRevision": MODEL_REVISION,
+        "checkpointSha256": WEIGHTS_SHA256,
+        "cameras": len(names),
+        "predictedPoints": count,
+        "imageSize": list(full_sizes[0]),
+        "modelImageSize": [MODEL_WIDTH, MODEL_HEIGHT],
+        "modelLoadSeconds": round(load_s, 2),
+        "inferenceSeconds": round(inference_s, 2),
+        "datasetExportSeconds": round(time.monotonic() - exporting, 2),
+        "peakAllocatedGiB": round(peak, 2),
+        "cache": {"attention": ATTENTION_NAME, "scaleFrames": PREFIX_FRAMES, "window": WINDOW},
+    }
+    (args.dataset.parent / "lingbot.json").write_text(json.dumps(summary), encoding="utf-8")
     print(f"Wrote {count} seed points and {len(names)} cameras", flush=True)
     return 0
 

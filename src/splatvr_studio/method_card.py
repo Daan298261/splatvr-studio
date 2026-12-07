@@ -58,22 +58,19 @@ def estimate_seconds(method: str, quality: str) -> float:
     brush = MEASURED_BRUSH_SECONDS * steps / MEASURED_STEPS
     if method == "lingbot-map":
         return brush + 6.0
-    if method == "lingbot-map-v2":
-        # TODO: replace this allowance once a v2 run has been timed on the studio PC.
-        return brush + 30.0
     return brush
 
 
 def card(method: str, quality: str) -> dict[str, object]:
     spec = METHODS[method]
     preset = QUALITY_PRESETS[quality]
-    if method == "spirula":
+    if method in {"spirula", "lingbot-map-v2"}:
         return {
             "method": method,
             "label": spec["label"],
             "grade": spec["grade"],
             "reason": spec["reason"],
-            "resolution": "COLMAP frames",
+            "resolution": "COLMAP frames" if method == "spirula" else "512x288 center crop",
             "aiEnhancement": "off",
             "estimate": "no general estimate",
             "estimateSeconds": None,
