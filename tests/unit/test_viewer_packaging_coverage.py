@@ -101,3 +101,55 @@ def test_untrusted_vive_zip_fails_without_publishing(
     assert not (tmp_path / "scene.ply").exists()
     assert not list(tmp_path.glob(".vive-unpack-*"))
     assert unpack_vive_package(source, tmp_path / "verified").is_dir()
+
+
+def test_zip64_archive_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import zipfile
+
+    monkeypatch.setattr(zipfile, "ZIP64_LIMIT", 100)
+    result = _result(tmp_path, gaussian=True)
+    archive = export_vive_package(result, tmp_path / "large.zip", 165)
+    assert b"PK\x06\x06" in archive.read_bytes()
+    restored = unpack_vive_package(archive, tmp_path / "restored")
+    manifest = json.loads((restored / "vive-scene.json").read_text(encoding="utf-8"))
+    assert file_sha256(restored / "scene.ply") == manifest["assets"]["scene"]["sha256"]
+
+
+def test_viewer_launch_prefers_only_verified_local_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    from unittest.mock import patch
+
+    from splatvr_studio import godot_viewer
+
+    template = tmp_path / "template"
+    bundled = template / "bin" / ("Godot.exe" if os.name == "nt" else "Godot")
+    bundled.parent.mkdir(parents=True)
+    monkeypatch.setattr(godot_viewer, "TEMPLATE", template)
+    monkeypatch.delenv("SPLATVR_GODOT", raising=False)
+    project = tmp_path / "prepared room"
+    project.mkdir()
+
+    with (
+        patch("splatvr_studio.godot_viewer.shutil.which", return_value=None) as path_lookup,
+        patch("splatvr_studio.godot_viewer.subprocess.Popen") as start,
+    ):
+        assert godot_viewer.launch(project) is None
+        start.assert_not_called()
+        bundled.touch()
+        assert godot_viewer.launch(project) is start.return_value
+        start.assert_called_once_with([str(bundled), "--path", str(project)], cwd=project)
+
+        path_install = tmp_path / "path-godot"
+        path_install.touch()
+        path_lookup.return_value = str(path_install)
+        assert godot_viewer.godot_executable() == path_install
+
+        override = tmp_path / "preferred-godot"
+        override.touch()
+        monkeypatch.setenv("SPLATVR_GODOT", str(override))
+        assert godot_viewer.godot_executable() == override
+        monkeypatch.setenv("SPLATVR_GODOT", str(tmp_path / "missing"))
+        assert godot_viewer.launch(project) is None
+        assert start.call_count == 1
