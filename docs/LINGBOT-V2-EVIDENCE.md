@@ -27,3 +27,18 @@ The original 1080 x 2336 portrait is cropped to 1080 x 608 before the saved came
 - Upgraded development and runtime dependency pins to audited filelock 4.3.3 and Pillow 13.0.0. A fresh v2 setup and 9-frame native inference smoke then yielded 9 cameras and 12,840 RGB points with these updated pins. The 59-frame timing runs happened before this dependency refresh.
 - The Chrome offline renderer loaded and drew the run 2 HTML on a canvas with all network unavailable. This is a preview smoke test, not a physical headset test.
 - The initial v2 branch missed 85% repository-wide coverage (78.78%). Added verified tests for Map v2 attention and the install/output contract, offline masking, frame budgeting, project source provenance, local packaging, and compression. The threshold and coverage scope are unchanged. The exact-head verification record is in [PR #10](https://github.com/Daan298261/splatvr-studio/pull/10).
+
+## Optional device-resident K/V on Windows
+
+The default remains CPU-offloaded K/V. For an eligible short, local perspective sequence, set `SPLATVR_LINGBOT_V2_DEVICE_KV=1` in the session that launches Studio or the reconstruction command. The direct headless runner also accepts `--device-kv`. The process checks for Windows, at most 64 frames and at least 10 GiB of free CUDA VRAM after loading the model. If the check fails (including an unavailable VRAM reading), it logs the fallback and uses the existing CPU path. Do not opt in while another GPU job is active. The registry, weights, camera field of view, SDPA/cache admission, frames, training and output presets are unchanged.
+
+Gemini 4 Neon Medium, invoked via Google's authenticated Antigravity CLI with only the runner source and aggregate timings, proposed the placement selector, environment option, safe startup fallback and result metadata. Reviewed and executed on VRPC; no captures or project data were sent to the model.
+
+| Case | CPU K/V new matched trials | Device K/V new matched trials |
+|---|---:|---:|
+| Pose/depth inference on RTX 5070 Ti, 59 frames | 25.52 s, 23.75 s | 11.36 s, 11.19 s |
+| Torch allocated peak | 3.25 GiB | 6.25 GiB |
+
+Mean inference time was 24.64 s versus 11.28 s (54% less), at about 3 GiB higher allocator peak. This is inference-only acceleration, not a 54% reduction in total processing time. It does not improve the existing portrait crop or change the default reference engine. Across CPU and device tests, all 59 staged images, the transform/intrinsics JSON and the RGB seed PLY hashes matched byte for byte; Brush training itself is not guaranteed deterministic.
+
+The complete device test took 89.31 s from the shared registry through PLY validation and HTML packaging (including 56.27 s at Brush's unchanged 8,000 steps). It produced 558,533 Gaussian splats and 50,000 validated RGB points; Chrome rendered the final packaged file offline. Previous fully completed CPU reference runs used the identical captured geometry and stage inputs; current matched CPU repeats isolate pose/depth, so do not generalize the total speedup from one device run.

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import socket
 import sys
 import time
@@ -17,6 +19,10 @@ from pathlib import Path
 CONFIDENCE = 1.5
 STRIDE = 10
 MAX_SEED_POINTS = 50_000
+DEVICE_ATTENTION_NAME = "torch-sdpa-device-kv"
+DEVICE_KV_ENV_VAR = "SPLATVR_LINGBOT_V2_DEVICE_KV"
+DEVICE_KV_FRAME_LIMIT = 65
+DEVICE_KV_MIN_FREE_GIB = 10.0
 
 
 def refuse_network() -> None:
@@ -26,6 +32,68 @@ def refuse_network() -> None:
     socket.socket.connect = blocked  # type: ignore[method-assign]
     socket.create_connection = blocked  # type: ignore[assignment]
     socket.getaddrinfo = blocked  # type: ignore[assignment]
+
+
+def select_kv_cache_mode(
+    *,
+    opt_in: bool,
+    frame_count: int,
+    free_cuda_gib: float | None,
+    platform: str = sys.platform,
+) -> tuple[bool, dict[str, object]]:
+    """Choose CPU vs. opt-in CUDA-resident K/V cache with strict Windows VRAM/frame gates."""
+    rounded_free = (
+        round(free_cuda_gib, 2)
+        if free_cuda_gib is not None and math.isfinite(free_cuda_gib)
+        else None
+    )
+    if not opt_in:
+        return True, {
+            "mode": "cpu",
+            "requested": "cpu",
+            "fallback": False,
+            "reason": "default_cpu",
+            "freeCudaGiB": rounded_free,
+        }
+    if platform != "win32":
+        return True, {
+            "mode": "cpu",
+            "requested": "device",
+            "fallback": True,
+            "reason": f"unsupported_platform:{platform}",
+            "freeCudaGiB": rounded_free,
+        }
+    if frame_count >= DEVICE_KV_FRAME_LIMIT:
+        return True, {
+            "mode": "cpu",
+            "requested": "device",
+            "fallback": True,
+            "reason": f"frame_count_exceeds_limit:{frame_count}>={DEVICE_KV_FRAME_LIMIT}",
+            "freeCudaGiB": rounded_free,
+        }
+    if free_cuda_gib is None or not math.isfinite(free_cuda_gib):
+        return True, {
+            "mode": "cpu",
+            "requested": "device",
+            "fallback": True,
+            "reason": "free_vram_unavailable",
+            "freeCudaGiB": None,
+        }
+    if free_cuda_gib < DEVICE_KV_MIN_FREE_GIB:
+        return True, {
+            "mode": "cpu",
+            "requested": "device",
+            "fallback": True,
+            "reason": f"insufficient_free_vram:{free_cuda_gib:.2f}<{DEVICE_KV_MIN_FREE_GIB:.1f}",
+            "freeCudaGiB": rounded_free,
+        }
+    return False, {
+        "mode": "device",
+        "requested": "device",
+        "fallback": False,
+        "reason": "device_kv_gate_passed",
+        "freeCudaGiB": rounded_free,
+    }
 
 
 def write_points(path: Path, xyz: object, rgb: object) -> int:
@@ -50,9 +118,20 @@ def main() -> int:
     for name in ("source", "package", "checkpoint", "frames", "dataset"):
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.add_argument("--max-points", type=int, default=MAX_SEED_POINTS)
+    parser.add_argument(
+        "--device-kv",
+        action="store_true",
+        help="Use device K/V on Windows for at most 64 frames with at least 10 GiB free VRAM.",
+    )
     args = parser.parse_args()
     if args.max_points < 1:
         parser.error("--max-points must be >= 1")
+    device_kv_opt_in = args.device_kv or os.environ.get(DEVICE_KV_ENV_VAR, "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
     sys.path[:0] = [str(args.source), str(args.package)]
     refuse_network()
     import numpy as np
@@ -103,10 +182,41 @@ def main() -> int:
         max_frames=len(paths),
     )
     load_s = time.monotonic() - started
-    print(f"Model ready in {load_s:.1f}s ({ATTENTION_NAME})", flush=True)
+    print(f"Model ready in {load_s:.1f}s", flush=True)
+    free_cuda_gib: float | None = None
+    if device_kv_opt_in:
+        try:
+            free_bytes, _ = torch.cuda.mem_get_info()
+            free_cuda_gib = free_bytes / 2**30
+        except RuntimeError:
+            pass  # An unavailable memory probe must keep the existing CPU path.
+    offload_kv, kv_info = select_kv_cache_mode(
+        opt_in=device_kv_opt_in,
+        frame_count=len(paths),
+        free_cuda_gib=free_cuda_gib,
+    )
+    if kv_info["mode"] == "device":
+        print(
+            f"KV cache mode: device (offload_kv=False; frames={len(paths)}, "
+            f"free={kv_info['freeCudaGiB']:.2f} GiB >= {DEVICE_KV_MIN_FREE_GIB:.1f} GiB)",
+            flush=True,
+        )
+    elif kv_info["fallback"]:
+        free_text = (
+            f"{kv_info['freeCudaGiB']:.2f} GiB" if kv_info["freeCudaGiB"] is not None else "unknown"
+        )
+        print(
+            f"KV cache mode: cpu fallback (offload_kv=True; reason={kv_info['reason']}, "
+            f"frames={len(paths)}, free={free_text})",
+            flush=True,
+        )
+    else:
+        print("KV cache mode: cpu (offload_kv=True; default)", flush=True)
     poses, intrinsics, depths, confidences, pixels = [], [], [], [], []
     inferred = time.monotonic()
-    with model.create_stream(output_device="cpu", offload_kv=True, depth_chunk_size=1) as stream:
+    with model.create_stream(
+        output_device="cpu", offload_kv=offload_kv, depth_chunk_size=1
+    ) as stream:
         for frame_index, path in enumerate(paths):
             with Image.open(path) as opened:
                 frame = np.asarray(ImageOps.exif_transpose(opened).convert("RGB"))
@@ -199,7 +309,17 @@ def main() -> int:
         "inferenceSeconds": round(inference_s, 2),
         "datasetExportSeconds": round(time.monotonic() - exporting, 2),
         "peakAllocatedGiB": round(peak, 2),
-        "cache": {"attention": ATTENTION_NAME, "scaleFrames": PREFIX_FRAMES, "window": WINDOW},
+        "cache": {
+            "attention": ATTENTION_NAME if offload_kv else DEVICE_ATTENTION_NAME,
+            "scaleFrames": PREFIX_FRAMES,
+            "window": WINDOW,
+            "kvMode": kv_info["mode"],
+            "kvRequested": kv_info["requested"],
+            "kvOffload": offload_kv,
+            "kvFallback": kv_info["fallback"],
+            "kvReason": kv_info["reason"],
+            "kvFreeCudaGiB": kv_info["freeCudaGiB"],
+        },
     }
     (args.dataset.parent / "lingbot.json").write_text(json.dumps(summary), encoding="utf-8")
     print(f"Wrote {count} seed points and {len(names)} cameras", flush=True)

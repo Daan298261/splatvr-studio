@@ -138,3 +138,5 @@ Sharp-frame selection keeps a spread of the sharper frames when a LingBot photo 
 Restored dependency provisioning and exact vendor checks, including Pillow 13.0.0 and filelock 4.3.3. Fixed strict typing, justified trusted subprocess arguments individually, and applied the repository's existing formatter. The repository-wide coverage threshold remains unchanged; see the linked v2 verification evidence before merge.
 
 The follow-up kept the 85% repository-wide branch-coverage threshold and added tests for model cache transactions, prepared input, offline export and masking, project provenance, and compression. See the [exact-head review and checks](https://github.com/Daan298261/splatvr-studio/pull/10).
+
+- Optional LingBot-Map v2 device cache evaluated on identical input and unchanged inference/Brush quality settings: see [paired runtime evidence](docs/LINGBOT-V2-EVIDENCE.md#optional-device-resident-kv-on-windows). CPU storage and OOOSplat defaults preserved.
