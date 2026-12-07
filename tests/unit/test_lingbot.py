@@ -206,7 +206,24 @@ class FakeEngines:
             ply(dataset / "points.ply", [f"property float {a}" for a in "xyz"]
                 + [f"property uchar {c}" for c in ("red", "green", "blue")],
                 struct.pack("<3f3B", 1, 2, 3, 4, 5, 6))  # fmt: skip
-            (dataset / "transforms.json").write_text("{}", encoding="utf-8")
+            (dataset / "transforms.json").write_text(
+                json.dumps(
+                    {
+                        "frames": [
+                            {
+                                "transform_matrix": [
+                                    [1, 0, 0, index],
+                                    [0, 1, 0, -2],
+                                    [0, 0, 1, 0],
+                                    [0, 0, 0, 1],
+                                ]
+                            }
+                            for index in range(3)
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
             (dataset.parent / "lingbot.json").write_text(
                 json.dumps({"cameras": 3, "predictedPoints": 1}), encoding="utf-8"
             )

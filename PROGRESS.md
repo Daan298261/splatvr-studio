@@ -140,3 +140,5 @@ Restored dependency provisioning and exact vendor checks, including Pillow 13.0.
 The follow-up kept the 85% repository-wide branch-coverage threshold and added tests for model cache transactions, prepared input, offline export and masking, project provenance, and compression. See the [exact-head review and checks](https://github.com/Daan298261/splatvr-studio/pull/10).
 
 - Optional LingBot-Map v2 device cache evaluated on identical input and unchanged inference/Brush quality settings: see [paired runtime evidence](docs/LINGBOT-V2-EVIDENCE.md#optional-device-resident-kv-on-windows). CPU storage and OOOSplat defaults preserved.
+
+- Vive/SteamVR portable camera provenance: see [portable pose exports](docs/PORTABLE-VIVE-POSES.md) for publication, fail-closed validation and run-scoped historical recovery. Original Gaussian PLYs are not modified.

@@ -7,15 +7,20 @@ puts the median camera at the height entered in the UI. The original PLY is not 
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import re
 import struct
 import sys
 from array import array
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .local_files import local_path
+from .pose_recovery import legacy_colmap_poses
 from .preview_camera import Vector, _axes, colmap_camera_centers, lingbot_camera_centers
 
 MIN_CM = 150.0
@@ -23,6 +28,10 @@ MAX_CM = 180.0
 DEFAULT_CM = 165.0  # Median of 1.5 m and 1.8 m.
 _FLOOR_FRACTION = 0.05
 _SAMPLE_CAP = 20_000
+_CAMERA_POSE_FORMATS = {
+    "colmap-images-bin": "images.bin",
+    "nerfstudio-transforms": "transforms.json",
+}
 
 
 @dataclass(frozen=True)
@@ -117,21 +126,116 @@ def colmap_bin_camera_centers(path: Path) -> list[Vector]:
         center, _, _ = _axes([str(qw), str(qx), str(qy), str(qz), str(tx), str(ty), str(tz)])
         found.append((name, center))
     found.sort(key=lambda item: item[0])
-    if not found:
-        raise ValueError("COLMAP images.bin contains no cameras.")
-    return [center for _, center in found]
+    return _validate_centers([center for _, center in found], "COLMAP images.bin")
+
+
+def _sha256(path: Path) -> str:
+    with local_path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _validate_centers(centers: list[Vector], label: str) -> list[Vector]:
+    if not centers:
+        raise ValueError(f"{label} contains no cameras.")
+    if not all(math.isfinite(coord) for center in centers for coord in center):
+        raise ValueError(f"{label} contains non-finite camera poses.")
+    return centers
+
+
+def _export_manifest(result: Path) -> dict[str, Any]:
+    manifest_path = result / "exports.json"
+    if not manifest_path.is_file():
+        return {}
+    try:
+        manifest = json.loads(local_path(manifest_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError("Export manifest exports.json is invalid.") from error
+    if not isinstance(manifest, dict):
+        raise TypeError("Export manifest exports.json must be a JSON object.")
+    return manifest
+
+
+def _declared_camera_centers(result: Path, manifest: dict[str, Any]) -> list[Vector] | None:
+    if "cameraPoses" not in manifest:
+        return None
+    declared = manifest["cameraPoses"]
+    if not isinstance(declared, dict):
+        raise TypeError("Declared cameraPoses must be a JSON object.")
+    fmt = declared.get("format")
+    if not isinstance(fmt, str) or fmt not in _CAMERA_POSE_FORMATS:
+        raise ValueError("Declared cameraPoses has an unsupported format.")
+    expected_name = _CAMERA_POSE_FORMATS[fmt]
+    rel_path = declared.get("path")
+    if not isinstance(rel_path, str) or rel_path != expected_name:
+        raise ValueError("Declared cameraPoses path must match its canonical basename.")
+    expected_sha = declared.get("sha256")
+    if not isinstance(expected_sha, str) or re.fullmatch(r"[a-f0-9]{64}", expected_sha) is None:
+        raise ValueError("Declared cameraPoses sha256 must be a 64-character hex digest.")
+    count = declared.get("count")
+    if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+        raise ValueError("Declared cameraPoses count must be a positive integer.")
+    world = declared.get("world")
+    frame = manifest.get("coordinateFrame")
+    frame_world = frame.get("world") if isinstance(frame, dict) else None
+    if (
+        not isinstance(world, str)
+        or not world
+        or not isinstance(frame_world, str)
+        or world != frame_world
+    ):
+        raise ValueError("Declared cameraPoses world does not match coordinateFrame.world.")
+    if fmt == "colmap-images-bin":
+        if world != "colmap-reconstruction":
+            raise ValueError("COLMAP cameraPoses world must be colmap-reconstruction.")
+        source_hashes = manifest.get("sourceModelSha256")
+        source_images_sha = (
+            source_hashes.get("images.bin") if isinstance(source_hashes, dict) else None
+        )
+        if not isinstance(source_images_sha, str) or source_images_sha != expected_sha:
+            raise ValueError(
+                "Declared cameraPoses sha256 does not match sourceModelSha256.images.bin."
+            )
+    elif world not in {"lingbot-map-prediction", "lingbot-map-v2-prediction"}:
+        raise ValueError("Nerfstudio cameraPoses require the matching LingBot world.")
+    sidecar = local_path(result / expected_name)
+    if not sidecar.is_file():
+        raise ValueError(f"Declared camera poses file {expected_name} is missing.")
+    if _sha256(sidecar) != expected_sha:
+        raise ValueError(f"Declared camera poses file {expected_name} failed SHA-256 verification.")
+    if fmt == "colmap-images-bin":
+        centers = colmap_bin_camera_centers(sidecar)
+    else:
+        centers = _validate_centers(lingbot_camera_centers(sidecar.parent), expected_name)
+    if _sha256(sidecar) != expected_sha:
+        raise ValueError("Declared camera poses changed while being read.")
+    if len(centers) != count:
+        raise ValueError("Declared cameraPoses count does not match parsed cameras.")
+    return centers
 
 
 def camera_centers(result: Path) -> list[Vector]:
     """Find LingBot or COLMAP cameras that belong to a published result."""
     result = local_path(result)
+    manifest = _export_manifest(result)
+    declared = _declared_camera_centers(result, manifest)
+    if declared is not None:
+        return declared
+    frame = manifest.get("coordinateFrame")
+    world = frame.get("world") if isinstance(frame, dict) else None
+    source_model = manifest.get("sourceModelSha256")
+    expected_digest = source_model.get("images.bin") if isinstance(source_model, dict) else None
+    if world == "colmap-reconstruction" and (
+        not isinstance(expected_digest, str)
+        or re.fullmatch(r"[a-f0-9]{64}", expected_digest) is None
+    ):
+        raise ValueError("The legacy COLMAP result has no verified source pose digest.")
     transforms = (
         result / "transforms.json",
         result / "dataset" / "transforms.json",
         result.parent / "work" / "dataset" / "transforms.json",
     )
     for path in transforms:
-        if path.is_file():
+        if world != "colmap-reconstruction" and path.is_file():
             centers = lingbot_camera_centers(path.parent)
             if centers:
                 return centers
@@ -143,13 +247,21 @@ def camera_centers(result: Path) -> list[Vector]:
         result.parent / "work" / "authoritative",
     )
     for model in models:
-        if (model / "images.txt").is_file():
+        if world in {"lingbot-map-prediction", "lingbot-map-v2-prediction"}:
+            break
+        if expected_digest is None and (model / "images.txt").is_file():
             centers = colmap_camera_centers(model)
             if centers:
                 return centers
         binary = model / "images.bin"
-        if binary.is_file():
+        if binary.is_file() and (expected_digest is None or _sha256(binary) == expected_digest):
             return colmap_bin_camera_centers(binary)
+    if world == "colmap-reconstruction":
+        legacy = legacy_colmap_poses(result, expected_digest)
+        if legacy is not None:
+            centers = colmap_bin_camera_centers(legacy)
+            if _sha256(legacy) == expected_digest:
+                return centers
     raise ValueError(
         "This result has no camera poses, so the recording height cannot set the room scale."
     )

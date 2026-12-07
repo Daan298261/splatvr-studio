@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -14,6 +15,7 @@ from tempfile import TemporaryDirectory
 from splatvr_studio.clip_alignment import alignment_report
 from splatvr_studio.local_files import local_path
 from splatvr_studio.ply import validate_ply
+from splatvr_studio.room_scale import colmap_bin_camera_centers
 
 
 def _link_or_copy(source: Path, target: Path) -> None:
@@ -135,6 +137,16 @@ def main() -> None:
         staged.mkdir()
         scene = staged / "scene.ply"
         sparse = staged / "points_sparse.ply"
+        camera_poses = staged / "images.bin"
+        shutil.copyfile(model / "images.bin", camera_poses)
+        camera_poses_sha256 = sha256(camera_poses)
+        if camera_poses_sha256 != hashes["images.bin"]:
+            raise ValueError("Staged camera poses digest does not match authoritative images.bin.")
+        camera_centers = colmap_bin_camera_centers(camera_poses)
+        if not camera_centers or not all(
+            math.isfinite(coord) for center in camera_centers for coord in center
+        ):
+            raise ValueError("Authoritative images.bin has no finite camera poses.")
         convert_model(colmap, model, sparse, "PLY")
         sparse_info = validate_ply(sparse, "sparse")
         if trained and not training_matches:
@@ -152,6 +164,13 @@ def main() -> None:
                 "world": "colmap-reconstruction",
                 "scale": "arbitrary",
                 "pointsToScene": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+            },
+            "cameraPoses": {
+                "path": camera_poses.name,
+                "format": "colmap-images-bin",
+                "sha256": camera_poses_sha256,
+                "world": "colmap-reconstruction",
+                "count": len(camera_centers),
             },
         }
         gaussian_info = None

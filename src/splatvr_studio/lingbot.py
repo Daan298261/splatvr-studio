@@ -27,6 +27,7 @@ from .native_process import (
     run_supervised,
 )
 from .ply import PlyInfo, validate_ply
+from .preview_camera import lingbot_camera_centers
 from .resources import free_vram_mib, vram_preflight_warning
 from .sharpness import keep_sharpest
 
@@ -743,6 +744,35 @@ def run(
         "schemaVersion": 1,
         "backend": backend_name,
         "coordinateFrame": {"world": coordinate_world, "scale": "arbitrary"},
+    }
+    poses_src = dataset / "transforms.json"
+    if not poses_src.is_file():
+        raise ValueError("Missing LingBot transforms.json")
+    expected_cameras = summary.get("cameras") if isinstance(summary, dict) else None
+    if (
+        isinstance(expected_cameras, bool)
+        or not isinstance(expected_cameras, int)
+        or expected_cameras < 1
+    ):
+        raise ValueError("Invalid LingBot summary cameras count")
+    poses_sha_before = _file_sha256(poses_src)
+    poses_dst = staged / "transforms.json"
+    shutil.copyfile(local_path(poses_src), local_path(poses_dst))
+    poses_sha = _file_sha256(poses_dst)
+    if poses_sha != poses_sha_before:
+        raise ValueError("Staged transforms.json SHA-256 mismatch")
+    centers = list(lingbot_camera_centers(staged) or ())
+    if len(centers) != expected_cameras or any(
+        len(c) != 3 or not all(not isinstance(v, bool) and math.isfinite(v) for v in c)
+        for c in centers
+    ):
+        raise ValueError("Invalid or non-finite LingBot camera poses")
+    exports["cameraPoses"] = {
+        "path": "transforms.json",
+        "format": "nerfstudio-transforms",
+        "sha256": poses_sha,
+        "world": coordinate_world,
+        "count": len(centers),
     }
     if scene_info is not None:
         exports["scene"] = entry("scene.ply", "gaussian-ply", scene_info)

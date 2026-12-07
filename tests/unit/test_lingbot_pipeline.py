@@ -82,7 +82,24 @@ def test_prepared_multi_clip_cloud_preserves_provenance_and_skips_brush(
             b"property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n"
             + struct.pack("<3f3B", 1, 2, 3, 10, 20, 30)
         )
-        (dataset / "transforms.json").write_text('{"frames":[]}')
+        (dataset / "transforms.json").write_text(
+            json.dumps(
+                {
+                    "frames": [
+                        {
+                            "transform_matrix": [
+                                [1, 0, 0, index],
+                                [0, 1, 0, -2],
+                                [0, 0, 1, 0],
+                                [0, 0, 0, 1],
+                            ]
+                        }
+                        for index in range(2)
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
         (dataset.parent / "lingbot.json").write_text('{"cameras":2,"checkpointSha256":"v2-pin"}')
         return SupervisionReport(0, "completed", 0.1, 0.0, 1)
 
