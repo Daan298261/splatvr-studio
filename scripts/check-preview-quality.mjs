@@ -79,4 +79,3 @@ try {
   }
   console.log(JSON.stringify(sites, null, 2));
 } finally { await browser.close(); }
-

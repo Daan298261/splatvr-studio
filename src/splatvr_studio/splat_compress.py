@@ -27,6 +27,8 @@ MIN_SOG_GPU_VRAM_MIB = 2560
 SOG_MAX_WORKERS = 8
 SOG_TIMEOUT_SECONDS = 240
 CPU_COMPRESS_TIMEOUT_SECONDS = 180
+# Avoid deliberately making very large self-contained HTML assets in Ultra.
+DETAIL_RAW_PREVIEW_LIMIT_BYTES = 128 * 1024 * 1024
 
 _ASSET_FILENAME: dict[AssetFormat, str] = {
     "sog": "model.sog",
@@ -41,6 +43,11 @@ class PreviewAsset:
     filename: str
     asset_format: AssetFormat
     fallback_reason: str | None = None
+
+
+def detail_preview_format(scene_bytes: int) -> PreviewFormat:
+    """Prefer original splat attributes for detail previews of practicable size."""
+    return "ply" if 0 < scene_bytes <= DETAIL_RAW_PREVIEW_LIMIT_BYTES else "auto"
 
 
 def find_node(explicit: Path | None = None) -> Path | None:

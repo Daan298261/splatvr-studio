@@ -798,6 +798,8 @@ def run(
             "--splat-count",
             str(scene_info.vertices),
         ]
+        if quality == "ultra":
+            preview_cmd.extend(["--preview-format", "detail"])
         if len(sources) > 1:
             preview_cmd.extend(f"--clip-name={local_path(src).name}" for src, _ in sources)
         step(preview_cmd)

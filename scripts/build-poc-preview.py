@@ -12,7 +12,12 @@ from splatvr_studio.local_files import local_path
 from splatvr_studio.ply import validate_ply
 from splatvr_studio.preview_camera import camera_view, lingbot_camera_view
 from splatvr_studio.preview_minimap import minimap_from_colmap, minimap_from_lingbot
-from splatvr_studio.splat_compress import PreviewFormat, prepare_preview_asset
+from splatvr_studio.splat_compress import (
+    DETAIL_RAW_PREVIEW_LIMIT_BYTES,
+    PreviewFormat,
+    detail_preview_format,
+    prepare_preview_asset,
+)
 
 
 def main() -> None:
@@ -67,11 +72,11 @@ def main() -> None:
     )
     parser.add_argument(
         "--preview-format",
-        choices=("auto", "sog", "compressed-ply", "ply"),
+        choices=("auto", "sog", "compressed-ply", "ply", "detail"),
         default="auto",
         help=(
             "Embedded splat format: auto (GPU .sog when VRAM >= 2.5 GiB, else CPU "
-            ".compressed.ply, else raw .ply), sog, compressed-ply, or ply"
+            ".compressed.ply, else raw .ply). Detail prefers original PLY up to 128 MiB."
         ),
     )
     parser.add_argument(
@@ -136,6 +141,13 @@ def main() -> None:
     )
     licenses = ["licenses/PlayCanvas-MIT.txt", "LICENSE", "NOTICE"]
     preview_format: PreviewFormat = args.preview_format
+    if args.preview_format == "detail":
+        preview_format = detail_preview_format(scene.stat().st_size)
+        if preview_format == "auto":
+            limit_mib = DETAIL_RAW_PREVIEW_LIMIT_BYTES // (1024 * 1024)
+            sys.stderr.write(
+                f"[preview] original PLY exceeds {limit_mib} MiB; using compact preview policy.\n"
+            )
     with TemporaryDirectory(prefix=".preview-", dir=output.parent) as work:
         work_path = Path(work)
         asset = prepare_preview_asset(

@@ -107,7 +107,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--preview-format",
-        choices=("auto", "sog", "compressed-ply", "ply"),
+        choices=("auto", "sog", "compressed-ply", "ply", "detail"),
         default="auto",
         help="Embedded splat format for preview.html",
     )

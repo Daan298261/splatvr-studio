@@ -651,6 +651,8 @@ def reconstruct(
                 collect_args.extend(f"--clip-name={source.name}" for source, _ in sources)
             if preview:
                 collect_args.extend(["--preview-upstream", str(upstream)])
+                if quality == "ultra":
+                    collect_args.extend(["--preview-format", "detail"])
             exported = run_supervised(
                 collect_args,
                 cwd=job,
@@ -1041,7 +1043,7 @@ def main() -> int:
         "--quality",
         choices=("fast", "balanced", "high", "ultra"),
         default="fast",
-        help="Ultra enables Wave 6 detail stack (burst sharpness, DSP-SIFT, Brush Ultra flags)",
+        help="Ultra uses backend-specific reconstruction detail and prefers original PLY preview",
     )
     parser.add_argument("--outputs", choices=("both", "cloud", "splat"), default="both")
     parser.add_argument(

@@ -6,7 +6,7 @@ The SplatVR offline viewer already renders real Gaussian splats with view-depend
 
 ## Optional: use original Gaussian attributes
 
-The standard preview package chooses a compact SOG or compressed PLY where available; the canonical export `scene.ply` remains untouched. Sampling and compression are separate. To inspect the uncompressed input, generate a separate, byte-preserving PLY preview (often much larger). There is no automatic conversion from a compressed payload back to original attributes and no requirement to overwrite an existing preview.
+The standard preview package chooses a compact SOG or compressed PLY where available; the canonical export `scene.ply` remains untouched. Ultra reconstruction now asks for an original PLY preview when the scene is at most 128 MiB. Larger scenes use the existing automatic compression policy and identify the embedded asset in the preview. Brownfield exports keep their original PLY and can still be repackaged explicitly. Sampling and compression are separate. To inspect the uncompressed input, generate a separate, byte-preserving PLY preview (often much larger). There is no automatic conversion from a compressed payload back to original attributes and no requirement to overwrite an existing preview.
 
 ```powershell
 node scripts/build-offline-viewer.mjs $upstream .verify/preview-quality
@@ -31,4 +31,3 @@ To reproduce, build the original and new runtime into separate paths, package th
 ```powershell
 node scripts/check-preview-quality.mjs $upstream $oldPreview $newPreview $chrome .verify/compare-preview
 ```
-

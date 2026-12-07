@@ -13,6 +13,13 @@ import pytest
 
 from splatvr_studio import scene_package, splat_compress
 
+
+def test_detail_preview_keeps_original_for_bounded_scene() -> None:
+    limit = splat_compress.DETAIL_RAW_PREVIEW_LIMIT_BYTES
+    assert splat_compress.detail_preview_format(0) == "auto"
+    assert splat_compress.detail_preview_format(limit) == "ply"
+    assert splat_compress.detail_preview_format(limit + 1) == "auto"
+
 REPO = Path(__file__).resolve().parents[2]
 GAUSSIAN_FIELDS = (
     "x",
@@ -191,7 +198,10 @@ def test_prepare_preview_asset_auto_vram_gate_and_fallback_chain(tmp_path: Path)
     )
 
 
-def test_build_poc_preview_records_asset_filename_and_preserves_scene_ply(tmp_path: Path) -> None:
+@pytest.mark.parametrize("preview_format", ["auto", "detail"])
+def test_build_poc_preview_records_asset_filename_and_preserves_scene_ply(
+    tmp_path: Path, preview_format: str
+) -> None:
     upstream = tmp_path / "upstream"
     _write_fake_upstream(upstream, with_cli=False)
     scene = tmp_path / "scene.ply"
@@ -225,7 +235,7 @@ def test_build_poc_preview_records_asset_filename_and_preserves_scene_ply(tmp_pa
             "--splat-count",
             "1",
             "--preview-format",
-            "auto",
+            preview_format,
         ],
         check=True,
         timeout=30,
