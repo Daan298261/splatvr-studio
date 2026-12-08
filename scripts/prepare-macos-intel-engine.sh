@@ -41,7 +41,19 @@ done
 npm ci --no-audit --no-fund
 npm run build
 node "$repo/scripts/build-offline-viewer.mjs" "$ooo" "$ooo/.cache/html-viewer"
-cargo build --locked --manifest-path src-tauri/Cargo.toml --bin splatstudio
+# Tauri automatically loads its macOS packaging overlay, whose arm64 bundle
+# resources do not belong in this CLI-only Intel build. Remove just those
+# resource entries via JSON Merge Patch; retain the shared offline viewer.
+TAURI_CONFIG="$(node - <<'NODE'
+const config = require('./src-tauri/tauri.macos.conf.json');
+const resources = Object.fromEntries(
+  Object.keys(config.bundle.resources)
+    .filter((path) => path.startsWith('../engines/macos/arm64/'))
+    .map((path) => [path, null]),
+);
+process.stdout.write(JSON.stringify({ bundle: { resources } }));
+NODE
+)" cargo build --locked --manifest-path src-tauri/Cargo.toml --bin splatstudio
 for binary in "$prefix/bin/"{colmap,ffmpeg,ffprobe,brush_app} src-tauri/target/debug/splatstudio; do
   /usr/bin/lipo "$binary" -verify_arch x86_64
 done

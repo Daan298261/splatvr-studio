@@ -11,7 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from reconstruct import engine_root, engine_tools
+from reconstruct import engine_root, engine_tools, macos_engine_directory
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = "SplatVR Studio.app"
@@ -46,10 +46,7 @@ def stage(destination: Path, python: Path, backend: Path, arch: str) -> None:
     executable.chmod(0o755)
     (resources / "python-path").write_text(f"{python}\n", encoding="utf-8")
     (resources / "backend-path").write_text(f"{backend}\n", encoding="utf-8")
-    engine_dir = backend / "engines" / "macos" / arch
-    if arch == "x86_64":
-        engine_dir /= ".pixi/envs/default"
-    ffprobe = engine_dir / "bin" / "ffprobe"
+    ffprobe = macos_engine_directory(backend, arch) / "bin" / "ffprobe"
     (resources / "ffprobe-path").write_text(f"{ffprobe}\n", encoding="utf-8")
     with (contents / "Info.plist").open("wb") as stream:
         plistlib.dump(

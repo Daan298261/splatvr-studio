@@ -36,4 +36,9 @@ OOOSplat, LingBot-Map and local Spirulae-Splat configuration and limits.
 
 ### macOS preview candidate
 
-See [Apple Silicon setup](docs/MACOS.md) and [Intel build instructions](docs/MACOS-INTEL.md) for the native macOS previews.
+The Intel and Apple Silicon previews use the same application source and feature set.
+Only their native engine provisioning differs; see [Apple Silicon setup](docs/MACOS.md)
+and [Intel build instructions](docs/MACOS-INTEL.md). Both offer the OOOSplat route;
+the optional LingBot and Spirula engines and native headset launch remain unverified
+on macOS and are not offered in the macOS selector. Better performance on one CPU
+architecture does not imply the same timing on the other.

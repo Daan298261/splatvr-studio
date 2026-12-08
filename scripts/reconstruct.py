@@ -205,18 +205,18 @@ def continue_check(project: Path, upstream: Path) -> ContinueCheck | None:
     return _continue_check(project, rows, binaries, tools["ooosplatCli"])
 
 
-def engine_root(upstream: Path) -> Path:
-    engines = upstream / "engines"
-    if sys.platform != "darwin":
-        return local_path(engines)
-    arch = platform.machine()
-    if arch not in {"arm64", "x86_64"}:
-        raise ValueError(f"Unsupported macOS architecture: {arch}")
-    base = local_path(engines / "macos" / arch)
-    if arch == "x86_64":
-        return local_path(base / ".pixi/envs/default")
-    return base
+def macos_engine_directory(upstream: Path, architecture: str) -> Path:
+    """Locate a native engine payload without PATH or cross-architecture fallback."""
+    if architecture not in {"arm64", "x86_64"}:
+        raise ValueError(f"Unsupported macOS architecture: {architecture}")
+    base = upstream / "engines" / "macos" / architecture
+    return base / ".pixi/envs/default" if architecture == "x86_64" else base
 
+
+def engine_root(upstream: Path) -> Path:
+    if sys.platform == "darwin":
+        return local_path(macos_engine_directory(upstream, platform.machine()))
+    return local_path(upstream / "engines")
 
 def engine_tools(upstream: Path) -> dict[str, Path]:
     engines = engine_root(upstream)

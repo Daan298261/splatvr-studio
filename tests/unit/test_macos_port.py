@@ -48,10 +48,12 @@ def test_mac_engine_layout_uses_native_payload(
         recon.engine_tools(root)
 
 
+@pytest.mark.parametrize("arch", ["arm64", "x86_64"])
 def test_mac_rejects_unverified_optional_backend(
-    recon: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    recon: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arch: str
 ) -> None:
     monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(platform, "machine", lambda: arch)
     assert recon.supported_backends() == ("ooosplat",)
     request = recon.BackendRequest(tmp_path, tmp_path, 3.0, "fast")
     with pytest.raises(ValueError, match="not validated on macOS"):

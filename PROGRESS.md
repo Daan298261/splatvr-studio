@@ -163,3 +163,10 @@ Native macOS build and real media acceptance remain open. See [macOS](docs/MACOS
   The pinned upstream patch stack and offline viewer build succeeded. Native
   engine compilation, health, end-to-end reconstruction, GUI and 360° acceptance
   are separate gates; see [Intel build instructions](docs/MACOS-INTEL.md).
+
+## Shared macOS source
+
+Intel and Apple Silicon track the same code revision above the Windows main baseline.
+One path resolver drives both the desktop runner and Finder builder. Native
+engine preparation stays architecture-specific; Intel's CLI build excludes
+upstream Tauri's arm64-only bundle assets without modifying the arm64 build.
