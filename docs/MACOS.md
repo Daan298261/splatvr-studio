@@ -1,8 +1,7 @@
 # macOS preview candidate
 
 Target: native arm64 on Apple Silicon with macOS 15 or later. This is a local development
-preview, not a signed or self-contained download. Intel Macs are not supported by this
-candidate. Do not copy Windows binaries into the macOS runtime.
+preview, not a signed or self-contained download. This page documents Apple Silicon. See [the separate Intel build](MACOS-INTEL.md) for x86_64. Do not copy Windows binaries into the macOS runtime.
 
 The first reconstruction backend is OOOSplat: CPU COLMAP for camera poses and Brush on Metal
 for Gaussian training. The same project format, source admission, outputs, checkpoint
@@ -22,6 +21,7 @@ git clone https://github.com/ooolabdev/ooosplat.git "$HOME/ooosplat-splatvr-mac"
 git -C "$HOME/ooosplat-splatvr-mac" switch --detach d6ae37b46d507f67889a8da66070ae7f69556769
 bash scripts/prepare-macos-engine.sh "$HOME/ooosplat-splatvr-mac"
 python3 -m venv .venv-mac
+.venv-mac/bin/python -m pip install numpy==2.4.6 pillow==13.0.0
 PYTHONPATH=src .venv-mac/bin/python scripts/build-macos-app.py "$HOME/ooosplat-splatvr-mac" "$HOME/SplatVR-mac-preview"
 open "$HOME/SplatVR-mac-preview/SplatVR Studio.app"
 ```

@@ -151,3 +151,15 @@ The follow-up kept the 85% repository-wide branch-coverage threshold and added t
 
 Apple Silicon engine layout, Finder app builder, local paths and process supervision.
 Native macOS build and real media acceptance remain open. See [macOS](docs/MACOS.md).
+
+## Intel macOS preview candidate (2026-12-08)
+
+- Native x86_64 layout, pinned local Intel dependencies, and architecture-checked
+  Finder bundle preparation, without replacing the separate arm64 branch.
+- MacBookPro16,1, Intel i9, Radeon Pro 5500M 8 GB, macOS 26.7.3. Objective-C
+  Metal test executed a tiny compute shader on the Radeon and checked all 64
+  results. This is GPU capability evidence, not a reconstruction benchmark.
+- Six macOS platform contract tests and scoped Ruff passed on the Intel Mac.
+  The pinned upstream patch stack and offline viewer build succeeded. Native
+  engine compilation, health, end-to-end reconstruction, GUI and 360° acceptance
+  are separate gates; see [Intel build instructions](docs/MACOS-INTEL.md).

@@ -11,6 +11,7 @@ import contextlib
 import json
 import math
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -206,7 +207,15 @@ def continue_check(project: Path, upstream: Path) -> ContinueCheck | None:
 
 def engine_root(upstream: Path) -> Path:
     engines = upstream / "engines"
-    return local_path(engines / "macos/arm64" if sys.platform == "darwin" else engines)
+    if sys.platform != "darwin":
+        return local_path(engines)
+    arch = platform.machine()
+    if arch not in {"arm64", "x86_64"}:
+        raise ValueError(f"Unsupported macOS architecture: {arch}")
+    base = local_path(engines / "macos" / arch)
+    if arch == "x86_64":
+        return local_path(base / ".pixi/envs/default")
+    return base
 
 
 def engine_tools(upstream: Path) -> dict[str, Path]:
@@ -222,7 +231,11 @@ def engine_tools(upstream: Path) -> dict[str, Path]:
         bin_dir = engines / "bin"
         tools = {
             "ooosplatCli": local_path(upstream / "src-tauri/target/debug/splatstudio"),
-            "colmap": local_path(engines / "colmap/bin/colmap"),
+            "colmap": local_path(
+                engines / "colmap/bin/colmap"
+                if (engines / "colmap/bin/colmap").is_file()
+                else bin_dir / "colmap"
+            ),
             "ffprobe": local_path(bin_dir / "ffprobe"),
             "ffmpeg": local_path(bin_dir / "ffmpeg"),
             "brush": local_path(bin_dir / "brush_app"),

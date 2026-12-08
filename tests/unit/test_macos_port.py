@@ -1,6 +1,7 @@
 """Platform contract tests; these do not substitute for a physical Mac test."""
 
 import importlib
+import platform
 import plistlib
 import sys
 from pathlib import Path
@@ -19,15 +20,19 @@ def recon(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     return importlib.import_module("reconstruct")
 
 
-def test_mac_engine_layout_uses_arm64_payload(
-    recon: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("arch", ["arm64", "x86_64"])
+def test_mac_engine_layout_uses_native_payload(
+    recon: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arch: str
 ) -> None:
     monkeypatch.setattr(sys, "platform", "darwin")
     root = tmp_path / "engine checkout"
-    payload = root / "engines/macos/arm64"
+    monkeypatch.setattr(platform, "machine", lambda: arch)
+    payload = root / "engines/macos" / arch
+    if arch == "x86_64":
+        payload /= ".pixi/envs/default"
     expected = {
         "ooosplatCli": root / "src-tauri/target/debug/splatstudio",
-        "colmap": payload / "colmap/bin/colmap",
+        "colmap": payload / ("bin/colmap" if arch == "x86_64" else "colmap/bin/colmap"),
         "ffprobe": payload / "bin/ffprobe",
         "ffmpeg": payload / "bin/ffmpeg",
         "brush": payload / "bin/brush_app",
@@ -66,17 +71,25 @@ def test_mac_paths_are_local_and_do_not_need_windows_appdata(
     assert durable_work_root(project) == project / "cache/work"
 
 
-def test_bundle_stages_finder_entry_point(recon: ModuleType, tmp_path: Path) -> None:
+@pytest.mark.parametrize("arch", ["arm64", "x86_64"])
+def test_bundle_stages_finder_entry_point(recon: ModuleType, tmp_path: Path, arch: str) -> None:
     del recon  # fixture provides the scripts path
     builder = importlib.import_module("build-macos-app")
     bundle = tmp_path / builder.APP
     backend = tmp_path / "OOO local"
-    builder.stage(bundle, Path(sys.executable), backend)
+    builder.stage(bundle, Path(sys.executable), backend, arch)
     contents = bundle / "Contents"
     with (contents / "Info.plist").open("rb") as stream:
         info = plistlib.load(stream)
     assert info["CFBundlePackageType"] == "APPL"
     assert info["LSMinimumSystemVersion"] == "15.0"
+    assert info["LSArchitecturePriority"] == [arch]
+    engine_dir = backend / "engines" / "macos" / arch
+    if arch == "x86_64":
+        engine_dir /= ".pixi/envs/default"
+    assert (contents / "Resources/ffprobe-path").read_text("utf-8").strip() == str(
+        engine_dir / "bin/ffprobe"
+    )
     assert (contents / "MacOS" / info["CFBundleExecutable"]).is_file()
     assert (contents / "Resources/scripts/desktop.py").is_file()
     assert (contents / "Resources/backend-path").read_text("utf-8").strip() == str(backend)

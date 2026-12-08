@@ -48,3 +48,7 @@ MVP release requires AT-01–12, AT-14, AT-17 and AT-19. AT-13 is a stretch goal
 - MAC-01 (in development): build on Apple Silicon/macOS 15+, verify desktop launch,
   real perspective and 360° frame-to-preview, cancellation/resume and Windows VR exports.
   See [macOS setup and acceptance](docs/MACOS.md).
+
+- MAC-INTEL-01 (in development): build and run x86_64 CPU COLMAP + Radeon Metal
+  OOOBrush; check package health, Finder launch, genuine perspective and moving
+  ERP clips, offline preview and Windows VR exports. No headset parity claim.

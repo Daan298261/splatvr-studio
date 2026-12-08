@@ -1,0 +1,9 @@
+[workspace]
+name = "splatvr-intel-tools"
+channels = ["conda-forge"]
+platforms = [{ name = "intel-macos-15", subdir = "osx-64", macos = "15.0" }]
+
+[dependencies]
+colmap = { version = "==4.2.1", build = "cpu_lgpl_h7a67fc0_10" }
+ffmpeg = { version = "==9.1.0", build = "lgpl*" }
+

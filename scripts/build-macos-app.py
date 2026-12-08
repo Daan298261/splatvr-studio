@@ -1,6 +1,7 @@
 """Build a local Finder app against a prepared, local macOS engine and Python."""
 
 import argparse
+import json
 import os
 import platform
 import plistlib
@@ -10,7 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from reconstruct import engine_tools
+from reconstruct import engine_root, engine_tools
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = "SplatVR Studio.app"
@@ -19,15 +20,18 @@ set -euo pipefail
 resources="$(cd "$(dirname "$0")/../Resources" && pwd -P)"
 IFS= read -r python < "$resources/python-path"
 IFS= read -r backend < "$resources/backend-path"
+IFS= read -r ffprobe < "$resources/ffprobe-path"
 export PYTHONPATH="$resources/src"
 export PYTHONNOUSERSITE=1
-export SPLATVR_FFPROBE="$backend/engines/macos/arm64/bin/ffprobe"
+export SPLATVR_FFPROBE="$ffprobe"
 exec "$python" "$resources/scripts/desktop.py" --upstream "$backend" "$@"
 """
 
 
-def stage(destination: Path, python: Path, backend: Path) -> None:
+def stage(destination: Path, python: Path, backend: Path, arch: str) -> None:
     """Stage only app code, never archives, upstream binaries, or user content."""
+    if arch not in {"arm64", "x86_64"}:
+        raise ValueError(f"Unsupported macOS architecture: {arch}")
     contents = destination / "Contents"
     resources = contents / "Resources"
     executable = contents / "MacOS" / "SplatVRStudio"
@@ -42,6 +46,11 @@ def stage(destination: Path, python: Path, backend: Path) -> None:
     executable.chmod(0o755)
     (resources / "python-path").write_text(f"{python}\n", encoding="utf-8")
     (resources / "backend-path").write_text(f"{backend}\n", encoding="utf-8")
+    engine_dir = backend / "engines" / "macos" / arch
+    if arch == "x86_64":
+        engine_dir /= ".pixi/envs/default"
+    ffprobe = engine_dir / "bin" / "ffprobe"
+    (resources / "ffprobe-path").write_text(f"{ffprobe}\n", encoding="utf-8")
     with (contents / "Info.plist").open("wb") as stream:
         plistlib.dump(
             {
@@ -52,7 +61,7 @@ def stage(destination: Path, python: Path, backend: Path) -> None:
                 "CFBundleVersion": "1",
                 "CFBundleShortVersionString": "0.1.0",
                 "LSMinimumSystemVersion": "15.0",
-                "LSArchitecturePriority": ["arm64"],
+                "LSArchitecturePriority": [arch],
                 "LSRequiresNativeExecution": True,
             },
             stream,
@@ -65,18 +74,32 @@ def main() -> None:
     parser.add_argument("destination", type=Path, help="New directory for the .app")
     args = parser.parse_args()
     mac_ver = platform.mac_ver()[0]
+    arch = platform.machine()
     if (
         sys.platform != "darwin"
-        or platform.machine() != "arm64"
+        or arch not in {"arm64", "x86_64"}
         or not mac_ver
         or int(mac_ver.split(".")[0]) < 15
     ):
-        parser.error("Use an Apple Silicon Mac with macOS 15 or newer.")
+        parser.error("Use a native Intel or Apple Silicon Mac with macOS 15 or newer.")
     backend = args.upstream.resolve(strict=True)
     python = Path(sys.executable)
     if any("\n" in str(path) or "\r" in str(path) for path in (backend, python)):
         parser.error("Engine and Python paths cannot contain line breaks.")
-    engine_tools(backend)
+    local_tools = engine_tools(backend)
+    # Verify the engine executables actually include the current architecture.
+    for executable in local_tools.values():
+        subprocess.run(["/usr/bin/lipo", str(executable), "-verify_arch", arch], check=True)
+    health = subprocess.run(
+        [str(local_tools["ooosplatCli"]), "--engine-dir", str(engine_root(backend)), "health"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    statuses = json.loads(health.stdout)
+    if not statuses or not all(status["canStart"] for status in statuses):
+        parser.error(f"One or more local engines failed preflight: {health.stdout}")
     if not (backend / ".cache/html-viewer/runtime.js").is_file():
         parser.error("The offline viewer runtime is missing; see docs/MACOS.md.")
     subprocess.run(
@@ -87,7 +110,7 @@ def main() -> None:
     destination = args.destination.absolute()
     with tempfile.TemporaryDirectory(prefix=".splatvr-macos-", dir=destination.parent) as tmp:
         bundle = Path(tmp) / APP
-        stage(bundle, python, backend)
+        stage(bundle, python, backend, arch)
         subprocess.run(
             ["/usr/bin/plutil", "-lint", str(bundle / "Contents/Info.plist")],
             check=True,

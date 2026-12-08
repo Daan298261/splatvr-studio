@@ -36,4 +36,4 @@ OOOSplat, LingBot-Map and local Spirulae-Splat configuration and limits.
 
 ### macOS preview candidate
 
-See [macOS setup and acceptance](docs/MACOS.md) for the Apple Silicon port.
+See [Apple Silicon setup](docs/MACOS.md) and [Intel build instructions](docs/MACOS-INTEL.md) for the native macOS previews.

@@ -1,4 +1,4 @@
-"""Offline Windows case workspace for the existing SplatVR pipeline."""
+"""Offline SplatVR case workspace for the existing SplatVR pipeline."""
 
 import argparse
 import contextlib
