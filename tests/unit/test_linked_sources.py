@@ -144,3 +144,65 @@ def test_linked_reference_rejects_absolute_unc_and_replaced_symlink(
         pytest.skip("File symlinks are not permitted on this host")
     with pytest.raises(ValueError, match="regular file on a local drive"):
         project_sources(project)
+
+
+def test_mac_external_project_moves_only_future_scratch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from splatvr_studio import checkpoints
+
+    project = tmp_path / "external"
+    project.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    old_work = project / "cache" / "work" / "old-run"
+    old_work.mkdir(parents=True)
+    (old_work / "resume-marker").write_bytes(b"past work")
+    metadata = project / "checkpoints"
+    metadata.mkdir()
+    (metadata / "work-root.json").write_text(
+        json.dumps({"schemaVersion": 1, "path": str(old_work.parent)}), encoding="utf-8"
+    )
+    manifest = metadata / "manifest.json"
+    manifest.write_text(
+        json.dumps({"schemaVersion": 1, "attempts": [{"workRoot": str(old_work)}]}),
+        encoding="utf-8",
+    )
+    before = manifest.read_bytes()
+    default_stat = Path.stat
+
+    def fake_stat(path: Path, **kwargs):
+        real = default_stat(path, **kwargs)
+        return SimpleNamespace(st_mode=real.st_mode, st_dev=-1) if path == project else real
+
+    monkeypatch.setattr(checkpoints, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    work = checkpoints.durable_work_root(project)
+    assert work.is_relative_to(home / "Library" / "Application Support" / "SplatVR" / "work")
+    assert work.is_dir()
+    assert checkpoints.durable_work_root(project) == work
+    assert manifest.read_bytes() == before
+    assert (old_work / "resume-marker").read_bytes() == b"past work"
+
+
+def test_external_work_root_setup_does_not_replace_record_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from splatvr_studio import checkpoints
+
+    project = tmp_path / "project"
+    metadata = project / "checkpoints"
+    metadata.mkdir(parents=True)
+    old = metadata / "work-root.json"
+    old.write_text('{"schemaVersion": 1, "path": "retained"}', encoding="utf-8")
+    before = old.read_bytes()
+    blocked = tmp_path / "blocked"
+    blocked.write_bytes(b"existing file")
+    monkeypatch.setattr(checkpoints, "_mac_internal_work_root", lambda project: blocked / "work")
+    with pytest.raises(OSError):
+        checkpoints.durable_work_root(project)
+    assert old.read_bytes() == before
+    assert blocked.read_bytes() == b"existing file"

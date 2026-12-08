@@ -60,6 +60,13 @@ def is_appledouble(path: Path) -> bool:
     return path.name.startswith("._")
 
 
+def remove_appledouble_cache(folder: Path) -> None:
+    """Remove Finder sidecars only from an app-managed scratch directory."""
+    for path in local_path(folder).iterdir():
+        if is_appledouble(path) and local_path(path).is_file():
+            path.unlink(missing_ok=True)
+
+
 def is_image(path: Path) -> bool:
     return path.suffix.lower() in IMAGE_SUFFIXES and not is_appledouble(path)
 
