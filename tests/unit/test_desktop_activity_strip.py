@@ -33,13 +33,13 @@ def test_visible_activity_and_elapsed_from_open_through_processing(
 
     try:
         app = desktop.CaseWorkspace(root, upstream="")
-        root.update_idletasks()
+        root.update()
         assert app.activity_phase.winfo_ismapped()
         assert not app.activity_meter.winfo_manager()
         monkeypatch.setattr(app, "read_project", read_project)
         app.open_project(tmp_path)
         assert entered.wait(1)
-        root.update_idletasks()
+        root.update()
         assert app.activity_meter.winfo_ismapped()
         assert str(app.activity_meter.cget("mode")) == "indeterminate"
         assert app.activity_phase.cget("text") == "Opening project"

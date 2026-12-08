@@ -69,7 +69,7 @@ def wrap_to_width(label: tk.Label, padding: int = 0) -> None:
 
     def wrap(event: tk.Event) -> None:
         width = max(1, event.width - padding)
-        if int(label.cget("wraplength")) != width:
+        if label.winfo_pixels(str(label.cget("wraplength"))) != width:
             label.configure(wraplength=width)
 
     label.bind("<Configure>", wrap, add="+")
