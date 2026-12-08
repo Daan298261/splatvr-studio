@@ -84,7 +84,8 @@ def test_sample_preview_extracts_mp4_to_separate_thumbnail(
     assert source.read_bytes() == b"untouched source"
     with Image.open(output) as image:
         assert image.getpixel((64, 0)) == (40, 80, 120)
-        assert image.getpixel((64, 63))[0] > 100
+        bottom = image.getpixel((64, 63))
+        assert isinstance(bottom, tuple) and bottom[0] > 100
 
 
 def test_photo_preview_preserves_source_and_needs_no_ffmpeg(tmp_path: Path) -> None:

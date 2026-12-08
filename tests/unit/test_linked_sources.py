@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -17,7 +18,7 @@ REPO = Path(__file__).resolve().parents[2]
 APPLEDOUBLE = b"\x00\x05\x16\x07\x00\x02\x00\x00" + bytes(18)
 
 
-def _reconstruct(monkeypatch: pytest.MonkeyPatch):
+def _reconstruct(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     monkeypatch.syspath_prepend(str(REPO / "scripts"))
     return importlib.import_module("reconstruct")
 
@@ -92,7 +93,7 @@ def test_appledouble_ignored_in_import_inventory_and_erp_stage(
     assert paths == [str(staged)]
     assert count == 2
     assert sorted(p.name for p in staged.iterdir()) == ["first.png", "second.png"]
-    assert source_inventory(project)[0]["detail"].startswith("2 photos")
+    assert str(source_inventory(project)[0]["detail"]).startswith("2 photos")
     assert input_sidecar.read_bytes() == sidecar.read_bytes() == APPLEDOUBLE
     if not copy_sources:
         assert not os.path.samefile(first, staged / "first.png")
@@ -149,7 +150,6 @@ def test_linked_reference_rejects_absolute_unc_and_replaced_symlink(
 def test_mac_external_project_moves_only_future_scratch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from types import SimpleNamespace
 
     from splatvr_studio import checkpoints
 
@@ -173,8 +173,8 @@ def test_mac_external_project_moves_only_future_scratch(
     before = manifest.read_bytes()
     default_stat = Path.stat
 
-    def fake_stat(path: Path, **kwargs):
-        real = default_stat(path, **kwargs)
+    def fake_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result | SimpleNamespace:
+        real = default_stat(path, follow_symlinks=follow_symlinks)
         return SimpleNamespace(st_mode=real.st_mode, st_dev=-1) if path == project else real
 
     monkeypatch.setattr(checkpoints, "sys", SimpleNamespace(platform="darwin"))
