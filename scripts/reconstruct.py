@@ -76,9 +76,9 @@ from splatvr_studio.sharpness import append_detail_cli, mode_from_quality, nativ
 from splatvr_studio.sources import (
     image_set_members,
     image_size,
-    is_appledouble,
     is_image,
     is_referenced_image_set,
+    remove_appledouble_cache,
     sha256,
 )
 from splatvr_studio.sparse_only import sparse_model_ready, sparse_result
@@ -351,6 +351,8 @@ def stage_sources_with_specs(
         else:
             specs.append(ClipSpec(index=index - 1, name=source.name, duration_s=10.0, fps=30.0))
         staged.append(str(target))
+    # macOS may add a new sidecar when writing to a non-native work volume.
+    remove_appledouble_cache(folder)
     return staged, specs, photo_count
 
 
@@ -360,15 +362,13 @@ def stage_image_set(source: Path, target: Path) -> Path:
     members = image_set_members(source)
     wanted = {name for name, _, _ in members}
     allow_hardlink = not is_referenced_image_set(source)
-    for path in target.iterdir():
-        if is_appledouble(path) and local_path(path).is_file():
-            # Only remove metadata from the managed run cache, never from source media.
-            path.unlink()
+    remove_appledouble_cache(target)
     extra = sorted(path.name for path in target.iterdir() if path.name not in wanted)
     if extra:
         raise ValueError(f"Unexpected files in the staged image set: {', '.join(extra[:3])}")
     for name, image, digest in members:
         _stage_file(image, target / name, digest, allow_hardlink=allow_hardlink)
+    remove_appledouble_cache(target)
     return target
 
 
@@ -506,6 +506,13 @@ def reconstruct(
             sys.stderr.flush()
     work = Path(resumed_from["workRoot"]) if resumed_from else durable_work_root(project) / job.name
     native = work / "native"
+    if sys.platform == "darwin" and not resumed_from and not work.is_relative_to(project):
+        with log.open("a", encoding="utf-8") as stream:
+            stream.write("Engine scratch uses the Mac's local disk; exports stay in the project.\n")
+            with contextlib.suppress(OSError):
+                free_gib = shutil.disk_usage(work.parent).free / 1024**3
+                if free_gib < 20:
+                    stream.write(f"Low free space for engine scratch: {free_gib:.1f} GiB.\n")
     attempt: dict[str, object] = {
         "schemaVersion": SCHEMA_VERSION,
         "runId": job.name,

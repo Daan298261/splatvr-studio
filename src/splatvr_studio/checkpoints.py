@@ -51,20 +51,43 @@ def write_json_atomic(path: Path, value: object) -> None:
     os.replace(partial, path)
 
 
+def _mac_internal_work_root(project: Path) -> Path | None:
+    """Keep tools that scan image directories away from macOS external sidecars."""
+    if sys.platform != "darwin" or not project.is_dir():
+        return None
+    home = local_path(Path.home())
+    if project.stat().st_dev == home.stat().st_dev:
+        return None
+    key = hashlib.sha256(os.fsencode(project)).hexdigest()[:16]
+    return local_path(home / "Library" / "Application Support" / "SplatVR" / "work" / key)
+
+
 def durable_work_root(project: Path, *, local_app_data: str | None = None) -> Path:
-    """Return the durable native work root for a project, creating its record."""
+    """Return a stable location for new runs. Prior attempts keep their own workRoot."""
     project = local_path(project)
     record = checkpoints_dir(project) / "work-root.json"
+    prefer_local = _mac_internal_work_root(project)
     if record.is_file():
         try:
             saved = json.loads(record.read_text("utf-8"))
             root = Path(saved["path"])
-            if saved.get("schemaVersion") == SCHEMA_VERSION and root.is_absolute():
-                return local_path(root)
+            if (
+                saved.get("schemaVersion") == SCHEMA_VERSION
+                and root.is_absolute()
+                and (prefer_local is None or root == prefer_local)
+            ):
+                checked = local_path(root)
+                if prefer_local is not None:
+                    checked.mkdir(parents=True, exist_ok=True)
+                return checked
         except (OSError, ValueError, KeyError, TypeError):
-            pass  # Fall through and record a fresh location; the old record is kept.
+            pass  # Fall through to the normal guarded setup.
     candidate = project / "cache" / "work"
-    if sys.platform == "darwin" or len(str(candidate)) <= MAX_PROJECT_LOCAL_ROOT:
+    if prefer_local is not None:
+        root = prefer_local
+        root.mkdir(parents=True, exist_ok=True)
+        reason = "macOS external project; internal engine cache avoids filesystem metadata"
+    elif sys.platform == "darwin" or len(str(candidate)) <= MAX_PROJECT_LOCAL_ROOT:
         root, reason = candidate, "project-local"
     else:
         base = local_app_data or os.environ.get("LOCALAPPDATA")

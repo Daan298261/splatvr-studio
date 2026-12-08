@@ -31,7 +31,14 @@ from .ply import PlyInfo, validate_ply
 from .preview_camera import lingbot_camera_centers
 from .resources import free_vram_mib, vram_preflight_warning
 from .sharpness import keep_sharpest
-from .sources import image_set_members, is_referenced_image_set, project_uses_references, sha256
+from .sources import (
+    image_set_members,
+    is_image,
+    is_referenced_image_set,
+    project_uses_references,
+    remove_appledouble_cache,
+    sha256,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -414,7 +421,8 @@ def stage_frames(
                 raise ValueError(f"Linked photo changed while staging: {image.name}")
     else:
         step(frame_command(ffmpeg, source, frames, fps))
-    names = sorted(path.name for path in frames.iterdir())
+    remove_appledouble_cache(frames)
+    names = sorted(path.name for path in frames.iterdir() if is_image(path))
     if len(names) < 2:
         raise ValueError("LingBot-Map needs at least two frames; raise the sampling rate.")
     if len(names) > MAX_FRAMES:
@@ -553,7 +561,7 @@ def stage_sources_frames(
                 clip_dir.mkdir(parents=True, exist_ok=True)
                 alloc = alloc_by_idx[idx]
                 step(frame_command(ffmpeg, src, clip_dir, alloc.target_fps))
-                extracted = sorted(p for p in clip_dir.iterdir() if p.is_file())
+                extracted = sorted(p for p in clip_dir.iterdir() if is_image(p) and p.is_file())
                 # Trim gently if ffmpeg produced 1-2 extra boundary frames over target.
                 if len(extracted) > alloc.target_frames + 2 and alloc.target_frames >= 2:
                     extracted = keep_sharpest(extracted, alloc.target_frames)
@@ -595,6 +603,7 @@ def stage_sources_frames(
 
     if len(staged_names) < 2:
         raise ValueError("LingBot-Map needs at least two frames; raise the sampling rate.")
+    remove_appledouble_cache(frames)
     return staged_names, clip_ranges
 
 
@@ -608,7 +617,9 @@ def _link_or_copy(source: Path, target: Path) -> None:
 def _adopt_frames(prepared: Path, frames: Path) -> tuple[list[str], list[dict[str, object]]]:
     """Reuse frames extracted while another method held the GPU."""
     frames.mkdir(parents=True, exist_ok=True)
-    sources = sorted(path for path in prepared.iterdir() if path.suffix.lower() == ".jpg")
+    sources = sorted(
+        path for path in prepared.iterdir() if is_image(path) and path.suffix.lower() == ".jpg"
+    )
     if len(sources) < 2:
         raise ValueError("Prepared LingBot frames are incomplete.")
     names: list[str] = []
@@ -617,6 +628,7 @@ def _adopt_frames(prepared: Path, frames: Path) -> tuple[list[str], list[dict[st
         if not target.exists():
             _link_or_copy(source, target)
         names.append(source.name)
+    remove_appledouble_cache(frames)
     names.sort()
     if names[0].startswith("c") and "_" in names[0]:
         groups: dict[str, int] = {}
