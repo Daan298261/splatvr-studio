@@ -204,8 +204,13 @@ def continue_check(project: Path, upstream: Path) -> ContinueCheck | None:
     return _continue_check(project, rows, binaries, tools["ooosplatCli"])
 
 
-def engine_tools(upstream: Path) -> dict[str, Path]:
+def engine_root(upstream: Path) -> Path:
     engines = upstream / "engines"
+    return local_path(engines / "macos/arm64" if sys.platform == "darwin" else engines)
+
+
+def engine_tools(upstream: Path) -> dict[str, Path]:
+    engines = engine_root(upstream)
     tools = {
         "ooosplatCli": local_path(upstream / "src-tauri/target/debug/splatstudio.exe"),
         "colmap": local_path(engines / "colmap/bin/colmap.exe"),
@@ -213,8 +218,20 @@ def engine_tools(upstream: Path) -> dict[str, Path]:
         "ffmpeg": local_path(engines / "ffmpeg/ffmpeg.exe"),
         "brush": local_path(engines / "brush/brush_app.exe"),
     }
-    if any(not path.is_file() for path in tools.values()):
-        raise FileNotFoundError("The local reconstruction engine is missing or incomplete.")
+    if sys.platform == "darwin":
+        bin_dir = engines / "bin"
+        tools = {
+            "ooosplatCli": local_path(upstream / "src-tauri/target/debug/splatstudio"),
+            "colmap": local_path(engines / "colmap/bin/colmap"),
+            "ffprobe": local_path(bin_dir / "ffprobe"),
+            "ffmpeg": local_path(bin_dir / "ffmpeg"),
+            "brush": local_path(bin_dir / "brush_app"),
+        }
+    for path in tools.values():
+        if not path.is_file() or (sys.platform == "darwin" and not os.access(path, os.X_OK)):
+            raise FileNotFoundError(
+                f"Local reconstruction executable missing or not runnable: {path}"
+            )
     return tools
 
 
@@ -374,7 +391,7 @@ def reconstruct(
 ) -> Path:
     project, upstream = local_path(project), local_path(upstream)
     sources = project_sources(project)
-    engines = local_path(upstream / "engines")
+    engines = engine_root(upstream)
     tools = engine_tools(upstream)
     cli, colmap, ffprobe = tools["ooosplatCli"], tools["colmap"], tools["ffprobe"]
     binaries = {name: file_sha256(path) for name, path in tools.items()}
@@ -489,6 +506,8 @@ def reconstruct(
         scratch = work / "tmp"
         scratch.mkdir(exist_ok=True)
         native_env = {**os.environ, "TMP": str(scratch), "TEMP": str(scratch)}
+        if sys.platform == "darwin":
+            native_env["TMPDIR"] = str(scratch)
         if mask_settings.mode.active:
             native_env["SPLATSTUDIO_BINARY_MASK_ALPHA"] = "1"
         native_env["SPLATSTUDIO_DETAIL_SHARPNESS"] = mode_from_quality(quality)
@@ -517,7 +536,7 @@ def reconstruct(
                     clip_specs,
                     work=work,
                     cli=cli,
-                    engines=local_path(upstream / "engines"),
+                    engines=engine_root(upstream),
                     settings=mask_settings,
                     projection=projection,
                     quality=quality,
@@ -568,7 +587,7 @@ def reconstruct(
                     clip_specs,
                     work=work,
                     cli=cli,
-                    engines=local_path(upstream / "engines"),
+                    engines=engine_root(upstream),
                     settings=mask_settings,
                     projection=projection,
                     quality=quality,
@@ -954,10 +973,17 @@ BACKENDS = {
 }
 
 
+def supported_backends() -> tuple[str, ...]:
+    """The first macOS release uses the native COLMAP/Brush route only."""
+    return (DEFAULT_BACKEND,) if sys.platform == "darwin" else tuple(BACKENDS)
+
+
 def run_backend(key: str, request: BackendRequest) -> Path:
     backend = BACKENDS.get(key)
     if backend is None:
         raise ValueError(f"Unknown reconstruction backend: {key}")
+    if key not in supported_backends():
+        raise ValueError(f"{backend.label} is not validated on macOS. Choose OOOSplat.")
     if request.outputs not in {"both", "splat", "cloud"} or (
         request.preview and request.outputs == "cloud"
     ):

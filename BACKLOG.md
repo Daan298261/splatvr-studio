@@ -44,3 +44,7 @@ Priority is execution order within Phase 0, followed by the guide's P0/P1/P2. Up
 | UNITY-01 | P2 / DEFERRED | §15.4, AT-18 | Require signed educational need and real headset comparison; otherwise record skipped and keep Unity out of MVP. |
 
 MVP release requires AT-01–12, AT-14, AT-17 and AT-19. AT-13 is a stretch goal. AT-15/16 apply if AI is enabled. AT-18 records the Unity decision. AT-20 records the stakeholder gate.
+
+- MAC-01 (in development): build on Apple Silicon/macOS 15+, verify desktop launch,
+  real perspective and 360° frame-to-preview, cancellation/resume and Windows VR exports.
+  See [macOS setup and acceptance](docs/MACOS.md).

@@ -27,6 +27,7 @@ from reconstruct import (
     continue_check,
     engine_tools,
     run_backend,
+    supported_backends,
 )
 
 from splatvr_studio import dnd, lingbot, lingbot_v2
@@ -80,7 +81,7 @@ INK = "#132c43"
 MUTED = "#51677b"
 GREEN = "#17634f"
 RED = "#a51e28"
-FONT = "Segoe UI"
+FONT = "Helvetica Neue" if sys.platform == "darwin" else "Segoe UI"
 PROJECTIONS = {
     "Perspective (standard video)": "perspective",
     "360° (stitched ERP)": "equirectangular",
@@ -410,9 +411,13 @@ class CaseWorkspace:
             tk.Label(
                 fields,
                 text=(
-                    "Engine unavailable. Reinstall SplatVR Studio."
-                    if self.installed
-                    else "Engine unavailable. Open the installed SplatVR Studio from Start."
+                    "Engine unavailable. See docs/MACOS.md for the local engine setup."
+                    if sys.platform == "darwin"
+                    else (
+                        "Engine unavailable. Reinstall SplatVR Studio."
+                        if self.installed
+                        else "Engine unavailable. Open the installed SplatVR Studio from Start."
+                    )
                 ),
                 bg=PAPER,
                 fg=RED,
@@ -510,7 +515,7 @@ class CaseWorkspace:
         self.backend_box = ttk.Combobox(
             export_choices,
             textvariable=self.backend,
-            values=tuple(BACKENDS),
+            values=tuple(BACKEND_REGISTRY[key].label for key in supported_backends()),
             state="readonly",
             width=34,
         )
@@ -531,10 +536,13 @@ class CaseWorkspace:
         ).pack(anchor="w", pady=(0, 6))
         also = tk.Frame(fields, bg=PAPER)
         also.pack(fill="x", pady=(0, 6))
-        for label, variable in (
-            ("Also run LingBot-Map", self.also_v1),
-            ("Also run LingBot-Map v2", self.also_v2),
-        ):
+        toggles = (
+            (LINGBOT_KEY, "Also run LingBot-Map", self.also_v1),
+            (LINGBOT_V2_KEY, "Also run LingBot-Map v2", self.also_v2),
+        )
+        for key, label, variable in toggles:
+            if key not in supported_backends():
+                continue
             option = ttk.Checkbutton(also, text=label, variable=variable)
             option.pack(side="left", padx=(0, 12))
             self.inputs.append(option)
@@ -621,7 +629,8 @@ class CaseWorkspace:
         self.vive_button = ttk.Button(more, text="Package for Vive…", command=self.package_vive)
         self.vive_button.pack(side="left", padx=(7, 0))
         self.godot_button = ttk.Button(more, text="Open Godot viewer", command=self.open_godot)
-        self.godot_button.pack(side="left", padx=(7, 0))
+        if sys.platform != "darwin":
+            self.godot_button.pack(side="left", padx=(7, 0))
         self.dropin_button = ttk.Button(
             more, text="Save Vive folder…", command=self.save_vive_folder
         )
@@ -2178,8 +2187,16 @@ class CaseWorkspace:
 
     def open_local(self, path: Path) -> None:
         try:
-            os.startfile(local_path(path))  # noqa: S606 - explicit user action on local output
-        except (OSError, ValueError) as error:
+            target = local_path(path)
+            if sys.platform == "darwin":
+                subprocess.run(
+                    ["/usr/bin/open", str(target)], check=True, timeout=10
+                )
+            elif sys.platform == "win32":
+                os.startfile(target)  # noqa: S606 - explicit user action on local output
+            else:
+                messagebox.showinfo("Local output", str(target), parent=self.root)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
             messagebox.showerror("Cannot open file", str(error), parent=self.root)
 
     def show_output(self) -> None:

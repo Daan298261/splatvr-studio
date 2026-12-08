@@ -115,8 +115,9 @@ def main() -> None:
     if args.outputs == "cloud" and args.preview_upstream is not None:
         parser.error("The HTML preview requires Gaussian splats.")
     run, colmap, output = map(local_path, (args.run, args.colmap, args.output))
-    if colmap.name.lower() != "colmap.exe" or not colmap.is_file():
-        raise ValueError("Select colmap.exe from your verified local engine bundle.")
+    colmap_name = "colmap" if sys.platform == "darwin" else "colmap.exe"
+    if colmap.name.lower() != colmap_name or not colmap.is_file():
+        raise ValueError(f"The verified local engine bundle must contain {colmap_name}.")
     if output.exists():
         raise FileExistsError(output)
     source = local_path(args.external_scene or run / "final.ply")

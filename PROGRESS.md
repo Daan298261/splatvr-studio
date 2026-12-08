@@ -146,3 +146,8 @@ The follow-up kept the 85% repository-wide branch-coverage threshold and added t
 - Optional LingBot-Map v2 device cache evaluated on identical input and unchanged inference/Brush quality settings: see [paired runtime evidence](docs/LINGBOT-V2-EVIDENCE.md#optional-device-resident-kv-on-windows). CPU storage and OOOSplat defaults preserved.
 
 - Vive/SteamVR portable camera provenance: see [portable pose exports](docs/PORTABLE-VIVE-POSES.md) for publication, fail-closed validation and run-scoped historical recovery. Original Gaussian PLYs are not modified.
+
+## macOS preview candidate
+
+Apple Silicon engine layout, Finder app builder, local paths and process supervision.
+Native macOS build and real media acceptance remain open. See [macOS](docs/MACOS.md).

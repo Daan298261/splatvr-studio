@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -63,7 +64,7 @@ def durable_work_root(project: Path, *, local_app_data: str | None = None) -> Pa
         except (OSError, ValueError, KeyError, TypeError):
             pass  # Fall through and record a fresh location; the old record is kept.
     candidate = project / "cache" / "work"
-    if len(str(candidate)) <= MAX_PROJECT_LOCAL_ROOT:
+    if sys.platform == "darwin" or len(str(candidate)) <= MAX_PROJECT_LOCAL_ROOT:
         root, reason = candidate, "project-local"
     else:
         base = local_app_data or os.environ.get("LOCALAPPDATA")

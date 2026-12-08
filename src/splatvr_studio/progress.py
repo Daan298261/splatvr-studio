@@ -10,11 +10,12 @@ elapsed times, and ETAs that say "Calculating…" until there is enough evidence
 from __future__ import annotations
 
 import json
-import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .app_paths import data_directory
 
 LINE = re.compile(r"^\s*(\d+(?:\.\d+)?)% (\w+):\s?(.*)$", re.MULTILINE)
 COUNTER = re.compile(r"(\d+)\s*/\s*(\d+)")
@@ -321,8 +322,7 @@ class EtaTracker:
 
 
 def timing_history_path() -> Path:
-    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-    return Path(base) / "SplatVR" / "timing-history.json"
+    return data_directory() / "timing-history.json"
 
 
 def history_key(projection: str, quality: str) -> str:

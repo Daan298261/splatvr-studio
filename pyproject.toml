@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "splatvr-studio"
 version = "0.1.0"
-description = "Offline Windows reconstruction groundwork"
+description = "Offline Gaussian reconstruction workspace"
 requires-python = ">=3.11"
 dependencies = []
 

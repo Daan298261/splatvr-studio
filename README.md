@@ -33,3 +33,7 @@ For the independent upstream checkout use Node 24.14.0, the upstream Rust 1.100.
 
 See [the reconstruction backend guide](docs/adr/0016-reconstruction-backend-registry.md) for
 OOOSplat, LingBot-Map and local Spirulae-Splat configuration and limits.
+
+### macOS preview candidate
+
+See [macOS setup and acceptance](docs/MACOS.md) for the Apple Silicon port.

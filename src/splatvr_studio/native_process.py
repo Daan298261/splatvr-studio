@@ -13,11 +13,13 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import signal
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -216,12 +218,41 @@ _KILL_ON_JOB_CLOSE = 0x2000
 _PROCESS_ALL_ACCESS = 0x1F0FFF
 
 
+def _session_processes(session: int) -> list[tuple[int, float]]:
+    """Read CPU time for the private macOS session, including new child groups."""
+    if sys.platform == "win32":
+        return []
+    try:
+        table = subprocess.run(
+            ["/bin/ps", "-ax", "-o", "pid=", "-o", "time="],
+            check=True,
+            timeout=3,
+            capture_output=True,
+            text=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    members = []
+    for row in table.splitlines():
+        try:
+            pid_text, cpu = row.split()
+            pid = int(pid_text)
+            if os.getsid(pid) != session:
+                continue
+            seconds = sum(float(part) * 60**i for i, part in enumerate(cpu.split(":")[::-1]))
+            members.append((pid, seconds))
+        except (OSError, ValueError):
+            continue
+    return members
+
+
 class OwnedTree:
-    """The native process and every descendant it starts, scoped by a Job Object."""
+    """The native process and descendants, scoped by a Job Object or macOS session."""
 
     def __init__(self, process: subprocess.Popen[bytes]) -> None:
         self.process = process
         self._job: int | None = None
+        self._session = process.pid if sys.platform == "darwin" else None
         if os.name == "nt":
             self._attach()
 
@@ -250,9 +281,12 @@ class OwnedTree:
 
     @property
     def scoped(self) -> bool:
-        return self._job is not None
+        return self._job is not None or self._session is not None
 
     def activity(self) -> Activity | None:
+        if self._session is not None:
+            rows = _session_processes(self._session)
+            return Activity(sum(seconds for _, seconds in rows), 0) if rows else None
         if self._job is None:
             return None
         info = _BasicAndIoAccounting()
@@ -273,6 +307,13 @@ class OwnedTree:
         """Terminate only the owned tree."""
         if self._job is not None:
             _kernel32().TerminateJobObject(ctypes.c_void_p(self._job), 1)
+        elif sys.platform != "win32" and self._session is not None:
+            if self.process.poll() is None:
+                self.process.kill()
+            for pid, _ in _session_processes(self._session):
+                with suppress(ProcessLookupError, PermissionError):
+                    if os.getsid(pid) == self._session:
+                        os.kill(pid, signal.SIGKILL)
         elif self.process.poll() is None:
             self.process.kill()
 
@@ -335,6 +376,7 @@ def run_supervised(
             stdout=output,
             stderr=subprocess.STDOUT,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            start_new_session=sys.platform == "darwin",
         )
         with _owned(process) as tree:
             last_activity = probe(tree)

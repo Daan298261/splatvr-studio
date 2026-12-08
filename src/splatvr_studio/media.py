@@ -42,7 +42,7 @@ def ffprobe_executable() -> str:
                     return str(executable)
             except (OSError, ValueError):
                 continue
-    raise FileNotFoundError("FFprobe is required. See the Windows setup instructions.")
+    raise FileNotFoundError("FFprobe is required. See the setup instructions for your platform.")
 
 
 def probe_video(path: Path, *, executable: str | None = None) -> VideoMetadata:

@@ -1,0 +1,82 @@
+"""Platform contract tests; these do not substitute for a physical Mac test."""
+
+import importlib
+import plistlib
+import sys
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+from splatvr_studio.checkpoints import durable_work_root
+from splatvr_studio.progress import timing_history_path
+from splatvr_studio.workspace import recent_path
+
+
+@pytest.fixture
+def recon(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    return importlib.import_module("reconstruct")
+
+
+def test_mac_engine_layout_uses_arm64_payload(
+    recon: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    root = tmp_path / "engine checkout"
+    payload = root / "engines/macos/arm64"
+    expected = {
+        "ooosplatCli": root / "src-tauri/target/debug/splatstudio",
+        "colmap": payload / "colmap/bin/colmap",
+        "ffprobe": payload / "bin/ffprobe",
+        "ffmpeg": payload / "bin/ffmpeg",
+        "brush": payload / "bin/brush_app",
+    }
+    for path in expected.values():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        path.chmod(0o755)
+    assert recon.engine_root(root) == payload
+    assert recon.engine_tools(root) == expected
+    expected["brush"].unlink()
+    with pytest.raises(FileNotFoundError, match="brush_app"):
+        recon.engine_tools(root)
+
+
+def test_mac_rejects_unverified_optional_backend(
+    recon: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert recon.supported_backends() == ("ooosplat",)
+    request = recon.BackendRequest(tmp_path, tmp_path, 3.0, "fast")
+    with pytest.raises(ValueError, match="not validated on macOS"):
+        recon.run_backend("lingbot-map-v2", request)
+
+
+def test_mac_paths_are_local_and_do_not_need_windows_appdata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("LOCALAPPDATA")
+    prefs = tmp_path / "Library/Application Support/SplatVR"
+    assert recent_path() == prefs / "recent-projects.json"
+    assert timing_history_path() == prefs / "timing-history.json"
+    project = tmp_path / ("Local case " * 7).strip()
+    assert durable_work_root(project) == project / "cache/work"
+
+
+def test_bundle_stages_finder_entry_point(recon: ModuleType, tmp_path: Path) -> None:
+    del recon  # fixture provides the scripts path
+    builder = importlib.import_module("build-macos-app")
+    bundle = tmp_path / builder.APP
+    backend = tmp_path / "OOO local"
+    builder.stage(bundle, Path(sys.executable), backend)
+    contents = bundle / "Contents"
+    with (contents / "Info.plist").open("rb") as stream:
+        info = plistlib.load(stream)
+    assert info["CFBundlePackageType"] == "APPL"
+    assert info["LSMinimumSystemVersion"] == "15.0"
+    assert (contents / "MacOS" / info["CFBundleExecutable"]).is_file()
+    assert (contents / "Resources/scripts/desktop.py").is_file()
+    assert (contents / "Resources/backend-path").read_text("utf-8").strip() == str(backend)

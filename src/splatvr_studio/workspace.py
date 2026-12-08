@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from splatvr_studio.app_paths import data_directory
 from splatvr_studio.checkpoints import RESUMABLE, attempts, utc_now, write_json_atomic
 from splatvr_studio.local_files import local_path
 from splatvr_studio.progress import latest, tail
@@ -29,10 +30,8 @@ STATUS_LABELS = {
 
 
 def recent_path(local_app_data: str | None = None) -> Path:
-    base = local_app_data or os.environ.get("LOCALAPPDATA")
-    if not base:
-        raise OSError("Recent projects need LOCALAPPDATA.")
-    return Path(base) / "SplatVR" / "recent-projects.json"
+    base = data_directory(local_app_data or None, require_windows_base=True)
+    return base / "recent-projects.json"
 
 
 def _same(a: str, b: str) -> bool:
