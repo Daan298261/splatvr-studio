@@ -537,8 +537,8 @@ def _local_neural_preview_mask(path: Path, settings: MaskSettings, projection: s
                 raise RuntimeError(
                     message[-1] if message else "The local AI model could not make a preview."
                 ) from error
-            with Image.open(output / "sample.png") as keep:
-                return np.array(keep.convert("L"), dtype=np.uint8)
+            with Image.open(output / "sample.png") as mask_image:
+                return np.array(mask_image.convert("L"), dtype=np.uint8)
     torch = import_module("torch")
     device = "cuda" if torch.cuda.is_available() else "cpu"
     keep, _ = mask_frame(path, settings=settings, projection=projection, device=device)

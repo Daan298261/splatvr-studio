@@ -551,8 +551,8 @@ def stage_sources_frames(
                     out_name = f"c{idx:03d}_{frame_idx:06d}{image.suffix.lower()}"
                     output = frames / out_name
                     shutil.copyfile(image, output)
-                    digest = linked_photo_hashes.get(image)
-                    if digest is not None and sha256(output) != digest:
+                    linked_digest = linked_photo_hashes.get(image)
+                    if linked_digest is not None and sha256(output) != linked_digest:
                         output.unlink()
                         raise ValueError(f"Linked photo changed while staging: {image.name}")
                     staged_names.append(out_name)
