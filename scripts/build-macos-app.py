@@ -13,6 +13,8 @@ from pathlib import Path
 
 from reconstruct import engine_root, engine_tools, macos_engine_directory
 
+from splatvr_studio.build_info import BUILD_NUMBER
+
 ROOT = Path(__file__).resolve().parents[1]
 APP = "SplatVR Studio.app"
 LAUNCHER = """#!/bin/bash
@@ -28,10 +30,14 @@ exec "$python" "$resources/scripts/desktop.py" --upstream "$backend" "$@"
 """
 
 
-def stage(destination: Path, python: Path, backend: Path, arch: str) -> None:
+def stage(
+    destination: Path, python: Path, backend: Path, arch: str, *, build_number: str = "1"
+) -> None:
     """Stage only app code, never archives, upstream binaries, or user content."""
     if arch not in {"arm64", "x86_64"}:
         raise ValueError(f"Unsupported macOS architecture: {arch}")
+    if not BUILD_NUMBER.fullmatch(build_number):
+        raise ValueError(f"Invalid macOS bundle build number: {build_number}")
     contents = destination / "Contents"
     resources = contents / "Resources"
     executable = contents / "MacOS" / "SplatVRStudio"
@@ -55,7 +61,7 @@ def stage(destination: Path, python: Path, backend: Path, arch: str) -> None:
                 "CFBundleIdentifier": "com.splatvr.studio",
                 "CFBundleName": "SplatVR Studio",
                 "CFBundlePackageType": "APPL",
-                "CFBundleVersion": "1",
+                "CFBundleVersion": build_number,
                 "CFBundleShortVersionString": "0.1.0",
                 "LSMinimumSystemVersion": "15.0",
                 "LSArchitecturePriority": [arch],
@@ -69,6 +75,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("upstream", type=Path)
     parser.add_argument("destination", type=Path, help="New directory for the .app")
+    parser.add_argument("--build-number", default="1", help="Build number shown in the app")
     args = parser.parse_args()
     mac_ver = platform.mac_ver()[0]
     arch = platform.machine()
@@ -107,7 +114,7 @@ def main() -> None:
     destination = args.destination.absolute()
     with tempfile.TemporaryDirectory(prefix=".splatvr-macos-", dir=destination.parent) as tmp:
         bundle = Path(tmp) / APP
-        stage(bundle, python, backend, arch)
+        stage(bundle, python, backend, arch, build_number=args.build_number)
         subprocess.run(
             ["/usr/bin/plutil", "-lint", str(bundle / "Contents/Info.plist")],
             check=True,
