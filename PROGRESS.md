@@ -156,3 +156,13 @@ AppleDouble resource forks are ignored as media. Tested the mask sample from rea
 7680×3840 ERP input: one 1280×640 overlay, originals unchanged. Missing neural
 runtime/weights give a clear message without downloads. This is sample-preview
 proof, not an 8K end-to-end reconstruction or a native macOS headset acceptance.
+
+## Intel build identity and workspace layout
+
+The header reads the build number from the macOS bundle metadata and continues
+to recognise the Windows preview folder identifier. Run and Continue are fixed
+above the right activity pane, independent of scrolling. The global activity
+strip remains visible during import, source checks and reconstruction.
+Native Tk layout checks cover 958×530 and 1180×830; a local MP4 import exercises
+the activity strip with bundled FFprobe. These UI checks are not a full release
+acceptance for 8K reconstruction, Apple Silicon or a physical headset.

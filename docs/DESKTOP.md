@@ -5,16 +5,19 @@ The Windows development UI uses the same local video importer, pinned OOOSplat e
 1. Set up the local environment in [Windows setup](../README.md#windows-setup). Prepare the pinned OOOSplat checkout and build its offline viewer for HTML preview. [Engine and viewer setup](LOCAL-WORKFLOW.md)
 2. Open the installed **SplatVR Studio** from Windows Start. The app loads its bundled engine automatically. For development from a checkout, set `SPLATVR_UPSTREAM` to the verified native checkout before running `Launch SplatVR Studio.cmd`.
 3. Use **Browse** to select MP4/MOV videos and/or JPEG/PNG photos (hold Ctrl to select several). Use **Add folder (videos & photos)…** for a folder that contains videos, photos, or both; tick **Include sub-folders** to include nested folders. Choose a fresh project folder and select **Import sources**. Duplicate photos are skipped by content hash and reported. To continue later, use **Open existing project**. The app verifies the copied clips.
-4. Multi-clip projects use **Perspective** and expect overlapping views of one static scene. Single standard phone videos also use **Perspective**. **360° (stitched ERP)** is available for a compatible single MP4 and requires a confirmed stitched panorama. Select **RGB point cloud**, **Gaussian splats**, or both, then **Run reconstruction**. The RGB PLY contains sparse XYZ/RGB points from COLMAP. The Gaussian PLY contains the trained scene for viewing. With only **RGB point cloud** selected, SplatVR stops after camera reconstruction and skips Gaussian training. A 2:1 stitched source now defaults to **360° (stitched ERP)**.
+4. Multi-clip projects use **Perspective** and expect overlapping views of one static scene. Single standard phone videos also use **Perspective**. **360° (stitched ERP)** is available for a compatible single MP4 and requires a confirmed stitched panorama. Select **RGB point cloud**, **Gaussian splats**, or both, then **Run reconstruction** on the right, above **Run activity**. The RGB PLY contains sparse XYZ/RGB points from COLMAP. The Gaussian PLY contains the trained scene for viewing. With only **RGB point cloud** selected, SplatVR stops after camera reconstruction and skips Gaussian training. A 2:1 stitched source now defaults to **360° (stitched ERP)**.
 5. **Run activity** shows the current step in English, its elapsed time and ETA, overall progress, elapsed time, total ETA and estimated finish time, the latest engine message, and completed step durations. ETAs read **Calculating…** until there is enough evidence; without timing history the total is shown as a range. **Pause** stops after the next saved checkpoint ("Pausing after safe checkpoint"), **Stop** stops now and keeps checkpoints, **Resume** continues the newest paused, stopped, failed or interrupted run, and **Run history…** lists every attempt and can move a run's intermediate cache to the project's `delete this` folder. Closing the window during a run asks to stop first.
 6. Use **Open exports** for the selected files and **Open offline preview** for the self-contained Gaussian HTML if included. **Clip alignment** shows each source name, registered and sampled views, and the number of points tracked across clips. A clip with zero registered views is marked **Unaligned** and contributes no geometry. Use **Open project folder** to reach past runs and their `result.json` after reopening a project.
 
 ## Help, source storage and mask preview
 
 Open **Help** or press **F1** for the offline guide. Hover over a control (or focus it
-with Tab) to see a short explanation. The activity panel animates during work with
-no measured percentage, such as scanning, importing, or making a sample mask.
-During reconstruction it switches to actual engine progress when available.
+with Tab) to see a short explanation. The build identifier stays visible in the
+upper-right corner. The activity bar below the header shows the current phase
+and elapsed time during loading and processing. It animates without claiming a
+percentage until the engine reports measured progress. Source settings and run
+activity scroll independently in smaller windows; **Run reconstruction** and
+**Continue run** stay pinned on the right.
 
 **Copy sources: Yes** is the default and keeps source copies inside the project.
 Choose **No** to reference files in their existing location on the same local drive.

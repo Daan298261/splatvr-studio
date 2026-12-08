@@ -30,7 +30,9 @@ from reconstruct import (
 )
 
 from splatvr_studio import dnd, lingbot, lingbot_v2, masking
+from splatvr_studio.build_info import bundle_build
 from splatvr_studio.checkpoints import RESUMABLE, attempts, set_aside_work
+from splatvr_studio.desktop_layout import ScrollColumn, wrap_to_width
 from splatvr_studio.frame_budget import ClipSpec, allocate_frame_budget, parse_frame_rate
 from splatvr_studio.godot_viewer import launch as launch_godot
 from splatvr_studio.godot_viewer import prepare_from_package
@@ -309,7 +311,7 @@ class CaseWorkspace:
         self.build = build
         root.title(f"SplatVR Studio {build}")
         root.geometry("1180x830")
-        root.minsize(958, 760)
+        root.minsize(958, 530)
         root.configure(bg=SURFACE)
         root.protocol("WM_DELETE_WINDOW", self.close)
         style = ttk.Style(root)
@@ -398,6 +400,8 @@ class CaseWorkspace:
         self.has_gaussian = False
         self.clip_alignment: list[dict[str, object]] = []
         self.busy = False
+        self.activity_started: float | None = None
+        self.activity_strip_mode = "idle"
         self.control: RunControl | None = None
         self.resumable = False
         self.closing = False
@@ -544,18 +548,20 @@ class CaseWorkspace:
         )
         badges = tk.Frame(header, bg=NAVY)
         badges.pack(side="right", padx=26)
-        tk.Label(
+        self.build_badge = tk.Label(
             badges,
-            text=f"LOCAL PROCESSING  \u00b7  {self.build.upper()}",
+            text=f"Build {self.build}",
             bg=NAVY,
-            fg="#a9cce9",
+            fg=PAPER,
             font=(FONT, 10, "bold"),
-        ).pack(anchor="e")
+        )
+        self.build_badge.pack(anchor="e")
         self.resource_label = tk.Label(
             badges, textvariable=self.resources, bg=NAVY, fg="#a9cce9", font=(FONT, 9)
         )
         self.resource_label.pack(anchor="e")
         tk.Frame(self.root, bg="#2b76aa", height=3).pack(fill="x")
+        self.layout_activity_strip()
         page = tk.Frame(self.root, bg=SURFACE)
         page.pack(fill="both", expand=True, padx=24, pady=14)
         self.start_view = tk.Frame(page, bg=SURFACE)
@@ -568,15 +574,18 @@ class CaseWorkspace:
         tk.Label(
             titles, textvariable=self.project_title, bg=SURFACE, fg=INK, font=(FONT, 20, "bold")
         ).pack(anchor="w")
-        tk.Label(
+        project_status = tk.Label(
             titles,
             textvariable=self.project_state,
             bg=SURFACE,
             fg=MUTED,
             font=(FONT, 10),
             justify="left",
-            wraplength=820,
-        ).pack(anchor="w")
+            anchor="w",
+            wraplength=500,
+        )
+        project_status.pack(fill="x")
+        wrap_to_width(project_status)
         self.switch_button = ttk.Button(bar, text="Projects\u2026", command=self.show_start)
         self.switch_button.pack(side="right", anchor="n")
         self.sources_button = ttk.Button(bar, text="Sources\u2026", command=self.show_sources)
@@ -586,10 +595,23 @@ class CaseWorkspace:
         body.pack(fill="both", expand=True, pady=(11, 0))
         body.columnconfigure(0, weight=3, uniform="workspace")
         body.columnconfigure(1, weight=2, uniform="workspace")
-        left = tk.Frame(body, bg=SURFACE)
-        right = tk.Frame(body, bg=SURFACE)
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
-        right.grid(row=0, column=1, sticky="nsew")
+        body.rowconfigure(0, weight=1)
+        self.sources_scroll = ScrollColumn(body, SURFACE)
+        self.sources_scroll.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        left = self.sources_scroll.content
+        right_column = tk.Frame(body, bg=SURFACE)
+        right_column.grid(row=0, column=1, sticky="nsew")
+        run_actions = section(right_column, "Reconstruction")
+        run_actions.pack(fill="x", pady=(0, 12))
+        self.run_button = ttk.Button(
+            run_actions, text="Run reconstruction", style="Primary.TButton", command=self.run
+        )
+        self.run_button.pack(fill="x", padx=20, pady=(0, 6))
+        self.resume_button = ttk.Button(run_actions, text="Continue run", command=self.resume)
+        self.resume_button.pack(fill="x", padx=20, pady=(0, 14))
+        self.activity_scroll = ScrollColumn(right_column, SURFACE)
+        self.activity_scroll.pack(fill="both", expand=True)
+        right = self.activity_scroll.content
         source = section(left, "Source material")
         source.pack(fill="x", pady=(0, 12))
         form = tk.Frame(source, bg=PAPER)
@@ -627,7 +649,7 @@ class CaseWorkspace:
         )
         self.import_button.pack(side="right")
         self.tips.add(self.import_button, "Verify the selected media and create the project.")
-        tk.Label(
+        metadata = tk.Label(
             source,
             textvariable=self.metadata,
             bg="#e9f2fa",
@@ -638,7 +660,9 @@ class CaseWorkspace:
             pady=8,
             wraplength=470,
             justify="left",
-        ).pack(fill="x", padx=20, pady=(0, 11))
+        )
+        metadata.pack(fill="x", padx=20, pady=(0, 11))
+        wrap_to_width(metadata, padding=24)
 
         settings = section(left, "Reconstruction settings")
         settings.pack(fill="x")
@@ -706,7 +730,7 @@ class CaseWorkspace:
                 self.projection_box = entry
             self.inputs.append(entry)
             self.tips.add(entry, hint)
-        tk.Label(
+        projection_hint = tk.Label(
             fields,
             textvariable=self.projection_hint,
             bg=PAPER,
@@ -714,7 +738,10 @@ class CaseWorkspace:
             font=(FONT, 9),
             justify="left",
             wraplength=450,
-        ).pack(anchor="w", pady=(0, 4))
+            anchor="w",
+        )
+        projection_hint.pack(fill="x", pady=(0, 4))
+        wrap_to_width(projection_hint)
         budget_row = tk.Frame(fields, bg=PAPER)
         budget_row.pack(fill="x", pady=(0, 6))
         self.auto_budget_check = ttk.Checkbutton(
@@ -722,13 +749,13 @@ class CaseWorkspace:
             text="Auto cross-clip frame budget",
             variable=self.auto_budget,
         )
-        self.auto_budget_check.pack(side="left")
+        self.auto_budget_check.pack(anchor="w")
         self.inputs.append(self.auto_budget_check)
         self.tips.add(
             self.auto_budget_check,
             "Let the app divide the available frame budget among clips in a multi-clip project.",
         )
-        tk.Label(
+        budget_hint = tk.Label(
             budget_row,
             textvariable=self.budget_hint,
             bg=PAPER,
@@ -736,7 +763,10 @@ class CaseWorkspace:
             font=(FONT, 9),
             justify="left",
             wraplength=340,
-        ).pack(side="left", padx=(10, 0))
+            anchor="w",
+        )
+        budget_hint.pack(fill="x")
+        wrap_to_width(budget_hint)
         mask_row = tk.Frame(fields, bg=PAPER)
         mask_row.pack(fill="x", pady=(0, 6))
         tk.Label(mask_row, text="Auto-mask people", bg=PAPER, fg=INK, font=(FONT, 10, "bold")).pack(
@@ -749,17 +779,19 @@ class CaseWorkspace:
             state="readonly",
             width=28,
         )
-        self.mask_box.pack(side="left", padx=(8, 0))
+        self.mask_box.pack(side="left", padx=(8, 0), fill="x", expand=True)
         self.mask_box.bind("<<ComboboxSelected>>", lambda _: self.refresh_mask_controls())
+        mask_controls = tk.Frame(fields, bg=PAPER)
+        mask_controls.pack(fill="x", pady=(0, 6))
         self.nadir_spin = ttk.Spinbox(
-            mask_row, from_=10, to=45, textvariable=self.nadir_angle, width=5, justify="center"
+            mask_controls, from_=10, to=45, textvariable=self.nadir_angle, width=5, justify="center"
         )
-        self.nadir_spin.pack(side="left", padx=(12, 0))
-        tk.Label(mask_row, text="nadir °", bg=PAPER, fg=MUTED, font=(FONT, 9)).pack(
+        self.nadir_spin.pack(side="left")
+        tk.Label(mask_controls, text="nadir °", bg=PAPER, fg=MUTED, font=(FONT, 9)).pack(
             side="left", padx=(4, 0)
         )
         self.mask_preview = ttk.Button(
-            mask_row, text="Preview sample mask", command=self.preview_mask_sample
+            mask_controls, text="Preview sample mask", command=self.preview_mask_sample
         )
         self.mask_preview.pack(side="right")
         self.inputs.extend((self.mask_box, self.nadir_spin, self.mask_preview))
@@ -795,14 +827,19 @@ class CaseWorkspace:
             option.pack(side="left", padx=(0, 12))
             self.inputs.append(option)
             self.tips.add(option, hint)
+        backend_row = tk.Frame(fields, bg=PAPER)
+        backend_row.pack(fill="x", pady=(0, 4))
+        tk.Label(backend_row, text="Backend", bg=PAPER, fg=INK, font=(FONT, 10, "bold")).pack(
+            side="left", padx=(0, 8)
+        )
         self.backend_box = ttk.Combobox(
-            export_choices,
+            backend_row,
             textvariable=self.backend,
             values=tuple(BACKENDS),
             state="readonly",
-            width=34,
+            width=30,
         )
-        self.backend_box.pack(side="right")
+        self.backend_box.pack(side="left", fill="x", expand=True)
         self.backend_box.bind("<<ComboboxSelected>>", lambda _: self.choose_backend())
         self.inputs.append(self.backend_box)
         self.tips.add(
@@ -810,18 +847,18 @@ class CaseWorkspace:
             "Use OOOSplat for your first run. Other methods may need separately prepared "
             "local tools and do not support every input type.",
         )
-        tk.Label(export_choices, text="Backend", bg=PAPER, fg=INK, font=(FONT, 10, "bold")).pack(
-            side="right", padx=(0, 6)
-        )
-        tk.Label(
+        backend_note = tk.Label(
             fields,
             textvariable=self.backend_note,
             bg=PAPER,
             fg=MUTED,
             font=(FONT, 9),
             justify="left",
-            wraplength=560,
-        ).pack(anchor="w", pady=(0, 6))
+            anchor="w",
+            wraplength=450,
+        )
+        backend_note.pack(fill="x", pady=(0, 6))
+        wrap_to_width(backend_note)
         also = tk.Frame(fields, bg=PAPER)
         also.pack(fill="x", pady=(0, 6))
         for label, variable in (
@@ -834,11 +871,13 @@ class CaseWorkspace:
             self.tips.add(
                 option, "Compare this optional local method on the same perspective inputs."
             )
-        tk.Label(also, text="Camera height (cm)", bg=PAPER, fg=INK, font=(FONT, 10, "bold")).pack(
-            side="left"
-        )
+        height_row = tk.Frame(fields, bg=PAPER)
+        height_row.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            height_row, text="Camera height (cm)", bg=PAPER, fg=INK, font=(FONT, 10, "bold")
+        ).pack(side="left")
         self.height_spin = ttk.Spinbox(
-            also,
+            height_row,
             from_=150,
             to=180,
             increment=1,
@@ -852,25 +891,22 @@ class CaseWorkspace:
             self.height_spin,
             "Enter the camera's physical height in centimetres for the scale estimate.",
         )
-        tk.Label(
+        method_card = tk.Label(
             fields,
             textvariable=self.method_card,
             bg=PAPER,
             fg=INK,
             font=(FONT, 9),
             justify="left",
-            wraplength=560,
-        ).pack(anchor="w", pady=(0, 6))
+            anchor="w",
+            wraplength=450,
+        )
+        method_card.pack(fill="x", pady=(0, 6))
+        wrap_to_width(method_card)
         self.preview_check = ttk.Checkbutton(
             fields, text="Include offline preview", variable=self.preview
         )
-        self.preview_check.pack(side="left")
-        self.run_button = ttk.Button(
-            fields, text="Run reconstruction", style="Primary.TButton", command=self.run
-        )
-        self.run_button.pack(side="right")
-        self.resume_button = ttk.Button(fields, text="Continue run", command=self.resume)
-        self.resume_button.pack(side="right", padx=(0, 7))
+        self.preview_check.pack(anchor="w")
 
         activity = section(right, "Run activity")
         activity.pack(fill="x", pady=(0, 12))
@@ -883,6 +919,7 @@ class CaseWorkspace:
             anchor="w",
         )
         self.stage.pack(fill="x", padx=20)
+        wrap_to_width(self.stage)
         progress_track = tk.Frame(activity, bg=PAPER)
         progress_track.pack(fill="x", padx=20, pady=(10, 9))
         self.measured_progress = ttk.Progressbar(progress_track, variable=self.percent, maximum=100)
@@ -892,47 +929,48 @@ class CaseWorkspace:
         self.wrapped(activity, self.detail)
         self.wrapped(activity, self.timing)
         controls = tk.Frame(activity, bg=PAPER)
-        controls.pack(anchor="w", padx=20, pady=(0, 8))
+        controls.pack(fill="x", padx=20, pady=(0, 15))
         self.pause_button = ttk.Button(controls, text="Pause", command=self.pause)
-        self.pause_button.pack(side="left", padx=(0, 7))
         self.stop_button = ttk.Button(controls, text="Stop", command=self.stop)
-        self.stop_button.pack(side="left", padx=(0, 7))
         self.history_button = ttk.Button(controls, text="Run history…", command=self.show_history)
-        self.history_button.pack(side="left")
-        self.log_button = ttk.Button(activity, text="Open log folder", command=self.show_log)
-        self.log_button.pack(anchor="w", padx=20, pady=(0, 15))
+        self.log_button = ttk.Button(controls, text="Open log folder", command=self.show_log)
+        self.button_grid(
+            controls, (self.pause_button, self.stop_button, self.history_button, self.log_button)
+        )
 
         results = section(right, "Reconstruction outputs")
         results.pack(fill="x")
         self.wrapped(results, self.result_text)
         actions = tk.Frame(results, bg=PAPER)
-        actions.pack(anchor="w", padx=20, pady=(0, 15))
+        actions.pack(fill="x", padx=20, pady=(0, 15))
         self.preview_button = ttk.Button(
             actions, text="Open offline preview", command=self.show_preview
         )
-        self.preview_button.pack(side="left", padx=(0, 7))
         self.files_button = ttk.Button(actions, text="Open exports", command=self.show_output)
-        self.files_button.pack(side="left")
-        more = tk.Frame(results, bg=PAPER)
-        more.pack(anchor="w", padx=20, pady=(0, 12))
         self.project_button = ttk.Button(
-            more, text="Open project folder", command=self.show_project
+            actions, text="Open project folder", command=self.show_project
         )
-        self.project_button.pack(side="left", padx=(0, 7))
-        self.package_button = ttk.Button(more, text="Package scene…", command=self.package_scene)
-        self.package_button.pack(side="left")
-        self.vive_button = ttk.Button(more, text="Package for Vive…", command=self.package_vive)
-        self.vive_button.pack(side="left", padx=(7, 0))
-        self.godot_button = ttk.Button(more, text="Open Godot viewer", command=self.open_godot)
-        self.godot_button.pack(side="left", padx=(7, 0))
+        self.package_button = ttk.Button(actions, text="Package scene…", command=self.package_scene)
+        self.vive_button = ttk.Button(actions, text="Package for Vive…", command=self.package_vive)
+        self.godot_button = ttk.Button(actions, text="Open Godot viewer", command=self.open_godot)
         self.dropin_button = ttk.Button(
-            more, text="Save Vive folder…", command=self.save_vive_folder
+            actions, text="Save Vive folder…", command=self.save_vive_folder
         )
-        self.dropin_button.pack(side="left", padx=(7, 0))
         self.alignment_button = ttk.Button(
-            results, text="Clip alignment…", command=self.show_alignment
+            actions, text="Clip alignment…", command=self.show_alignment
         )
-        self.alignment_button.pack(anchor="w", padx=20, pady=(0, 12))
+        result_buttons = [
+            self.preview_button,
+            self.files_button,
+            self.project_button,
+            self.package_button,
+            self.vive_button,
+            self.dropin_button,
+            self.alignment_button,
+        ]
+        if sys.platform != "darwin":
+            result_buttons.append(self.godot_button)
+        self.button_grid(actions, tuple(result_buttons))
         for widget, hint in (
             (self.switch_button, "Return to the list of projects."),
             (self.sources_button, "View or change the media copied into this project."),
@@ -973,6 +1011,39 @@ class CaseWorkspace:
             self.tips.add(widget, hint)
 
     @staticmethod
+    def button_grid(frame: tk.Frame, buttons: tuple[ttk.Button, ...]) -> None:
+        """Use one column when two button labels would no longer fit."""
+
+        columns = 0
+
+        def arrange(event: tk.Event) -> None:
+            nonlocal columns
+            available = event.width
+            pairs = zip(buttons[::2], buttons[1::2], strict=False)
+            minimum = max(
+                (a.winfo_reqwidth() + b.winfo_reqwidth() + 8 for a, b in pairs), default=0
+            )
+            requested = 2 if available >= minimum else 1
+            if columns == requested:
+                return
+            columns = requested
+            frame.columnconfigure(0, weight=1)
+            frame.columnconfigure(1, weight=int(columns == 2))
+            for index, button in enumerate(buttons):
+                button.grid(
+                    row=index // columns,
+                    column=index % columns,
+                    sticky="ew",
+                    padx=(0, 8 if columns == 2 and index % 2 == 0 else 0),
+                    pady=(0, 6),
+                )
+
+        # Pack frames need an initial requested height before the first Configure.
+        for index, button in enumerate(buttons):
+            button.grid(row=index, column=0, sticky="ew", pady=(0, 6))
+        frame.bind("<Configure>", arrange, add="+")
+
+    @staticmethod
     def wrapped(parent: tk.Frame, value: tk.StringVar) -> None:
         label = tk.Label(
             parent,
@@ -985,7 +1056,7 @@ class CaseWorkspace:
             pady=5,
         )
         label.pack(fill="x", padx=20, pady=(0, 12))
-        label.bind("<Configure>", lambda event: label.configure(wraplength=max(1, event.width - 4)))
+        wrap_to_width(label, padding=4)
 
     def layout_start(self, view: tk.Frame) -> None:
         tk.Label(view, text="Start", bg=SURFACE, fg=INK, font=(FONT, 22, "bold")).pack(anchor="w")
@@ -1846,6 +1917,66 @@ class CaseWorkspace:
             self.control.request_stop()
             self.activity.set("Stopping")
 
+    def layout_activity_strip(self) -> None:
+        """Place feedback above both views, independent of the scrolling workspace."""
+        strip = tk.Frame(self.root, bg=PAPER)
+        strip.pack(fill="x")
+        ttk.Style(strip).configure(
+            "Pending.Horizontal.TProgressbar", background="#a45b09", troughcolor=EDGE
+        )
+        self.activity_meter = ttk.Progressbar(strip, length=140, maximum=100)
+        self.activity_meter.pack(side="right", padx=(12, 24), pady=8)
+        self.activity_elapsed = tk.Label(
+            strip, text="", bg=PAPER, fg=MUTED, font=(FONT, 10), anchor="e"
+        )
+        self.activity_elapsed.pack(side="right", padx=(6, 0), pady=5)
+        self.activity_phase = tk.Label(
+            strip, text="Ready", bg=PAPER, fg=INK, font=(FONT, 10, "bold"), anchor="w"
+        )
+        self.activity_phase.pack(side="left", fill="x", expand=True, padx=24, pady=5)
+        self.activity_meter.pack_forget()
+
+    def sync_activity_strip(self) -> None:
+        """Use measured engine progress when available; otherwise animate without a percentage."""
+        active = self.busy or self.working
+        mode = "measured" if self.busy and not self.working else "waiting" if active else "idle"
+        if mode != self.activity_strip_mode:
+            self.activity_strip_mode = mode
+            self.activity_meter.stop()
+            if mode == "idle":
+                self.activity_meter.pack_forget()
+            else:
+                self.activity_meter.configure(
+                    mode="indeterminate" if mode == "waiting" else "determinate",
+                    style=(
+                        "Pending.Horizontal.TProgressbar"
+                        if mode == "waiting"
+                        else "Horizontal.TProgressbar"
+                    ),
+                    value=0,
+                )
+                if not self.activity_meter.winfo_manager():
+                    self.activity_meter.pack(
+                        side="right", before=self.activity_elapsed, padx=(12, 24)
+                    )
+                if mode == "waiting":
+                    self.activity_meter.start(45)
+        if not active:
+            self.activity_started = None
+            self.activity_phase.configure(text="Ready", fg=INK)
+            self.activity_elapsed.configure(text="")
+            return
+        now = time.monotonic()
+        if self.activity_started is None:
+            self.activity_started = now
+        phase = self.activity.get() if self.busy else "Checking run checkpoint"
+        if mode == "measured":
+            percent = self.percent.get()
+            phase = f"{phase}  ·  {percent:.1f}%"
+            self.activity_meter.configure(value=percent)
+        self.activity_phase.configure(text=phase, fg=BLUE if mode == "measured" else "#80511a")
+        self.activity_elapsed.configure(text=f"Elapsed: {duration(now - self.activity_started)}")
+
     def show_working(self, working: bool) -> None:
         """Animate only when there is no measured percentage to display."""
         if self.working == working:
@@ -1869,6 +2000,7 @@ class CaseWorkspace:
         self.percent.set(0)
         self.tracker = None
         self.timing.set("")
+        self.sync_activity_strip()
         self.refresh_controls()
 
         # The thread must not outlive its references to this window: if a Tk variable is
@@ -2011,8 +2143,11 @@ class CaseWorkspace:
                 self.show_working(True)
             else:
                 self.finish(kind, value)
+                if self.closing:
+                    return
         if self.busy and self.control is not None and self.log is not None:
             self.show_progress(self.log)
+        self.sync_activity_strip()
         self.monitor_state.update(folder=self.project or Path.home(), busy=self.busy)
         self.refresh_controls()
         self.root.after(250, self.poll)
@@ -2024,12 +2159,12 @@ class CaseWorkspace:
             progress = None
         if progress is None:
             return
-        self.show_working(False)
         if self.tracker is None:
             self.tracker = EtaTracker(history=load_history(timing_history_path(), self.history_key))
         estimate = self.tracker.update(progress, time.monotonic())
         paused = self.control is not None and self.control.pause.is_set()
         if not paused and not (self.control and self.control.stop.is_set()):
+            self.show_working(False)
             self.percent.set(progress.percent)
             self.activity.set(progress.label)
         stage_line, total_line = estimate.lines()
@@ -2106,6 +2241,7 @@ class CaseWorkspace:
     def finish(self, kind: str, value: object) -> None:
         self.busy = False
         self.show_working(False)
+        self.sync_activity_strip()
         self.control = None
         self.refresh_resumable()
         if self.closing:
@@ -2754,7 +2890,10 @@ def watch_resources(
 
 
 def build_label(script: Path, *, installed: bool) -> str:
-    """Visible build id: the installed folder's previewNN, or 'development'."""
+    """Use the package build number; keep Windows preview folders compatible."""
+    bundled = bundle_build(script)
+    if bundled is not None:
+        return bundled
     if not installed:
         return "development"
     folder = script.resolve().parents[2].name

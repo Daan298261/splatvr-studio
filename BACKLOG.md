@@ -51,3 +51,6 @@ MVP release requires AT-01–12, AT-14, AT-17 and AT-19. AT-13 is a stretch goal
   manifests readable, originals immutable and media out of scene archives.
 - MASK-02: one bounded video-frame/photo overlay; test high-resolution ERP and offline model
   availability independently from end-to-end reconstruction.
+
+- UX-05: keep build identity, current phase and start/continue visible while
+  the two workspace columns scroll. Verify on packaged builds before release.
