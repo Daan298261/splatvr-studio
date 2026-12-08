@@ -9,6 +9,21 @@ The Windows development UI uses the same local video importer, pinned OOOSplat e
 5. **Run activity** shows the current step in English, its elapsed time and ETA, overall progress, elapsed time, total ETA and estimated finish time, the latest engine message, and completed step durations. ETAs read **Calculating…** until there is enough evidence; without timing history the total is shown as a range. **Pause** stops after the next saved checkpoint ("Pausing after safe checkpoint"), **Stop** stops now and keeps checkpoints, **Resume** continues the newest paused, stopped, failed or interrupted run, and **Run history…** lists every attempt and can move a run's intermediate cache to the project's `delete this` folder. Closing the window during a run asks to stop first.
 6. Use **Open exports** for the selected files and **Open offline preview** for the self-contained Gaussian HTML if included. **Clip alignment** shows each source name, registered and sampled views, and the number of points tracked across clips. A clip with zero registered views is marked **Unaligned** and contributes no geometry. Use **Open project folder** to reach past runs and their `result.json` after reopening a project.
 
+## Reconstruction step times
+
+A new OOOSplat run explains the steps before the engine emits its first message:
+source verification (checksums), engine verification, working copies and metadata,
+engine preparation, and process start. Checking or staging multiple large files on
+an external drive can take longer than starting the executable itself. The native
+pipeline then reports progress for extraction, matching, camera reconstruction,
+training and export. The final output collector has a separate status.
+
+The timing list shows elapsed or measured time and an estimate only when the app
+has a comparable successful run for that same project and options, or enough
+live progress for the current phase. A fresh project says **not measured yet**.
+Resumed runs do not train fresh-run estimates. Neither sources nor output formats
+are changed by timing feedback.
+
 ## Help, source storage and mask preview
 
 Open **Help** or press **F1** for the offline guide. Hover over a control (or focus it

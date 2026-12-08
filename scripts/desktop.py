@@ -69,6 +69,12 @@ from splatvr_studio.room_scale import parse_capture_height_cm
 from splatvr_studio.run_queue import ordered_methods, run_queue
 from splatvr_studio.scene_package import export_package
 from splatvr_studio.sources import import_collection, revise_sources, scan_folder, source_inventory
+from splatvr_studio.stage_timing import (
+    StageTimings,
+    profile_path,
+    read_measurements,
+    save_measurements,
+)
 from splatvr_studio.steamvr_dropin import write_dropin_from_result
 from splatvr_studio.vive_package import export_vive_package, stage_vive_scene
 from splatvr_studio.workspace import RunSummary, last_run, recent, remember
@@ -390,6 +396,8 @@ class CaseWorkspace:
         self.result_text = tk.StringVar(value="Artifacts appear after a successful run.")
         self.timing = tk.StringVar(value="")
         self.tracker: EtaTracker | None = None
+        self.step_timings: StageTimings | None = None
+        self.engine_phase = False
         self.history_key = ""
         self.percent = tk.DoubleVar(value=0)
         self.project: Path | None = None
@@ -1676,7 +1684,7 @@ class CaseWorkspace:
             mask_settings = self.mask_settings_for_ui()
             self.launch(
                 "Preparing reconstruction",
-                BACKEND_REGISTRY[key].note or "Starting the local engine.",
+                BACKEND_REGISTRY[key].note or "Checking the project before launching the engine.",
                 lambda control: self._run_method(
                     key,
                     project,
@@ -1711,7 +1719,42 @@ class CaseWorkspace:
         frames: Path | None = None,
     ) -> Path:
         learned = key.startswith("lingbot")
-        return run_backend(
+        measured = key == DEFAULT_BACKEND
+        collector = StageTimings(output=outputs)
+        profile = (
+            profile_path(
+                project,
+                (
+                    self.build,
+                    key,
+                    fps,
+                    quality,
+                    projection,
+                    outputs,
+                    preview,
+                    auto_budget,
+                    mask_settings,
+                ),
+            )
+            if measured
+            else None
+        )
+        if measured:
+            self.events.put(
+                ("stage-plan", StageTimings(previous=read_measurements(profile), output=outputs))
+            )
+
+        def phase(name: str, message: str) -> None:
+            now = time.monotonic()
+            collector.begin(name, now)
+            self.events.put(("stage-phase", (name, message, now)))
+
+        def native_timings(times: dict[str, float]) -> None:
+            # The worker does not see native subphases; only the supervisor can time launch.
+            collector.observed.pop("start_engine", None)
+            collector.observed.update(times)
+
+        result = run_backend(
             key,
             BackendRequest(
                 project,
@@ -1723,11 +1766,19 @@ class CaseWorkspace:
                 preview=preview,
                 control=control,
                 on_log=lambda path: self.events.put(("log", path)),
+                on_phase=phase if measured else None,
+                on_native_timings=native_timings if measured else None,
                 auto_budget=True if learned else auto_budget,
                 mask_settings=None if learned else mask_settings,
                 prepared_frames=frames if learned else None,
             ),
         )
+        if measured:
+            collector.finish(time.monotonic())
+            with contextlib.suppress(OSError):
+                save_measurements(profile, collector.observed)
+            self.events.put(("stage-completed", dict(collector.observed)))
+        return result
 
     def refresh_method_card(self) -> None:
         if not hasattr(self, "method_card"):
@@ -1870,6 +1921,25 @@ class CaseWorkspace:
             worker,
         )
 
+    def _resume_with_timings(self, project: Path, upstream: Path, control: RunControl) -> Path:
+        self.events.put(("stage-plan", StageTimings(resumed=True)))
+        return run_backend(
+            DEFAULT_BACKEND,
+            BackendRequest(
+                project,
+                upstream,
+                0.0,
+                "fast",
+                resume=True,
+                on_log=lambda path: self.events.put(("log", path)),
+                on_phase=lambda code, message: self.events.put(
+                    ("stage-phase", (code, message, time.monotonic()))
+                ),
+                on_native_timings=lambda times: self.events.put(("stage-observed", times)),
+                control=control,
+            ),
+        )
+
     def resume(self) -> None:
         project, upstream = self.project, self.engine_root
         if self.busy or project is None or upstream is None or not self.resumable:
@@ -1877,18 +1947,7 @@ class CaseWorkspace:
         self.launch(
             "Resuming reconstruction",
             "Validating saved checkpoints before continuing.",
-            lambda control: run_backend(
-                DEFAULT_BACKEND,
-                BackendRequest(
-                    project,
-                    upstream,
-                    0.0,
-                    "fast",
-                    resume=True,
-                    on_log=lambda path: self.events.put(("log", path)),
-                    control=control,
-                ),
-            ),
+            lambda control: self._resume_with_timings(project, upstream, control),
         )
 
     def launch(
@@ -2007,6 +2066,8 @@ class CaseWorkspace:
         self.stage.configure(fg=BLUE)
         self.percent.set(0)
         self.tracker = None
+        self.step_timings = None
+        self.engine_phase = False
         self.timing.set("")
         self.sync_activity_strip()
         self.refresh_controls()
@@ -2142,23 +2203,58 @@ class CaseWorkspace:
                 self.log = value
             elif kind == "continue":
                 self.on_continue(value)
+            elif kind == "stage-plan":
+                self.step_timings = cast(StageTimings, value)
+                self.engine_phase = False
+            elif kind == "stage-phase":
+                name, message, started = cast(tuple[str, str, float], value)
+                self.engine_phase = name == "start_engine"
+                if self.step_timings is not None:
+                    self.step_timings.begin(name, started)
+                self.show_working(True)
+                control = self.control
+                if control is None or (not control.pause.is_set() and not control.stop.is_set()):
+                    self.activity.set(message)
+                    self.detail.set(message)
+            elif kind in {"stage-observed", "stage-completed"}:
+                if self.step_timings is not None:
+                    if kind == "stage-completed":
+                        self.step_timings.finish(time.monotonic())
+                    self.step_timings.observed.update(cast(dict[str, float], value))
+                    self.refresh_step_timings()
             elif kind == "resources":
                 self.show_resources(cast(Snapshot, value))
             elif kind == "published":
                 self.apply_result(value, final=False)
                 self.log = None
                 self.tracker = None
+                self.step_timings = None
+                self.engine_phase = False
                 self.show_working(True)
             else:
                 self.finish(kind, value)
                 if self.closing:
                     return
-        if self.busy and self.control is not None and self.log is not None:
+        if (
+            self.busy
+            and self.control is not None
+            and self.log is not None
+            and (self.step_timings is None or self.engine_phase)
+        ):
             self.show_progress(self.log)
+        elif self.busy and self.step_timings is not None:
+            self.refresh_step_timings()
         self.sync_activity_strip()
         self.monitor_state.update(folder=self.project or Path.home(), busy=self.busy)
         self.refresh_controls()
         self.root.after(250, self.poll)
+
+    def refresh_step_timings(self, live_remaining: float | None = None) -> None:
+        if self.step_timings is None:
+            return
+        text = self.step_timings.lines(time.monotonic(), live_remaining=live_remaining)
+        if self.timing.get() != text:
+            self.timing.set(text)
 
     def show_progress(self, log: Path) -> None:
         try:
@@ -2168,7 +2264,12 @@ class CaseWorkspace:
         if progress is None:
             return
         if self.tracker is None:
-            self.tracker = EtaTracker(history=load_history(timing_history_path(), self.history_key))
+            history = (
+                self.step_timings.previous
+                if self.step_timings is not None
+                else load_history(timing_history_path(), self.history_key)
+            )
+            self.tracker = EtaTracker(history=history)
         estimate = self.tracker.update(progress, time.monotonic())
         paused = self.control is not None and self.control.pause.is_set()
         if not paused and not (self.control and self.control.stop.is_set()):
@@ -2190,6 +2291,15 @@ class CaseWorkspace:
                 else ""
             )
         )
+        if self.step_timings is not None:
+            self.step_timings.begin(progress.stage, time.monotonic())
+            self.refresh_step_timings(
+                estimate.stage_remaining_s
+                if progress.counter
+                and progress.label in {STAGES.get(progress.stage), "Gaussian training"}
+                else None
+            )
+            return
         done = " · ".join(
             f"{STAGES.get(name, name)} {duration(seconds)}"
             for name, seconds in estimate.completed.items()
@@ -2248,6 +2358,12 @@ class CaseWorkspace:
 
     def finish(self, kind: str, value: object) -> None:
         self.busy = False
+        if self.step_timings is not None and self.step_timings.current:
+            if kind in {"result", "queue-done"}:
+                self.step_timings.finish(time.monotonic())
+            else:
+                self.step_timings.interrupt(time.monotonic())
+            self.refresh_step_timings()
         self.show_working(False)
         self.sync_activity_strip()
         self.control = None

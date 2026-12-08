@@ -225,6 +225,7 @@ def engine_root(upstream: Path) -> Path:
         return local_path(macos_engine_directory(upstream, platform.machine()))
     return local_path(upstream / "engines")
 
+
 def engine_tools(upstream: Path) -> dict[str, Path]:
     engines = engine_root(upstream)
     tools = {
@@ -407,6 +408,27 @@ class ExternalTrainer:
     train: TrainSplats
 
 
+def _native_stage_timings(report: SupervisionReport, *, resumed: bool = False) -> dict[str, float]:
+    """Use observed log boundaries; skip ties and partial first/last stages."""
+    ordered = sorted(report.stages.items(), key=lambda row: row[1])
+    timings: dict[str, float] = {}
+    if ordered and 0 < ordered[0][1] <= report.elapsed_s:
+        timings["start_engine"] = ordered[0][1]
+    for i, (name, start) in enumerate(ordered):
+        previous = ordered[i - 1][1] if i else None
+        if (previous is not None and start <= previous) or (i == 0 and resumed):
+            continue
+        if i + 1 < len(ordered):
+            end = ordered[i + 1][1]
+        elif report.outcome == "completed":
+            end = report.elapsed_s
+        else:
+            continue  # Finished early at sparse validation, not a native stage boundary.
+        if math.isfinite(end) and 0 <= start < end <= report.elapsed_s:
+            timings[name] = end - start
+    return timings
+
+
 def reconstruct(
     project: Path,
     upstream: Path,
@@ -425,9 +447,17 @@ def reconstruct(
     max_total_frames: int | None = None,
     mask_settings: MaskSettings | None = None,
     trainer: ExternalTrainer | None = None,
+    on_phase: Callable[[str, str], None] | None = None,
+    on_native_timings: Callable[[dict[str, float]], None] | None = None,
 ) -> Path:
+    def phase(stage: str, message: str) -> None:
+        if on_phase is not None:
+            on_phase(stage, message)
+
+    phase("verify_sources", "Reading and verifying the imported source files")
     project, upstream = local_path(project), local_path(upstream)
     sources = project_sources(project)
+    phase("verify_engine", "Verifying the local engine files")
     engines = engine_root(upstream)
     tools = engine_tools(upstream)
     cli, colmap, ffprobe = tools["ooosplatCli"], tools["colmap"], tools["ffprobe"]
@@ -437,6 +467,7 @@ def reconstruct(
     source_rows = [[source.name, digest] for source, digest in sources]
     resumed_from = None
     if resume:
+        phase("check_checkpoint", "Checking the saved run and engine compatibility")
         check = _continue_check(project, source_rows, binaries, cli)
         if check is None:
             raise ValueError("This project has no stopped, paused or failed run to resume.")
@@ -543,10 +574,12 @@ def reconstruct(
     supervision: SupervisionReport | None = None
     budget_plan: FrameBudgetPlan | None = None
     try:
+        phase("stage_sources", "Preparing local source files and checking media for the engine")
         native.mkdir(parents=True, exist_ok=True)
         staged_sources, clip_specs, photo_count = stage_sources_with_specs(
             sources, work, ffprobe, projection, project=project
         )
+        phase("prepare_engine", "Preparing the frame plan and checking engine startup")
         scratch = work / "tmp"
         scratch.mkdir(exist_ok=True)
         native_env = {**os.environ, "TMP": str(scratch), "TEMP": str(scratch)}
@@ -662,6 +695,7 @@ def reconstruct(
                 command.extend(["--brush-alpha-mode", "masked"])
         # Point cloud only: stop once validated COLMAP geometry exists; skip Gaussian training.
         sparse_only = outputs == "cloud" or trainer is not None
+        phase("start_engine", "Launching the local engine and waiting for its first progress")
         supervision = run_native(
             command,
             native,
@@ -679,6 +713,7 @@ def reconstruct(
             result = read_native_result(log, native)
         external_scene = None
         if trainer is not None:
+            phase("train_external", f"Training Gaussian splats with {trainer.key}")
             external_scene, count = trainer.train(
                 trainer.executable,
                 result.run,
@@ -690,6 +725,7 @@ def reconstruct(
                 idle_limit_s=idle_limit_s,
             )
             result = replace(result, splats=count)
+        phase("publish_outputs", "Collecting and validating the requested output files")
         with TemporaryDirectory(prefix=".publish-", dir=job) as workspace:
             staged = Path(workspace) / "output"
             collector = Path(__file__).with_name("collect-poc-exports.py")
@@ -845,6 +881,8 @@ def reconstruct(
         finish("interrupted")
         raise
     finish("completed", result=f"runs/{job.name}/result/result.json")
+    if on_native_timings is not None and supervision is not None:
+        on_native_timings(_native_stage_timings(supervision, resumed=resume))
     if supervision is not None and not resume and trainer is None:
         with contextlib.suppress(OSError):
             record_history(
@@ -888,6 +926,8 @@ class BackendRequest:
     max_total_frames: int | None = None
     mask_settings: MaskSettings | None = None
     prepared_frames: Path | None = None
+    on_phase: Callable[[str, str], None] | None = None
+    on_native_timings: Callable[[dict[str, float]], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -917,6 +957,8 @@ def _run_colmap(request: BackendRequest, trainer: ExternalTrainer | None = None)
         max_total_frames=request.max_total_frames,
         mask_settings=request.mask_settings,
         trainer=trainer,
+        on_phase=request.on_phase,
+        on_native_timings=request.on_native_timings,
     )
 
 
@@ -944,10 +986,18 @@ def _run_lingbot(request: BackendRequest, *, v2: bool = False) -> Path:
         raise ValueError(
             "Custom frame-budget and enhancement settings are not supported with LingBot-Map."
         )
+    if request.on_phase is not None:
+        request.on_phase("verify_sources", "Reading and verifying the imported source files")
+    sources = project_sources(request.project)
+    if request.on_phase is not None:
+        request.on_phase("verify_engine", "Locating the local engine files")
+    tools = engine_tools(request.upstream)
+    if request.on_phase is not None:
+        request.on_phase("prepare_engine", "Checking the LingBot-Map model and local runtime")
     return lingbot.run(
         request.project,
-        project_sources(request.project),
-        engine_tools(request.upstream),
+        sources,
+        tools,
         request.fps,
         request.quality,
         projection=request.projection,

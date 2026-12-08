@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import importlib
 import threading
+import time
 from pathlib import Path
 
 import pytest
+
+from splatvr_studio.stage_timing import StageTimings
 
 
 def test_visible_activity_and_elapsed_from_open_through_processing(
@@ -34,13 +37,13 @@ def test_visible_activity_and_elapsed_from_open_through_processing(
     try:
         app = desktop.CaseWorkspace(root, upstream="")
         root.update_idletasks()
-        assert app.activity_phase.winfo_ismapped()
+        assert app.activity_phase.winfo_manager() == "pack"
         assert not app.activity_meter.winfo_manager()
         monkeypatch.setattr(app, "read_project", read_project)
         app.open_project(tmp_path)
         assert entered.wait(1)
         root.update_idletasks()
-        assert app.activity_meter.winfo_ismapped()
+        assert app.activity_meter.winfo_manager() == "pack"
         assert str(app.activity_meter.cget("mode")) == "indeterminate"
         assert app.activity_phase.cget("text") == "Opening project"
         assert app.activity_started is not None
@@ -69,6 +72,15 @@ def test_visible_activity_and_elapsed_from_open_through_processing(
         assert float(app.activity_meter.cget("value")) == 37
         assert "37.0%" in app.activity_phase.cget("text")
         assert app.activity_started == started
+        t = time.monotonic()
+        app.events.put(("stage-plan", StageTimings({"stage_sources": 23})))
+        app.events.put(("stage-phase", ("verify_sources", "Checking source checksums", t - 8)))
+        app.events.put(("stage-phase", ("stage_sources", "Copying media to scratch", t - 3)))
+        app.poll()
+        assert "Copying media to scratch" in app.activity_phase.cget("text")
+        assert "Verify source files: 5s measured" in app.timing.get()
+        assert "Prepare source media: 3s elapsed" in app.timing.get()
+        assert "~20s remaining" in app.timing.get()
         app.finish("queue-done", 1)
         assert app.activity_phase.cget("text") == "Ready"
         assert app.activity_elapsed.cget("text") == ""
