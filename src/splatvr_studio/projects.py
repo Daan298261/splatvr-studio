@@ -9,22 +9,28 @@ from tempfile import TemporaryDirectory
 
 from .local_files import local_path
 from .media import probe_video
-from .sources import MAX_SETS
+from .sources import MAX_SETS, import_sources, is_video
 
 
-def import_video(source: Path, project: Path, *, executable: str | None = None) -> Path:
-    return import_videos([source], project, executable=executable)
+def import_video(
+    source: Path, project: Path, *, executable: str | None = None, copy_sources: bool = True
+) -> Path:
+    return import_videos([source], project, executable=executable, copy_sources=copy_sources)
 
 
-def import_videos(sources: list[Path], project: Path, *, executable: str | None = None) -> Path:
+def import_videos(
+    sources: list[Path], project: Path, *, executable: str | None = None, copy_sources: bool = True
+) -> Path:
     if not sources or len(sources) > MAX_SETS:
         raise ValueError(f"Select 1 to {MAX_SETS} clips of the same scene.")
     files = [local_path(source) for source in sources]
     if len(set(files)) != len(files):
         raise ValueError("Select each clip only once.")
     project = local_path(project)
-    if any(file.suffix.lower() not in {".mp4", ".mov"} or not file.is_file() for file in files):
+    if any(not is_video(file) or not file.is_file() for file in files):
         raise ValueError("Choose an existing local file with an MP4 or MOV extension.")
+    if not copy_sources:
+        return import_sources(files, project, executable=executable, copy_sources=False)
     if project.exists():
         raise FileExistsError(f"Choose a new project directory. Already exists: {project}")
     if not project.parent.is_dir():

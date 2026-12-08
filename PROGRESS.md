@@ -170,3 +170,12 @@ Intel and Apple Silicon track the same code revision above the Windows main base
 One path resolver drives both the desktop runner and Finder builder. Native
 engine preparation stays architecture-specific; Intel's CLI build excludes
 upstream Tauri's arm64-only bundle assets without modifying the arm64 build.
+## Desktop help and 8K mask preview
+
+The desktop now offers a local Help window (F1), hover/focus hints and activity
+feedback that does not fabricate a percentage. Copying is still the default;
+reference mode stores checksummed same-volume links and validates originals on use.
+AppleDouble resource forks are ignored as media. Tested the mask sample from real
+7680×3840 ERP input: one 1280×640 overlay, originals unchanged. Missing neural
+runtime/weights give a clear message without downloads. This is sample-preview
+proof, not an 8K end-to-end reconstruction or a native macOS headset acceptance.

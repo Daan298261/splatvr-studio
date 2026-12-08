@@ -16,6 +16,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from .local_files import local_path
@@ -30,6 +31,7 @@ from .ply import PlyInfo, validate_ply
 from .preview_camera import lingbot_camera_centers
 from .resources import free_vram_mib, vram_preflight_warning
 from .sharpness import keep_sharpest
+from .sources import image_set_members, is_referenced_image_set, project_uses_references, sha256
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -92,7 +94,6 @@ BATCH_CACHE_SIZE = "2GiB"
 MIN_RECOMMENDED_VRAM_MIB = 6144
 # Bounded streaming cache that stayed within the 16 GB card in LING-01.
 MAX_FRAMES = 400
-IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png")
 COORDINATES = "lingbot-map-prediction"
 NOT_INSTALLED = (
     "LingBot-Map is not installed. Choose it again to download it once (about 9 GB:"
@@ -403,9 +404,14 @@ def stage_frames(
 ) -> list[str]:
     frames.mkdir(parents=True)
     if source.is_dir():
-        images = sorted(path for path in source.iterdir() if path.suffix.lower() in IMAGE_SUFFIXES)
-        for index, image in enumerate(images, 1):
-            shutil.copyfile(image, frames / f"{index:06d}{image.suffix.lower()}")
+        linked = is_referenced_image_set(source)
+        images = sorted(image_set_members(source))
+        for index, (_, image, digest) in enumerate(images, 1):
+            target = frames / f"{index:06d}{image.suffix.lower()}"
+            shutil.copyfile(image, target)
+            if linked and sha256(target) != digest:
+                target.unlink()
+                raise ValueError(f"Linked photo changed while staging: {image.name}")
     else:
         step(frame_command(ffmpeg, source, frames, fps))
     names = sorted(path.name for path in frames.iterdir())
@@ -428,6 +434,7 @@ def stage_sources_frames(
     ffprobe: Path | None = None,
     quality: str = "balanced",
     max_total_frames: int | None = None,
+    project: Path | None = None,
 ) -> tuple[list[str], list[dict[str, object]]]:
     """Stage frames for one or more videos/photo sets within LingBot-Map's MAX_FRAMES cap.
 
@@ -436,6 +443,32 @@ def stage_sources_frames(
     and prefix frame filenames with ``c{clip_index:03d}_{frame_index:06d}.{ext}`` so
     downstream minimap builders can render color-coded per-clip trajectories.
     """
+    if project is not None and any(
+        not src.is_dir() and not src.is_relative_to(project) for src, _ in sources
+    ):
+        frames.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".linked-videos-", dir=frames.parent) as temp:
+            checked = []
+            for index, (src, digest) in enumerate(sources):
+                if src.is_dir() or src.is_relative_to(project):
+                    checked.append((src, digest))
+                    continue
+                target = Path(temp) / str(index) / src.name
+                target.parent.mkdir()
+                shutil.copyfile(local_path(src), target)
+                if sha256(target) != digest:
+                    raise ValueError(f"Linked original changed while staging: {src.name}")
+                checked.append((target, digest))
+            return stage_sources_frames(
+                checked,
+                frames,
+                fps,
+                ffmpeg,
+                step,
+                ffprobe=ffprobe,
+                quality=quality,
+                max_total_frames=max_total_frames,
+            )
     if len(sources) == 1:
         source = local_path(sources[0][0])
         names = stage_frames(source, frames, fps, ffmpeg, step)
@@ -456,15 +489,15 @@ def stage_sources_frames(
     )
     resolved_sources = [local_path(src) for src, _ in sources]
     photo_sets: dict[int, list[Path]] = {}
+    linked_photo_hashes: dict[Path, str] = {}
     video_specs: list[ClipSpec] = []
     probe_exe = str(ffprobe) if ffprobe is not None and ffprobe.is_file() else None
     for idx, src in enumerate(resolved_sources):
         if src.is_dir():
-            photo_sets[idx] = sorted(
-                path
-                for path in src.iterdir()
-                if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES
-            )
+            members = sorted(image_set_members(src))
+            photo_sets[idx] = [path for _, path, _ in members]
+            if is_referenced_image_set(src):
+                linked_photo_hashes.update((path, digest) for _, path, digest in members)
         else:
             duration_s, src_fps = 10.0, 30.0
             try:
@@ -508,7 +541,12 @@ def stage_sources_frames(
                 selected = photo_sets.get(idx, [])
                 for frame_idx, image in enumerate(selected, 1):
                     out_name = f"c{idx:03d}_{frame_idx:06d}{image.suffix.lower()}"
-                    shutil.copyfile(image, frames / out_name)
+                    output = frames / out_name
+                    shutil.copyfile(image, output)
+                    digest = linked_photo_hashes.get(image)
+                    if digest is not None and sha256(output) != digest:
+                        output.unlink()
+                        raise ValueError(f"Linked photo changed while staging: {image.name}")
                     staged_names.append(out_name)
             else:
                 clip_dir = staging_root / f"c{idx:03d}"
@@ -707,6 +745,7 @@ def run(
             step,
             ffprobe=tools.get("ffprobe"),
             quality=quality,
+            project=project if project_uses_references(project) else None,
         )
     note(15, "Reconstructing", f"LingBot-Map is estimating {len(names)} camera poses")
     step(infer_command(inst, scripts / infer_script, package, work / "frames", dataset))

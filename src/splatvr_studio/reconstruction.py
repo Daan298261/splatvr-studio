@@ -71,12 +71,18 @@ def project_source(project: Path) -> tuple[Path, str]:
 def project_sources(project: Path) -> list[tuple[Path, str]]:
     project = local_path(project)
     manifest = json.loads(local_path(project / "project.json").read_text("utf-8"))
-    if not isinstance(manifest, dict) or manifest.get("schemaVersion") not in (1, 2, 3):
-        raise ValueError("Choose an imported SplatVR project with manifest version 1, 2 or 3.")
+    if not isinstance(manifest, dict) or manifest.get("schemaVersion") not in (1, 2, 3, 4):
+        raise ValueError("Choose an imported SplatVR project with manifest version 1, 2, 3 or 4.")
     if manifest["schemaVersion"] == 1:
         return [_project_source(project, manifest.get("source"), ("source",))]
-    if manifest["schemaVersion"] == 3:
-        return _mixed_sources(project, manifest.get("sources"))
+    if manifest["schemaVersion"] in (3, 4):
+        if manifest["schemaVersion"] == 4 and "sources" not in manifest:
+            raise ValueError(
+                "Choose an imported SplatVR project with a version 1 to 4 source list."
+            )
+        return _mixed_sources(
+            project, manifest.get("sources"), allow_references=manifest["schemaVersion"] == 4
+        )
     entries = manifest.get("sources")
     from .sources import MAX_SETS
 
@@ -91,16 +97,20 @@ def project_sources(project: Path) -> list[tuple[Path, str]]:
     return sources
 
 
-def _mixed_sources(project: Path, entries: object) -> list[tuple[Path, str]]:
-    """Schema 3: videos and image sets (folders); image sets are returned as directories."""
+def _mixed_sources(
+    project: Path, entries: object, *, allow_references: bool = False
+) -> list[tuple[Path, str]]:
+    """Schema 3/4: videos and image sets (folders); image sets are returned as directories."""
     from .sources import MAX_SETS, verify_image_set
 
     if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_SETS:
         raise ValueError(f"A project must contain 1 to {MAX_SETS} sources.")
     sources = [
-        verify_image_set(project, entry, index)
+        verify_image_set(project, entry, index, allow_references=allow_references)
         if isinstance(entry, dict) and entry.get("type") == "images"
-        else _project_source(project, entry, ("source", f"{index:04d}"))
+        else _project_source(
+            project, entry, ("source", f"{index:04d}"), allow_references=allow_references
+        )
         for index, entry in enumerate(entries, 1)
     ]
     if len({digest for _, digest in sources}) != len(sources):
@@ -112,7 +122,9 @@ def project_has_images(project: Path) -> bool:
     return any(path.is_dir() for path, _ in project_sources(project))
 
 
-def _project_source(project: Path, entry: object, prefix: tuple[str, ...]) -> tuple[Path, str]:
+def _project_source(
+    project: Path, entry: object, prefix: tuple[str, ...], *, allow_references: bool = False
+) -> tuple[Path, str]:
     if not isinstance(entry, dict) or entry.get("type") != "video":
         raise ValueError("Reconstruction requires an imported local video.")
     name = entry.get("relativePath")
@@ -128,10 +140,25 @@ def _project_source(project: Path, entry: object, prefix: tuple[str, ...]) -> tu
         or "\\" in name
     ):
         raise ValueError("Expected a relative video path inside the project source directory.")
-    source = local_path(project.joinpath(*parts))
-    if source.suffix.lower() not in {".mp4", ".mov"} or not source.is_file():
+    referenced = allow_references and entry.get("storage") == "reference"
+    if referenced:
+        from .sources import linked_media_path
+
+        source = linked_media_path(project, entry.get("referencePath"))
+        if source.name != parts[-1]:
+            raise ValueError("Linked original filename differs from the project manifest.")
+    else:
+        source = local_path(project.joinpath(*parts))
+    from .sources import is_video
+
+    if not is_video(source) or not source.is_file():
         raise ValueError("The imported MP4/MOV source is missing.")
-    digest = file_sha256(source)
+    if referenced:
+        from .sources import sha256
+
+        digest = sha256(source)
+    else:
+        digest = file_sha256(source)
     if entry.get("sha256") != digest:
         raise ValueError("Source checksum differs from the project. Import the current file again.")
     return source, digest

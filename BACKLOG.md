@@ -52,3 +52,9 @@ MVP release requires AT-01–12, AT-14, AT-17 and AT-19. AT-13 is a stretch goal
 - MAC-INTEL-01 (in development): build and run x86_64 CPU COLMAP + Radeon Metal
   OOOBrush; check package health, Finder launch, genuine perspective and moving
   ERP clips, offline preview and Windows VR exports. No headset parity claim.
+- DOC-02 / UX-04: offline F1 help, control hints and measured/indeterminate activity feedback.
+  Verify the operator flow on each released platform.
+- SRC-02: opt-in same-volume source references and AppleDouble filtering. Keep legacy copied
+  manifests readable, originals immutable and media out of scene archives.
+- MASK-02: one bounded video-frame/photo overlay; test high-resolution ERP and offline model
+  availability independently from end-to-end reconstruction.

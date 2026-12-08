@@ -30,7 +30,7 @@ from reconstruct import (
     supported_backends,
 )
 
-from splatvr_studio import dnd, lingbot, lingbot_v2
+from splatvr_studio import dnd, lingbot, lingbot_v2, masking
 from splatvr_studio.checkpoints import RESUMABLE, attempts, set_aside_work
 from splatvr_studio.frame_budget import ClipSpec, allocate_frame_budget, parse_frame_rate
 from splatvr_studio.godot_viewer import launch as launch_godot
@@ -42,7 +42,6 @@ from splatvr_studio.masking import (
     MaskMode,
     MaskSettings,
     parse_mask_settings,
-    preview_overlay,
 )
 from splatvr_studio.method_card import describe as describe_methods
 from splatvr_studio.native_process import NativeHung, NativeStopped, RunControl, run_supervised
@@ -147,6 +146,152 @@ def progress_tail(log: Path) -> tuple[float, str] | None:
     return min(float(percent), 99.9), STAGES.get(stage, "Processing")
 
 
+HELP_SECTIONS = (
+    (
+        "What SplatVR Studio does",
+        "Turn overlapping photos or video of a real place into a local 3D scene. "
+        "Gaussian splats render the appearance from new viewpoints. An RGB point cloud "
+        "is a separate set of coloured 3D points for inspecting geometry. Neither is "
+        "a walkthrough mesh or a survey-grade measurement. Reconstruction and the "
+        "generated HTML preview run offline.",
+    ),
+    (
+        "1. Record a scene with overlap",
+        "Walk slowly while moving the camera through a static, textured scene. Keep "
+        "the same surfaces in several views and avoid blur, moving people, large "
+        "reflections and featureless walls. Rotating in place gives too little "
+        "viewpoint change to estimate depth. Start with a short clip.",
+    ),
+    (
+        "2. Create and import a project",
+        "Choose New project from sources. Browse for MP4/MOV videos or JPEG/PNG "
+        "photos, or add a folder. Use a new folder on a local disk with plenty of "
+        "free space. Copy sources = Yes stores copies in the project. No uses the "
+        "local originals where they are, saving disk space but making the project "
+        "dependent on those files. If originals are moved or edited, restore the "
+        "original files or re-add the sources before running again. Open existing "
+        "project lets you return later.",
+    ),
+    (
+        "3. Choose settings and run",
+        "Pick Perspective for regular footage or photos. Use 360° (stitched ERP) "
+        "for compatible, stitched monoscopic 2:1 MP4 footage, not raw dual-fisheye. "
+        "Use Quick for a first check. Higher quality or sampling can take more "
+        "time and memory and does not fix bad footage. Keep OOOSplat for your "
+        "first run. Select at least one output, then Run reconstruction.",
+    ),
+    (
+        "Optional: preview a mask",
+        "Preview sample mask opens a local image showing which pixels will be ignored. "
+        "For stitched 360° footage, choose 360° Filmer (nadir cone) to mask the area "
+        "directly below the camera without an AI model. The AI and moving-people choices "
+        "need the optional local model runtime; it is not included in the Intel Mac preview.",
+    ),
+    (
+        "4. Review the result",
+        "For a browser preview, select Gaussian splats and Include offline "
+        "preview before running. Open offline preview opens the standalone HTML: "
+        "drag to orbit, scroll to zoom, and press R to reset. Open exports shows "
+        "the files. Check registered versus sampled views. If coverage is low, "
+        "check Clip alignment and try new footage with steadier motion and overlap.",
+    ),
+    (
+        "If a run stops or takes a while",
+        "Run activity shows the current step. Time estimates can change. Pause "
+        "waits for a checkpoint when supported; Stop requests a stop and keeps "
+        "saved checkpoints. Continue run reuses a compatible checkpoint. If it is "
+        "unavailable, start a new run. Run history and Open log folder help diagnose failures.",
+    ),
+    (
+        "Taking the scene elsewhere",
+        "The PLY and offline HTML exports can be copied to another computer. "
+        "A scene package contains files and metadata for transfer, not a headset "
+        "player. Vive exports are for supported Windows viewer setups; actual VR "
+        "playback requires a compatible viewer and headset.",
+    ),
+)
+
+
+COPY_SOURCES_HINT = (
+    "Yes makes a self-contained copy of the input media. No uses the originals in place. "
+    "Keep originals unchanged at the same local paths, or restore or re-add them later."
+)
+
+
+class HoverHelp:
+    """One delayed, non-interactive hint shared across controls in a window."""
+
+    def __init__(self, owner: tk.Misc) -> None:
+        self.owner = owner
+        self.pending: str | None = None
+        self.popup: tk.Toplevel | None = None
+        self.target: tk.Misc | None = None
+
+    def add(self, widget: tk.Misc, message: str) -> None:
+        for event_name in ("<Enter>", "<FocusIn>"):
+            widget.bind(event_name, lambda event: self.schedule(event, message), add="+")
+        for event_name in (
+            "<Leave>",
+            "<FocusOut>",
+            "<ButtonPress>",
+            "<KeyPress>",
+            "<Unmap>",
+            "<Destroy>",
+        ):
+            widget.bind(event_name, lambda event: self.dismiss(event.widget), add="+")
+
+    def schedule(self, event: tk.Event, message: str) -> None:
+        self.dismiss()
+        self.target = event.widget
+        anchor_x = event.x_root if event.type == tk.EventType.Enter else None
+        self.pending = self.owner.after(550, self.show, event.widget, message, anchor_x)
+
+    def dismiss(self, target: tk.Misc | None = None) -> None:
+        if target is not None and target is not self.target:
+            return
+        if self.pending is not None:
+            self.owner.after_cancel(self.pending)
+            self.pending = None
+        if self.popup is not None:
+            self.popup.destroy()
+            self.popup = None
+        self.target = None
+
+    def show(self, widget: tk.Misc, message: str, anchor_x: int | None = None) -> None:
+        self.pending = None
+        if self.target is not widget or not widget.winfo_viewable():
+            return
+        popup = self.popup = tk.Toplevel(self.owner)
+        popup.withdraw()
+        popup.overrideredirect(True)
+        tk.Label(
+            popup,
+            text=message,
+            bg="#fff6d8",
+            fg=INK,
+            justify="left",
+            wraplength=320,
+            relief="solid",
+            borderwidth=1,
+            padx=8,
+            pady=5,
+            font=(FONT, 10),
+        ).pack()
+        popup.update_idletasks()
+        if self.popup is not popup:  # an unmap/destroy event may have dismissed it
+            return
+        left, top = widget.winfo_vrootx(), widget.winfo_vrooty()
+        right = left + widget.winfo_vrootwidth()
+        bottom = top + widget.winfo_vrootheight()
+        x = (widget.winfo_rootx() if anchor_x is None else anchor_x) + 10
+        x = max(left, min(x, right - popup.winfo_reqwidth()))
+        y = widget.winfo_rooty() + widget.winfo_height() + 5
+        if y + popup.winfo_reqheight() > bottom:
+            y = max(top, widget.winfo_rooty() - popup.winfo_reqheight() - 5)
+        popup.geometry(f"+{x}+{y}")
+        popup.deiconify()
+
+
 class CaseWorkspace:
     def __init__(
         self,
@@ -207,6 +352,8 @@ class CaseWorkspace:
         self.projection = tk.StringVar(value=next(iter(PROJECTIONS)))
         self.erp_available = False
         self.recursive = tk.BooleanVar(value=True)
+        self.copy_sources = tk.StringVar(value="Yes")
+        self.add_copy_sources = tk.StringVar(value="Yes")
         self.auto_budget = tk.BooleanVar(value=True)
         self.budget_hint = tk.StringVar(value="")
         self.mask_mode = tk.StringVar(value="Off")
@@ -273,7 +420,10 @@ class CaseWorkspace:
         self.continue_token: object | None = None
         self.auto_continue = False
         self.view = "start"
+        self.help_window: tk.Toplevel | None = None
+        self.tips = HoverHelp(root)
         self.layout()
+        root.bind("<F1>", self.open_help_shortcut, add="+")
         self.source.trace_add("write", lambda *_: self.refresh_controls())
         self.destination.trace_add("write", lambda *_: self.refresh_controls())
         self.preset.trace_add("write", lambda *_: self.update_budget_hint())
@@ -305,7 +455,12 @@ class CaseWorkspace:
             )
 
     def field(
-        self, parent: tk.Widget, label: str, value: tk.StringVar, browse: Callable[[], None]
+        self,
+        parent: tk.Widget,
+        label: str,
+        value: tk.StringVar,
+        browse: Callable[[], None],
+        hint: str,
     ) -> None:
         tk.Label(parent, text=label, bg=PAPER, fg=INK, font=(FONT, 10, "bold")).pack(anchor="w")
         row = tk.Frame(parent, bg=PAPER)
@@ -315,12 +470,78 @@ class CaseWorkspace:
         field.pack(side="left", fill="x", expand=True, padx=(0, 8))
         button.pack(side="right")
         self.inputs.extend((field, button))
+        self.tips.add(field, hint)
+        self.tips.add(button, hint)
+
+    def open_help_shortcut(self, _event: tk.Event) -> str:
+        self.show_help()
+        return "break"
+
+    def show_help(self) -> None:
+        self.tips.dismiss()
+        if self.help_window is not None and self.help_window.winfo_exists():
+            self.help_window.deiconify()
+            self.help_window.lift()
+            return
+        window = self.help_window = tk.Toplevel(self.root)
+        window.title("SplatVR Studio Help")
+        window.transient(self.root)
+        window.configure(bg=SURFACE)
+        window.geometry("720x580")
+        window.minsize(420, 325)
+        window.bind("<Escape>", lambda _event: window.destroy())
+        tk.Label(
+            window, text="Using SplatVR Studio", bg=SURFACE, fg=INK, font=(FONT, 18, "bold")
+        ).pack(anchor="w", padx=18, pady=(13, 9))
+        body = tk.Frame(window, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=18)
+        scrollbar = ttk.Scrollbar(body, orient="vertical")
+        scrollbar.pack(side="right", fill="y")
+        content = tk.Text(
+            body,
+            wrap="word",
+            height=12,
+            padx=14,
+            pady=10,
+            bg=PAPER,
+            fg=INK,
+            font=(FONT, 11),
+            yscrollcommand=scrollbar.set,
+            spacing3=8,
+        )
+        scrollbar.configure(command=content.yview)
+        content.pack(side="left", fill="both", expand=True)
+        content.tag_configure("section", font=(FONT, 12, "bold"), foreground=BLUE)
+        for title, paragraph in HELP_SECTIONS:
+            content.insert("end", title + "\n", "section")
+            content.insert("end", paragraph + "\n")
+        content.configure(state="disabled")
+        ttk.Button(window, text="Close", command=window.destroy).pack(
+            side="right", padx=18, pady=12
+        )
+        content.focus_set()
+
+    def copy_selector(self, parent: tk.Frame, variable: tk.StringVar) -> ttk.Combobox:
+        label = ttk.Label(parent, text="Copy sources:")
+        label.pack(side="left", padx=(0, 5))
+        selector = ttk.Combobox(
+            parent, textvariable=variable, values=("Yes", "No"), state="readonly", width=4
+        )
+        selector.pack(side="left", padx=(0, 8))
+        self.tips.add(label, COPY_SOURCES_HINT)
+        self.tips.add(selector, COPY_SOURCES_HINT)
+        return selector
 
     def layout(self) -> None:
         header = tk.Frame(self.root, bg=NAVY)
         header.pack(fill="x")
         tk.Label(header, text="SplatVR Studio", bg=NAVY, fg=PAPER, font=(FONT, 23, "bold")).pack(
             side="left", padx=26, pady=9
+        )
+        self.help_button = ttk.Button(header, text="Help (F1)", command=self.show_help)
+        self.help_button.pack(side="right", padx=(0, 20))
+        self.tips.add(
+            self.help_button, "Open the offline quick-start guide. You can also press F1."
         )
         badges = tk.Frame(header, bg=NAVY)
         badges.pack(side="right", padx=26)
@@ -374,7 +595,13 @@ class CaseWorkspace:
         source.pack(fill="x", pady=(0, 12))
         form = tk.Frame(source, bg=PAPER)
         form.pack(fill="x", padx=20, pady=(0, 14))
-        self.field(form, "Videos (MP4/MOV) or photos (JPEG/PNG)", self.source, self.choose_source)
+        self.field(
+            form,
+            "Videos (MP4/MOV) or photos (JPEG/PNG)",
+            self.source,
+            self.choose_source,
+            "Select overlapping views of one static scene. You can select multiple media files.",
+        )
         folder_row = tk.Frame(form, bg=PAPER)
         folder_row.pack(fill="x", pady=(0, 8))
         folder_button = ttk.Button(
@@ -384,9 +611,23 @@ class CaseWorkspace:
         recursive = ttk.Checkbutton(folder_row, text="Include sub-folders", variable=self.recursive)
         recursive.pack(side="left", padx=(10, 0))
         self.inputs.extend((folder_button, recursive))
-        self.field(form, "Project folder", self.destination, self.choose_destination)
-        self.import_button = ttk.Button(form, text="Import sources", command=self.import_source)
+        self.tips.add(folder_button, "Collect supported photos and videos from one local folder.")
+        self.tips.add(recursive, "Also search inside folders nested under the selected folder.")
+        self.field(
+            form,
+            "Project folder",
+            self.destination,
+            self.choose_destination,
+            "Choose a new folder on a local disk for copied sources and reconstruction results.",
+        )
+        import_row = tk.Frame(form, bg=PAPER)
+        import_row.pack(fill="x")
+        self.inputs.append(self.copy_selector(import_row, self.copy_sources))
+        self.import_button = ttk.Button(
+            import_row, text="Import sources", command=self.import_source
+        )
         self.import_button.pack(side="right")
+        self.tips.add(self.import_button, "Verify the selected media and create the project.")
         tk.Label(
             source,
             textvariable=self.metadata,
@@ -427,11 +668,32 @@ class CaseWorkspace:
             ).pack(anchor="w", pady=(0, 8))
         choices = tk.Frame(fields, bg=PAPER)
         choices.pack(fill="x", pady=(0, 8))
-        for index, (label, value, options, width) in enumerate(
+        for index, (label, value, options, width, hint) in enumerate(
             (
-                ("Projection", self.projection, tuple(PROJECTIONS), 23),
-                ("Quality", self.preset, tuple(PRESETS), 10),
-                ("Sample FPS", self.fps, (), 7),
+                (
+                    "Projection",
+                    self.projection,
+                    tuple(PROJECTIONS),
+                    23,
+                    "Use Perspective for regular footage or photos. Use 360° for a compatible, "
+                    "stitched monoscopic 2:1 MP4, not raw dual-fisheye.",
+                ),
+                (
+                    "Quality",
+                    self.preset,
+                    tuple(PRESETS),
+                    10,
+                    "Quick is best for checking a capture. Higher settings can improve detail "
+                    "but generally take more time and memory.",
+                ),
+                (
+                    "Sample FPS",
+                    self.fps,
+                    (),
+                    7,
+                    "Target views sampled per second of video, not playback FPS. More views "
+                    "can help coverage but take longer; this does not change photos.",
+                ),
             )
         ):
             cell = tk.Frame(choices, bg=PAPER)
@@ -448,6 +710,7 @@ class CaseWorkspace:
             if label == "Projection":
                 self.projection_box = entry
             self.inputs.append(entry)
+            self.tips.add(entry, hint)
         tk.Label(
             fields,
             textvariable=self.projection_hint,
@@ -466,6 +729,10 @@ class CaseWorkspace:
         )
         self.auto_budget_check.pack(side="left")
         self.inputs.append(self.auto_budget_check)
+        self.tips.add(
+            self.auto_budget_check,
+            "Let the app divide the available frame budget among clips in a multi-clip project.",
+        )
         tk.Label(
             budget_row,
             textvariable=self.budget_hint,
@@ -501,17 +768,38 @@ class CaseWorkspace:
         )
         self.mask_preview.pack(side="right")
         self.inputs.extend((self.mask_box, self.nadir_spin, self.mask_preview))
+        self.tips.add(
+            self.mask_box,
+            "The 360° nadir cone works without an AI model. Other masking modes need "
+            "an optional local model runtime. Leave Off for a first run.",
+        )
+        self.tips.add(
+            self.nadir_spin, "Set the size in degrees of the mask below a stitched 360° camera."
+        )
+        self.tips.add(
+            self.mask_preview,
+            "Open a sample overlay from your video or photos without changing the source files.",
+        )
         export_choices = tk.Frame(fields, bg=PAPER)
         export_choices.pack(fill="x", pady=(0, 8))
-        for label, value in (
-            ("RGB point cloud", self.want_cloud),
-            ("Gaussian splats", self.want_splats),
+        for label, value, hint in (
+            (
+                "RGB point cloud",
+                self.want_cloud,
+                "Export geometry as coloured points. If selected alone, skip splat training.",
+            ),
+            (
+                "Gaussian splats",
+                self.want_splats,
+                "Train a scene for viewing from new viewpoints. Required for the HTML preview.",
+            ),
         ):
             option = ttk.Checkbutton(
                 export_choices, text=label, variable=value, command=self.refresh_controls
             )
             option.pack(side="left", padx=(0, 12))
             self.inputs.append(option)
+            self.tips.add(option, hint)
         self.backend_box = ttk.Combobox(
             export_choices,
             textvariable=self.backend,
@@ -522,6 +810,11 @@ class CaseWorkspace:
         self.backend_box.pack(side="right")
         self.backend_box.bind("<<ComboboxSelected>>", lambda _: self.choose_backend())
         self.inputs.append(self.backend_box)
+        self.tips.add(
+            self.backend_box,
+            "Use OOOSplat for your first run. Other methods may need separately prepared "
+            "local tools and do not support every input type.",
+        )
         tk.Label(export_choices, text="Backend", bg=PAPER, fg=INK, font=(FONT, 10, "bold")).pack(
             side="right", padx=(0, 6)
         )
@@ -546,6 +839,9 @@ class CaseWorkspace:
             option = ttk.Checkbutton(also, text=label, variable=variable)
             option.pack(side="left", padx=(0, 12))
             self.inputs.append(option)
+            self.tips.add(
+                option, "Compare this optional local method on the same perspective inputs."
+            )
         tk.Label(also, text="Camera height (cm)", bg=PAPER, fg=INK, font=(FONT, 10, "bold")).pack(
             side="left"
         )
@@ -560,6 +856,10 @@ class CaseWorkspace:
         )
         self.height_spin.pack(side="left", padx=(8, 0))
         self.inputs.append(self.height_spin)
+        self.tips.add(
+            self.height_spin,
+            "Enter the camera's physical height in centimetres for the scale estimate.",
+        )
         tk.Label(
             fields,
             textvariable=self.method_card,
@@ -591,9 +891,12 @@ class CaseWorkspace:
             anchor="w",
         )
         self.stage.pack(fill="x", padx=20)
-        ttk.Progressbar(activity, variable=self.percent, maximum=100).pack(
-            fill="x", padx=20, pady=(10, 9)
-        )
+        progress_track = tk.Frame(activity, bg=PAPER)
+        progress_track.pack(fill="x", padx=20, pady=(10, 9))
+        self.measured_progress = ttk.Progressbar(progress_track, variable=self.percent, maximum=100)
+        self.working_progress = ttk.Progressbar(progress_track, mode="indeterminate")
+        self.measured_progress.pack(fill="x")
+        self.working = False
         self.wrapped(activity, self.detail)
         self.wrapped(activity, self.timing)
         controls = tk.Frame(activity, bg=PAPER)
@@ -639,6 +942,44 @@ class CaseWorkspace:
             results, text="Clip alignment…", command=self.show_alignment
         )
         self.alignment_button.pack(anchor="w", padx=20, pady=(0, 12))
+        for widget, hint in (
+            (self.switch_button, "Return to the list of projects."),
+            (self.sources_button, "View or change the media copied into this project."),
+            (
+                self.preview_check,
+                "Build a self-contained HTML viewer when exporting Gaussian splats.",
+            ),
+            (
+                self.run_button,
+                "Start a new local reconstruction using the selected settings and outputs.",
+            ),
+            (
+                self.resume_button,
+                "Continue the newest unfinished run if its checkpoint is compatible.",
+            ),
+            (self.pause_button, "Pause after a supported checkpoint has been saved."),
+            (self.stop_button, "Request a stop and retain any checkpoints already saved."),
+            (self.history_button, "See previous attempts and their status for this project."),
+            (self.log_button, "Open diagnostic files for the current attempt."),
+            (
+                self.preview_button,
+                "Open the generated 3D scene in your browser without uploading it.",
+            ),
+            (
+                self.files_button,
+                "Open this run's output folder, including its selected PLY exports.",
+            ),
+            (self.project_button, "Open the project folder containing sources and runs."),
+            (self.package_button, "Bundle the result and supporting metadata for transfer."),
+            (self.vive_button, "Export for a compatible Windows Vive viewer setup."),
+            (self.dropin_button, "Save a folder for a compatible Windows SteamVR setup."),
+            (self.godot_button, "Open the local viewer if it is available on this system."),
+            (
+                self.alignment_button,
+                "See which source views registered and which clips contributed geometry.",
+            ),
+        ):
+            self.tips.add(widget, hint)
 
     @staticmethod
     def wrapped(parent: tk.Frame, value: tk.StringVar) -> None:
@@ -730,6 +1071,20 @@ class CaseWorkspace:
             self.projects_card, text="Open selected", command=self.open_selected
         )
         self.open_selected_button.pack(anchor="e", padx=20, pady=(0, 12))
+        for widget, hint in (
+            (
+                self.start_continue_button,
+                "Reuse a compatible checkpoint from your unfinished project.",
+            ),
+            (
+                self.start_open_last_button,
+                "Open the unfinished project without resuming automatically.",
+            ),
+            (self.open_button, "Choose an existing SplatVR project folder."),
+            (self.new_button, "Set up a project from local clips or photos of one scene."),
+            (self.open_selected_button, "Open the highlighted recent project."),
+        ):
+            self.tips.add(widget, hint)
 
     def show_start(self) -> None:
         if self.busy:
@@ -807,6 +1162,7 @@ class CaseWorkspace:
         self.pending_clips = ()
         self.source.set("")
         self.destination.set("")
+        self.copy_sources.set("Yes")
         self.output = self.log = None
         self.has_preview = self.has_pair = self.has_gaussian = False
         self.clip_alignment = []
@@ -814,6 +1170,8 @@ class CaseWorkspace:
         self.resumable = False
         self.continue_result = None
         self.continue_problems = ()
+        self.continue_token = None
+        self.show_working(False)
         self.metadata.set("Select video clips or photos from the same static scene.")
         self.loaded_clip_specs = ()
         self.loaded_photo_count = 0
@@ -843,10 +1201,12 @@ class CaseWorkspace:
         self.continue_problems = ()
         self.continue_token = token = object()
         if project is None or not self.resumable:
+            self.show_working(False)
             self.show_continue()
             return
         if upstream is None:
             self.continue_problems = ("The reconstruction engine is unavailable.",)
+            self.show_working(False)
             self.show_continue()
             return
 
@@ -862,12 +1222,14 @@ class CaseWorkspace:
             events.put(("continue", (token, result, problems)))
 
         threading.Thread(target=work, daemon=True).start()
+        self.show_working(True)
         self.show_continue()
 
     def on_continue(self, value: object) -> None:
         token, result, problems = cast(tuple[object, ContinueCheck | None, tuple[str, ...]], value)
         if token is not self.continue_token or self.busy:
             return
+        self.show_working(False)
         self.continue_result = result
         self.continue_problems = tuple(problems) or (result.problems if result else ())
         if result is None and not problems:
@@ -954,27 +1316,32 @@ class CaseWorkspace:
         self.selection_text = paths[0] if len(paths) == 1 else " + ".join(parts) + " selected"
         self.source.set(self.selection_text)
         if folders:
-            found_videos = 0
-            found_photos = 0
-            ignored = 0
-            for name in paths:
-                candidate = Path(name)
-                if candidate.is_dir():
-                    with contextlib.suppress(OSError, ValueError):
-                        scan = scan_folder(candidate, recursive=self.recursive.get())
+            recursive = self.recursive.get()
+
+            def work() -> tuple[str, object]:
+                found_videos = found_photos = ignored = 0
+                for name in paths:
+                    candidate = Path(name)
+                    if candidate.is_dir():
+                        scan = scan_folder(candidate, recursive=recursive)
                         found_videos += len(scan.videos)
                         found_photos += len(scan.images)
                         ignored += len(scan.ignored)
-            summary_parts = []
-            if found_videos:
-                summary_parts.append(f"{found_videos} video(s)")
-            if found_photos:
-                summary_parts.append(f"{found_photos} photo(s)")
-            if summary_parts:
-                note = "Folder scan: " + " + ".join(summary_parts) + " ready to import"
+                parts = [
+                    f"{count} {label}"
+                    for count, label in ((found_videos, "video(s)"), (found_photos, "photo(s)"))
+                    if count
+                ]
+                note = (
+                    " + ".join(parts) + " ready to import"
+                    if parts
+                    else "No supported media in the selected folders"
+                )
                 if ignored:
                     note += f" ({ignored} non-media file(s) ignored)"
-                self.metadata.set(note + ".")
+                return "folder-scan", f"Folder scan: {note}."
+
+            self.start("Scanning folders", "Looking for supported photos and videos.", work)
 
     def mask_settings_for_ui(self):
         mode = DESKTOP_VALUES.get(self.mask_mode.get(), MaskMode.OFF.value)
@@ -996,42 +1363,37 @@ class CaseWorkspace:
         self.mask_preview.configure(state="normal" if mode != MaskMode.OFF.value else "disabled")
 
     def preview_mask_sample(self) -> None:
-        if self.project is None:
+        if self.busy:
+            return
+        project = self.project
+        if project is None:
             messagebox.showinfo("Preview sample mask", "Open a project first.", parent=self.root)
             return
         try:
             settings = self.mask_settings_for_ui()
-            if not settings.mode.active:
-                messagebox.showinfo(
-                    "Preview sample mask", "Choose an auto-mask mode first.", parent=self.root
-                )
-                return
-            sources = project_sources(self.project)
-            sample = next((path for path, _ in sources if path.is_file()), None)
-            if sample is None:
-                for path, _ in sources:
-                    if path.is_dir():
-                        images = sorted(
-                            p
-                            for p in path.iterdir()
-                            if p.suffix.lower() in {".jpg", ".jpeg", ".png"}
-                        )
-                        sample = images[len(images) // 2] if images else None
-                        break
-            if sample is None:
-                raise ValueError(  # noqa: TRY301 - surface the missing input in the common UI dialog
-                    "No still frame or photo is available for a mask preview yet."
-                )
-            projection = PROJECTIONS[self.projection.get()]
-            temp = Path(os.environ.get("TEMP", ".")) / "splatvr-mask-preview.png"
-            preview_overlay(sample, settings, projection, temp)
-            messagebox.showinfo(
-                "Preview sample mask",
-                f"Wrote overlay preview to\n{temp}",
-                parent=self.root,
-            )
-        except (OSError, ValueError, RuntimeError) as error:
+        except ValueError as error:
             messagebox.showerror("Preview sample mask", str(error), parent=self.root)
+            return
+        if not settings.mode.active:
+            messagebox.showinfo(
+                "Preview sample mask", "Choose an auto-mask mode first.", parent=self.root
+            )
+            return
+        projection = PROJECTIONS[self.projection.get()]
+
+        upstream = self.engine_root
+
+        def work() -> tuple[str, object]:
+            ffmpeg = engine_tools(upstream).get("ffmpeg") if upstream is not None else None
+            try:
+                target = masking.preview_project_mask(
+                    project_sources(project), settings, projection, ffmpeg=ffmpeg
+                )
+            except RuntimeError as error:
+                return "error", str(error)
+            return "mask-preview", target
+
+        self.start("Creating mask preview", "Checking sources and masking a sample frame.", work)
 
     def update_budget_hint(self) -> None:
         if self.loaded_source_count <= 1 or not self.loaded_clip_specs:
@@ -1065,17 +1427,20 @@ class CaseWorkspace:
     @staticmethod
     def _clip_specs_for_project(project: Path) -> tuple[tuple[ClipSpec, ...], int]:
         project = local_path(project)
-        sources = project_sources(project)
+        # These are display hints from the manifest verified by the worker.
+        # Do not read and hash linked 8K source files again on the Tk thread.
         manifest = json.loads(local_path(project / "project.json").read_text("utf-8"))
-        captures = manifest.get("captures")
-        if not isinstance(captures, list) or len(captures) != len(sources):
+        captures, sources = manifest.get("captures"), manifest.get("sources")
+        if not isinstance(captures, list) or not isinstance(sources, list):
+            return (), 0
+        if len(captures) != len(sources):
             return (), 0
         specs: list[ClipSpec] = []
         photo_count = 0
-        for idx, ((source, _), capture) in enumerate(zip(sources, captures, strict=True)):
-            if not isinstance(capture, dict):
+        for idx, (source, capture) in enumerate(zip(sources, captures, strict=True)):
+            if not isinstance(capture, dict) or not isinstance(source, dict):
                 continue
-            if source.is_dir():
+            if source.get("type") == "images":
                 photo_count += int(capture.get("imageCount") or 0)
             else:
                 duration = capture.get("durationSeconds")
@@ -1083,7 +1448,7 @@ class CaseWorkspace:
                 specs.append(
                     ClipSpec(
                         index=idx,
-                        name=source.name,
+                        name=Path(str(source.get("relativePath", "local clip"))).name,
                         duration_s=float(duration) if duration is not None else 10.0,
                         fps=parse_frame_rate(frame_rate),
                         width=int(capture.get("width") or 0),
@@ -1098,7 +1463,7 @@ class CaseWorkspace:
         project = local_path(project)
         sources = project_sources(project)
         manifest = json.loads(local_path(project / "project.json").read_text("utf-8"))
-        if manifest.get("schemaVersion") == 3:
+        if manifest.get("schemaVersion") in (3, 4):
             sets = manifest["sources"]
             captures = list(manifest.get("captures", []))
             photos = sum(len(row.get("images", [])) for row in sets if row["type"] == "images")
@@ -1124,6 +1489,8 @@ class CaseWorkspace:
             left_out = len(manifest.get("skippedImages", []))
             if left_out:
                 detail += f" · {left_out} photo(s) left out (no other photo at that size)"
+            if any(row.get("storage") == "reference" for row in sets):
+                detail += " · Uses local originals"
             detail += f" · {', '.join(sorted(sizes))}"
             return project, f"{len(sets)} verified source set(s)", detail, erp, len(sets)
         if len(sources) > 1:
@@ -1161,12 +1528,25 @@ class CaseWorkspace:
             else [Path(source_text)]
         )
 
+        probe = self.engine_probe
+        recursive = self.recursive.get()
+        copy_sources = self.copy_sources.get() == "Yes"
+
         def job() -> tuple[str, object]:
-            probe = str(local_path(Path(self.engine_probe))) if self.engine_probe else None
-            import_collection(sources, project, recursive=self.recursive.get(), executable=probe)
+            executable = str(local_path(Path(probe))) if probe else None
+            import_collection(
+                sources,
+                project,
+                recursive=recursive,
+                executable=executable,
+                copy_sources=copy_sources,
+            )
             return "project", self.read_project(project)
 
-        self.start("Importing sources", "Copying sources and recording checksums.", job)
+        action = (
+            "Copying sources" if copy_sources else "Referencing local originals without copying"
+        )
+        self.start("Importing sources", f"{action} and recording checksums.", job)
 
     def run(self) -> None:
         project = self.project
@@ -1354,6 +1734,7 @@ class CaseWorkspace:
                         step,
                         ffprobe=engine_tools(upstream).get("ffprobe"),
                         quality=quality,
+                        project=project,
                     )
                     holder["frames"] = frames
                 except (
@@ -1474,8 +1855,23 @@ class CaseWorkspace:
             self.control.request_stop()
             self.activity.set("Stopping")
 
+    def show_working(self, working: bool) -> None:
+        """Animate only when there is no measured percentage to display."""
+        if self.working == working:
+            return
+        self.working = working
+        if working:
+            self.measured_progress.pack_forget()
+            self.working_progress.pack(fill="x")
+            self.working_progress.start(45)
+        else:
+            self.working_progress.stop()
+            self.working_progress.pack_forget()
+            self.measured_progress.pack(fill="x")
+
     def start(self, stage: str, detail: str, work: Callable[[], tuple[str, object]]) -> None:
         self.busy = True
+        self.show_working(True)
         self.activity.set(stage)
         self.detail.set(detail)
         self.stage.configure(fg=BLUE)
@@ -1619,9 +2015,12 @@ class CaseWorkspace:
                 self.show_resources(cast(Snapshot, value))
             elif kind == "published":
                 self.apply_result(value, final=False)
+                self.log = None
+                self.tracker = None
+                self.show_working(True)
             else:
                 self.finish(kind, value)
-        if self.busy and self.log is not None:
+        if self.busy and self.control is not None and self.log is not None:
             self.show_progress(self.log)
         self.monitor_state.update(folder=self.project or Path.home(), busy=self.busy)
         self.refresh_controls()
@@ -1634,6 +2033,7 @@ class CaseWorkspace:
             progress = None
         if progress is None:
             return
+        self.show_working(False)
         if self.tracker is None:
             self.tracker = EtaTracker(history=load_history(timing_history_path(), self.history_key))
         estimate = self.tracker.update(progress, time.monotonic())
@@ -1714,6 +2114,7 @@ class CaseWorkspace:
 
     def finish(self, kind: str, value: object) -> None:
         self.busy = False
+        self.show_working(False)
         self.control = None
         self.refresh_resumable()
         if self.closing:
@@ -1733,8 +2134,26 @@ class CaseWorkspace:
             self.detail.set(f"Installed in {value}. It now runs offline.")
             self.refresh_controls()
             return
+        if kind == "mask-preview":
+            self.percent.set(100)
+            self.stage.configure(fg=GREEN)
+            self.activity.set("Sample mask ready")
+            self.detail.set(f"Saved overlay preview to {value}")
+            self.open_local(cast(Path, value))
+            self.refresh_controls()
+            return
+        if kind == "folder-scan":
+            self.metadata.set(str(value))
+            self.percent.set(100)
+            self.stage.configure(fg=GREEN)
+            self.activity.set("Folder scan complete")
+            self.detail.set("Choose a project folder, then Import sources.")
+            self.refresh_controls()
+            return
         if kind == "sources":
             self.open_sources_window(cast(list[dict[str, object]], value))
+            self.percent.set(100)
+            self.stage.configure(fg=GREEN)
             self.activity.set("Sources verified")
             self.detail.set("Add or remove videos and photos in the Sources window.")
             self.refresh_controls()
@@ -1776,6 +2195,8 @@ class CaseWorkspace:
             self.result_lines = []
             self.clip_alignment = []
             self.result_text.set("Artifacts appear after a successful run.")
+            self.percent.set(100)
+            self.stage.configure(fg=GREEN)
             self.activity.set("Source verified")
             self.detail.set("Choose Run reconstruction when ready.")
             self.refresh_resumable()
@@ -2030,10 +2451,13 @@ class CaseWorkspace:
             justify="left",
             wraplength=720,
         ).pack(anchor="w", padx=16, pady=(12, 8))
-        columns = ("index", "kind", "name", "detail")
+        columns = ("index", "kind", "name", "storage", "detail")
         table = self.sources_table = ttk.Treeview(window, columns=columns, show="headings")
         for column, title, width in zip(
-            columns, ("#", "Type", "Name", "Details"), (40, 80, 260, 340), strict=True
+            columns,
+            ("#", "Type", "Name", "Storage", "Details"),
+            (38, 72, 198, 76, 336),
+            strict=True,
         ):
             table.heading(column, text=title)
             table.column(column, width=width, anchor="w")
@@ -2042,9 +2466,19 @@ class CaseWorkspace:
                 "",
                 "end",
                 iid=str(row["index"]),
-                values=(row["index"], row["kind"], row["name"], row["detail"]),
+                values=(
+                    row["index"],
+                    row["kind"],
+                    row["name"],
+                    row.get("storage", "Copied"),
+                    row["detail"],
+                ),
             )
         table.pack(fill="both", expand=True, padx=16)
+        storage = tk.Frame(window, bg=PAPER)
+        storage.pack(fill="x", padx=16, pady=(10, 0))
+        self.copy_selector(storage, self.add_copy_sources)
+        ttk.Label(storage, text="For newly added sources only").pack(side="left")
         actions = tk.Frame(window, bg=PAPER)
         actions.pack(fill="x", padx=16, pady=12)
         ttk.Button(actions, text="Add videos or photos\u2026", command=self.add_source_files).pack(
@@ -2137,14 +2571,22 @@ class CaseWorkspace:
             self.sources_window.destroy()
         probe = str(local_path(Path(self.engine_probe))) if self.engine_probe else None
         recursive = self.recursive.get()
+        copy_sources = self.add_copy_sources.get() == "Yes"
 
         def job() -> tuple[str, object]:
-            revise_sources(project, add=add, remove=remove, recursive=recursive, executable=probe)
+            revise_sources(
+                project,
+                add=add,
+                remove=remove,
+                recursive=recursive,
+                executable=probe,
+                copy_sources=copy_sources,
+            )
             return "project", self.read_project(project)
 
         self.start(
             "Updating sources",
-            "Copying and verifying sources. The previous sources are kept in previous-sources.",
+            "Verifying the source list; newly added media use the selected copy option.",
             job,
         )
 
@@ -2189,9 +2631,7 @@ class CaseWorkspace:
         try:
             target = local_path(path)
             if sys.platform == "darwin":
-                subprocess.run(
-                    ["/usr/bin/open", str(target)], check=True, timeout=10
-                )
+                subprocess.run(["/usr/bin/open", str(target)], check=True, timeout=10)
             elif sys.platform == "win32":
                 os.startfile(target)  # noqa: S606 - explicit user action on local output
             else:

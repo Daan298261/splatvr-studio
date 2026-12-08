@@ -1,15 +1,15 @@
 """Mixed source collections: videos, individual photos and image folders.
 
-Video-only selections keep the existing schema 1/2 project format. Any selection
-with photos or folders creates a schema 3 project whose ``sources`` list holds
-video entries and image-set entries. Every image is copied (originals are never
-touched), hashed with SHA-256 and deduplicated by content across the project.
+Video-only selections keep the existing schema 1/2 project format. Photos or
+folders use schema 3; explicit local references use schema 4. Media is hashed
+with SHA-256 and deduplicated across the project. Originals are never modified.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import struct
@@ -29,6 +29,8 @@ MAX_SETS = 128
 MAX_IMAGES = 5000
 MIN_SET_IMAGES = 2
 SCHEMA_VERSION = 3
+REFERENCE_SCHEMA_VERSION = 4
+_LINKED_SET = ".splatvr-linked-set"
 _SAFE = re.compile(r"[^A-Za-z0-9._ -]+")
 _NATURAL_TOKEN = re.compile(r"(\d+)")
 
@@ -50,11 +52,16 @@ def natural_sort_key(text: str) -> tuple[tuple[int, int | str], ...]:
 
 
 def is_video(path: Path) -> bool:
-    return path.suffix.lower() in VIDEO_SUFFIXES
+    return path.suffix.lower() in VIDEO_SUFFIXES and not is_appledouble(path)
+
+
+def is_appledouble(path: Path) -> bool:
+    """Finder creates ._filename sidecars on external filesystems."""
+    return path.name.startswith("._")
 
 
 def is_image(path: Path) -> bool:
-    return path.suffix.lower() in IMAGE_SUFFIXES
+    return path.suffix.lower() in IMAGE_SUFFIXES and not is_appledouble(path)
 
 
 def _is_ignored_file(path: Path, root: Path) -> bool:
@@ -105,7 +112,7 @@ def _jpeg_size(stream: BinaryIO) -> tuple[int, int]:
 
 
 def sha256(path: Path) -> str:
-    with path.open("rb") as stream:
+    with local_path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
@@ -210,6 +217,8 @@ def plan_sets(paths: list[Path], *, recursive: bool) -> list[tuple[str, str, lis
     seen_videos: set[Path] = set()
     seen_images: set[Path] = set()
     for path in paths:
+        if is_appledouble(path):
+            continue
         if path.is_dir():
             scan = scan_folder(path, recursive=recursive)
             folder_videos_new = [v for v in scan.videos if v not in seen_videos]
@@ -276,8 +285,62 @@ def split_by_resolution(
     return result, skipped
 
 
+def _relative_reference(project: Path, source: Path) -> str:
+    """Store only canonical relative references on the project drive."""
+    source = local_path(source)
+    if source.is_relative_to(project):
+        raise ValueError(f"Choose originals outside the project folder: {source.name}")
+    destination = project if project.exists() else project.parent
+    if source.stat().st_dev != destination.stat().st_dev:
+        raise ValueError("Choose a project on the same drive as the linked originals.")
+    try:
+        rel = Path(os.path.relpath(source, project)).as_posix()
+    except ValueError as error:
+        raise ValueError("Choose a project on the same drive as the linked originals.") from error
+    if ":" in rel or "\\" in rel:
+        raise ValueError(f"Unsupported filename for a linked source: {source.name}")
+    return rel
+
+
+def linked_media_path(project: Path, value: object) -> Path:
+    """Resolve an explicit reference without accepting absolute, UNC or alias paths."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or PurePosixPath(value).is_absolute()
+        or ":" in value
+        or "\\" in value
+    ):
+        raise ValueError("Invalid relative linked source in project.json.")
+    try:
+        source = local_path(project.joinpath(value))
+    except (OSError, ValueError) as error:
+        raise ValueError("Linked source must be a regular file on a local drive.") from error
+    if not source.is_file() or not (is_video(source) or is_image(source)):
+        raise ValueError(f"Linked original is missing or unsupported: {source.name}")
+    if _relative_reference(project, source) != value:
+        raise ValueError("Invalid relative linked source in project.json.")
+    return source
+
+
+def project_uses_references(project: Path) -> bool:
+    manifest_path = local_path(project / "project.json")
+    if not manifest_path.is_file():
+        return False
+    manifest = json.loads(manifest_path.read_text("utf-8"))
+    return isinstance(manifest, dict) and manifest.get("schemaVersion") == REFERENCE_SCHEMA_VERSION
+
+
+StorageSet = tuple[str, str, list[Path], bool]
+
+
 def import_sources(
-    sources: list[Path], project: Path, *, recursive: bool = False, executable: str | None = None
+    sources: list[Path],
+    project: Path,
+    *,
+    recursive: bool = False,
+    executable: str | None = None,
+    copy_sources: bool = True,
 ) -> Path:
     files = [local_path(source) for source in sources]
     if not files:
@@ -290,38 +353,70 @@ def import_sources(
     if not project.parent.is_dir():
         raise FileNotFoundError(f"Project parent directory does not exist: {project.parent}")
     sets, size_skipped = split_by_resolution(plan_sets(files, recursive=recursive))
+    return _import_sets(
+        [(kind, label, members, copy_sources) for kind, label, members in sets],
+        project,
+        reference_root=project,
+        recursive=recursive,
+        executable=executable,
+        size_skipped=size_skipped,
+    )
+
+
+def _import_sets(
+    sets: list[StorageSet],
+    project: Path,
+    *,
+    reference_root: Path,
+    recursive: bool,
+    executable: str | None,
+    size_skipped: list[dict[str, str]],
+) -> Path:
     if not 1 <= len(sets) <= MAX_SETS:
         raise ValueError(f"Select 1 to {MAX_SETS} videos or image sets of the same scene.")
-    if sum(len(members) for kind, _, members in sets if kind == "images") > MAX_IMAGES:
+    if sum(len(members) for kind, _, members, _ in sets if kind == "images") > MAX_IMAGES:
         raise ValueError(f"Select at most {MAX_IMAGES} photos per project.")
 
     with TemporaryDirectory(prefix=".splatvr-", dir=project.parent) as workspace:
         staged = Path(workspace) / "project"
+        (staged / "source").mkdir(parents=True)
         records: list[dict[str, object]] = []
         captures: list[dict[str, object]] = []
         skipped: list[dict[str, str]] = []
         skipped_other: list[dict[str, str]] = size_skipped
         seen: dict[str, str] = {}
         versions: set[str] = set()
-        for kind, label, members in sets:
+        for kind, label, members, copy_media in sets:
             next_index = len(records) + 1
             folder = staged / "source" / f"{next_index:04d}"
             if kind == "video":
                 source = members[0]
                 copied = folder / source.name
-                copied.parent.mkdir(parents=True)
-                digest = _copy_and_sha256(source, copied)
+                if copy_media:
+                    copied.parent.mkdir(parents=True)
+                    digest = _copy_and_sha256(source, copied)
+                    probe_source = copied
+                    reference = {}
+                else:
+                    reference = {
+                        "storage": "reference",
+                        "referencePath": _relative_reference(reference_root, source),
+                    }
+                    digest = sha256(source)
+                    probe_source = source
                 if digest in seen:
-                    shutil.rmtree(folder)
+                    if copy_media:
+                        shutil.rmtree(folder)
                     skipped.append({"name": source.name, "duplicateOf": seen[digest]})
                     continue
-                metadata = probe_video(copied, executable=executable)
+                metadata = probe_video(probe_source, executable=executable)
                 seen[digest] = source.name
                 records.append(
                     {
                         "type": "video",
                         "relativePath": copied.relative_to(staged).as_posix(),
                         "sha256": digest,
+                        **reference,
                     }
                 )
                 captures.append(
@@ -339,6 +434,8 @@ def import_sources(
                 continue
             target = folder / label
             target.mkdir(parents=True)
+            if not copy_media:
+                (target / _LINKED_SET).touch()
             images: list[dict[str, object]] = []
             names: set[str] = set()
             dims: set[tuple[int, int]] = set()
@@ -348,9 +445,17 @@ def import_sources(
                 if name.lower() in names:
                     name = f"{len(images) + 1:05d}_{name}"
                 copied = target / name
-                digest = _copy_and_sha256(member, copied)
+                photo_reference = (
+                    {}
+                    if copy_media
+                    else {
+                        "referencePath": _relative_reference(reference_root, member),
+                    }
+                )
+                digest = _copy_and_sha256(member, copied) if copy_media else sha256(member)
                 if digest in seen:
-                    copied.unlink()
+                    if copy_media:
+                        copied.unlink()
                     skipped.append({"name": member.name, "duplicateOf": seen[digest]})
                     continue
                 dims.add((width, height))
@@ -363,6 +468,7 @@ def import_sources(
                         "width": width,
                         "height": height,
                         "original": member.name,
+                        **photo_reference,
                     }
                 )
             if len(images) < MIN_SET_IMAGES:
@@ -377,6 +483,7 @@ def import_sources(
                     "images": images,
                     "sha256": set_digest(images),
                     "recursive": recursive,
+                    **({} if copy_media else {"storage": "reference"}),
                 }
             )
             captures.append(
@@ -387,7 +494,11 @@ def import_sources(
                 }
             )
         manifest = {
-            "schemaVersion": SCHEMA_VERSION,
+            "schemaVersion": (
+                REFERENCE_SCHEMA_VERSION
+                if any(record.get("storage") == "reference" for record in records)
+                else SCHEMA_VERSION
+            ),
             "sources": records,
             "captures": captures,
             "skippedDuplicates": skipped,
@@ -409,12 +520,50 @@ def import_sources(
     return project / "project.json"
 
 
-def verify_image_set(project: Path, entry: dict[str, object], index: int) -> tuple[Path, str]:
-    """Re-hash every photo of a schema 3 image set before it is used."""
-    name = entry.get("relativePath")
+def _image_set_members(
+    project: Path, folder: Path, entry: dict[str, object], *, referenced: bool
+) -> list[tuple[str, Path, str]]:
     images = entry.get("images")
-    if not isinstance(name, str) or not isinstance(images, list) or len(images) < MIN_SET_IMAGES:
+    if not isinstance(images, list) or not MIN_SET_IMAGES <= len(images) <= MAX_IMAGES:
         raise ValueError("Image set entry in project.json is incomplete.")
+    result: list[tuple[str, Path, str]] = []
+    names: set[str] = set()
+    for row in images:
+        if not isinstance(row, dict) or not isinstance(row.get("name"), str):
+            raise TypeError("Image set entry in project.json is incomplete.")
+        name = row["name"]
+        if (
+            PurePosixPath(name).name != name
+            or ":" in name
+            or "\\" in name
+            or not is_image(Path(name))
+            or name.casefold() in names
+        ):
+            raise ValueError("Invalid image filename or duplicate in the project image set.")
+        names.add(name.casefold())
+        image = (
+            linked_media_path(project, row.get("referencePath"))
+            if referenced
+            else local_path(folder / name)
+        )
+        if not image.is_file() or not is_image(image):
+            raise ValueError(f"Imported photo is missing: {name}")
+        digest = sha256(image)
+        if digest != row.get("sha256"):
+            raise ValueError(f"Photo checksum differs from the project: {name}")
+        result.append((name, image, digest))
+    if set_digest(images) != entry.get("sha256"):
+        raise ValueError("Image set identity differs from the project.")
+    return result
+
+
+def verify_image_set(
+    project: Path, entry: dict[str, object], index: int, *, allow_references: bool = False
+) -> tuple[Path, str]:
+    """Re-hash every listed photo before the set can be used."""
+    name = entry.get("relativePath")
+    if not isinstance(name, str):
+        raise TypeError("Image set entry in project.json is incomplete.")
     parts = PurePosixPath(name).parts
     if (
         len(parts) != 3
@@ -426,46 +575,82 @@ def verify_image_set(project: Path, entry: dict[str, object], index: int) -> tup
     ):
         raise ValueError("Expected an image folder inside the project source directory.")
     folder = local_path(project.joinpath(*parts))
-    for row in images:
-        if not isinstance(row, dict) or not isinstance(row.get("name"), str):
-            raise TypeError("Image set entry in project.json is incomplete.")
-        image = folder / row["name"]
-        if PurePosixPath(row["name"]).name != row["name"] or not image.is_file():
-            raise ValueError(f"Imported photo is missing: {row['name']}")
-        if sha256(image) != row.get("sha256"):
-            raise ValueError(f"Photo checksum differs from the project: {row['name']}")
-    digest = set_digest(images)
-    if digest != entry.get("sha256"):
-        raise ValueError("Image set identity differs from the project.")
-    return folder, digest
+    if not folder.is_dir():
+        raise ValueError(f"Image set folder is missing: {folder.name}")
+    referenced = allow_references and entry.get("storage") == "reference"
+    marker = local_path(folder / _LINKED_SET)
+    if referenced != marker.is_file():
+        raise ValueError("Image set storage mode differs from the project manifest.")
+    _image_set_members(project, folder, entry, referenced=referenced)
+    return folder, str(entry["sha256"])
+
+
+def is_referenced_image_set(folder: Path) -> bool:
+    return local_path(folder / _LINKED_SET).is_file()
+
+
+def image_set_members(folder: Path) -> list[tuple[str, Path, str]]:
+    """Return (managed name, real input path, SHA-256) for exactly the selected photos."""
+    folder = local_path(folder)
+    if not is_referenced_image_set(folder):
+        from .reconstruction import file_sha256
+
+        items = [local_path(p) for p in sorted(folder.iterdir()) if is_image(p) and p.is_file()]
+        return [(p.name, p, file_sha256(p)) for p in items]
+
+    if len(folder.parents) < 3 or folder.parent.parent.name != "source":
+        raise ValueError("Linked image set is not inside a SplatVR project.")
+    project = folder.parents[2]
+    manifest = json.loads(local_path(project / "project.json").read_text("utf-8"))
+    rel = folder.relative_to(project).as_posix()
+    if not isinstance(manifest, dict) or manifest.get("schemaVersion") != REFERENCE_SCHEMA_VERSION:
+        raise ValueError("Linked image set requires a version 4 project manifest.")
+    for entry in manifest.get("sources", []):
+        if (
+            isinstance(entry, dict)
+            and entry.get("type") == "images"
+            and entry.get("storage") == "reference"
+            and entry.get("relativePath") == rel
+        ):
+            return _image_set_members(project, folder, entry, referenced=True)
+    raise ValueError("Linked image set is missing from the project manifest.")
 
 
 def import_collection(
-    sources: list[Path], project: Path, *, recursive: bool = False, executable: str | None = None
+    sources: list[Path],
+    project: Path,
+    *,
+    recursive: bool = False,
+    executable: str | None = None,
+    copy_sources: bool = True,
 ) -> Path:
-    """Video-only selections keep the Preview18 format; photos or folders use schema 3."""
+    """Copied video-only projects keep the existing version 1/2 format."""
     from .projects import import_videos
 
     files = [local_path(source) for source in sources]
-    if files and all(path.is_file() and path.suffix.lower() in VIDEO_SUFFIXES for path in files):
+    if copy_sources and files and all(path.is_file() and is_video(path) for path in files):
         return import_videos(files, project, executable=executable)
-    return import_sources(files, project, recursive=recursive, executable=executable)
+    return import_sources(
+        files, project, recursive=recursive, executable=executable, copy_sources=copy_sources
+    )
 
 
 def source_inventory(project: Path) -> list[dict[str, object]]:
     """One verified row per source, in project order, for the desktop inventory."""
     from .reconstruction import project_sources
 
+    project = local_path(project)
     rows: list[dict[str, object]] = []
     for index, (path, digest) in enumerate(project_sources(project), 1):
         if path.is_dir():
-            photos = [item for item in path.iterdir() if item.is_file() and is_image(item)]
+            photos = [photo for _, photo, _ in image_set_members(path)]
             sizes = sorted({image_size(item) for item in photos})
             detail = f"{len(photos)} photos \u00b7 " + ", ".join(f"{w}x{h}" for w, h in sizes)
             rows.append(
                 {
                     "index": index,
                     "kind": "Photos",
+                    "storage": "Linked" if is_referenced_image_set(path) else "Copied",
                     "name": path.name,
                     "detail": detail,
                     "sha256": digest,
@@ -478,6 +663,7 @@ def source_inventory(project: Path) -> list[dict[str, object]]:
                 {
                     "index": index,
                     "kind": "Video",
+                    "storage": "Copied" if path.is_relative_to(project) else "Linked",
                     "name": path.name,
                     "detail": f"{size:.0f} MB",
                     "sha256": digest,
@@ -494,6 +680,7 @@ def revise_sources(
     remove: set[int] | frozenset[int] = frozenset(),
     recursive: bool = False,
     executable: str | None = None,
+    copy_sources: bool = True,
 ) -> Path:
     """Add or remove sources of an existing project (1-based ``remove`` indices).
 
@@ -506,13 +693,15 @@ def revise_sources(
     from .reconstruction import project_sources
 
     project = local_path(project)
-    current = [path for path, _ in project_sources(project)]
+    current = project_sources(project)
     unknown = sorted(index for index in remove if not 1 <= index <= len(current))
     if unknown:
         raise ValueError(f"No source number {unknown[0]} in this project.")
     if not add and not remove:
         raise ValueError("Choose sources to add or remove.")
-    keep = [path for index, path in enumerate(current, 1) if index not in remove]
+    keep = [
+        (path, digest) for index, (path, digest) in enumerate(current, 1) if index not in remove
+    ]
     additions = [local_path(path) for path in add]
     if not keep and not additions:
         raise ValueError("A project needs at least one source.")
@@ -525,7 +714,39 @@ def revise_sources(
     staging.mkdir()
     staged = staging / "project"
     try:
-        import_collection(keep + additions, staged, recursive=recursive, executable=executable)
+        kept: list[StorageSet] = []
+        used_labels: set[str] = set()
+        for path, _ in keep:
+            if path.is_dir():
+                entries = [item for _, item, _ in image_set_members(path)]
+                kept.append(
+                    (
+                        "images",
+                        _label(path.name, used_labels),
+                        entries,
+                        not is_referenced_image_set(path),
+                    )
+                )
+            else:
+                kept.append(("video", path.name, [path], path.is_relative_to(project)))
+        new_sets, skipped = split_by_resolution(plan_sets(additions, recursive=recursive))
+        added = [
+            (kind, _label(label, used_labels) if kind == "images" else label, members, copy_sources)
+            for kind, label, members in new_sets
+        ]
+        if kept and all(kind == "video" and copying for kind, _, _, copying in kept + added):
+            import_collection(
+                [members[0] for _, _, members, _ in kept + added], staged, executable=executable
+            )
+        else:
+            _import_sets(
+                kept + added,
+                staged,
+                reference_root=project,
+                recursive=recursive,
+                executable=executable,
+                size_skipped=skipped,
+            )
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)  # Only our own staging copy.
         raise

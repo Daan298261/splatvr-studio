@@ -9,6 +9,28 @@ The Windows development UI uses the same local video importer, pinned OOOSplat e
 5. **Run activity** shows the current step in English, its elapsed time and ETA, overall progress, elapsed time, total ETA and estimated finish time, the latest engine message, and completed step durations. ETAs read **Calculating…** until there is enough evidence; without timing history the total is shown as a range. **Pause** stops after the next saved checkpoint ("Pausing after safe checkpoint"), **Stop** stops now and keeps checkpoints, **Resume** continues the newest paused, stopped, failed or interrupted run, and **Run history…** lists every attempt and can move a run's intermediate cache to the project's `delete this` folder. Closing the window during a run asks to stop first.
 6. Use **Open exports** for the selected files and **Open offline preview** for the self-contained Gaussian HTML if included. **Clip alignment** shows each source name, registered and sampled views, and the number of points tracked across clips. A clip with zero registered views is marked **Unaligned** and contributes no geometry. Use **Open project folder** to reach past runs and their `result.json` after reopening a project.
 
+## Help, source storage and mask preview
+
+Open **Help** or press **F1** for the offline guide. Hover over a control (or focus it
+with Tab) to see a short explanation. The activity panel animates during work with
+no measured percentage, such as scanning, importing, or making a sample mask.
+During reconstruction it switches to actual engine progress when available.
+
+**Copy sources: Yes** is the default and keeps source copies inside the project.
+Choose **No** to reference files in their existing location on the same local drive.
+This avoids a duplicate during import; SplatVR still verifies the sources and can
+make a working snapshot for a run. Keep linked originals in place and unchanged.
+To move a linked project reliably, move it with its sources and preserve the relative
+layout, or make a new project with **Yes**. Scene exports do not contain source videos
+or photos. macOS `._` metadata files are not camera media and are ignored.
+
+To check a mask, select **360° (stitched ERP)** and **360° Filmer (nadir cone)**,
+then click **Preview sample mask**. SplatVR extracts one downscaled frame from the
+first video (or uses a sample photo for photo-only projects) and opens a red overlay
+showing masked regions. The preview does not resize or modify the original media.
+AI person masking is separate: it needs a compatible local vision runtime and its
+pretrained weights. They are not included in the Intel macOS preview bundle.
+
 The preview is a single file containing the renderer and scene. Copy the HTML by itself and open it in a browser with WebGPU or WebGL2 and sufficient GPU memory. Drag to orbit, Shift-drag or right-drag to pan, and use the scroll wheel or zoom buttons to zoom. Press R to reset or use **Reset view**.
 
 Record a static, textured scene with slow movement between viewpoints and substantial overlap. For stitched 360° footage, translate the camera while recording and export a full monoscopic equirectangular MP4. Avoid fixed-tripod sweeps, very fast motion, and prominent moving subjects. Review the registered-view count and preview before using the result.
