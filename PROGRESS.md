@@ -146,3 +146,13 @@ The follow-up kept the 85% repository-wide branch-coverage threshold and added t
 - Optional LingBot-Map v2 device cache evaluated on identical input and unchanged inference/Brush quality settings: see [paired runtime evidence](docs/LINGBOT-V2-EVIDENCE.md#optional-device-resident-kv-on-windows). CPU storage and OOOSplat defaults preserved.
 
 - Vive/SteamVR portable camera provenance: see [portable pose exports](docs/PORTABLE-VIVE-POSES.md) for publication, fail-closed validation and run-scoped historical recovery. Original Gaussian PLYs are not modified.
+
+## Desktop help and 8K mask preview
+
+The desktop now offers a local Help window (F1), hover/focus hints and activity
+feedback that does not fabricate a percentage. Copying is still the default;
+reference mode stores checksummed same-volume links and validates originals on use.
+AppleDouble resource forks are ignored as media. Tested the mask sample from real
+7680×3840 ERP input: one 1280×640 overlay, originals unchanged. Missing neural
+runtime/weights give a clear message without downloads. This is sample-preview
+proof, not an 8K end-to-end reconstruction or a native macOS headset acceptance.

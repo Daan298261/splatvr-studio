@@ -72,7 +72,14 @@ from splatvr_studio.reconstruction import (
 )
 from splatvr_studio.resources import vram_preflight_warning
 from splatvr_studio.sharpness import append_detail_cli, mode_from_quality, native_quality
-from splatvr_studio.sources import image_size
+from splatvr_studio.sources import (
+    image_set_members,
+    image_size,
+    is_appledouble,
+    is_image,
+    is_referenced_image_set,
+    sha256,
+)
 from splatvr_studio.sparse_only import sparse_model_ready, sparse_result
 
 EXPORT_IDLE_LIMIT_S = 30 * 60.0
@@ -218,23 +225,36 @@ def engine_tools(upstream: Path) -> dict[str, Path]:
     return tools
 
 
-def _stage_file(source: Path, target: Path, expected_sha256: str) -> None:
+def _stage_file(
+    source: Path, target: Path, expected_sha256: str, *, allow_hardlink: bool = True
+) -> None:
     """Hardlink a verified immutable source on the same volume, falling back to verified copy."""
+    source, target = local_path(source), local_path(target)
     if target.is_file():
-        with contextlib.suppress(OSError):
-            if os.path.samefile(source, target):
-                return
-        if file_sha256(target) == expected_sha256:
+        same_file = os.path.samefile(source, target)
+        if allow_hardlink and same_file:
             return
+        if not same_file:
+            actual = file_sha256(target) if allow_hardlink else sha256(target)
+            if actual == expected_sha256:
+                return
     partial = target.with_name(f".{target.name}.partial")
     with contextlib.suppress(FileNotFoundError):
         partial.unlink()
     try:
-        os.link(source, partial)
-    except OSError:
-        shutil.copyfile(source, partial)
-        check_source_snapshot(partial, expected_sha256)
-    os.replace(partial, target)
+        if allow_hardlink:
+            try:
+                os.link(source, partial)
+            except OSError:
+                shutil.copyfile(source, partial)
+                check_source_snapshot(partial, expected_sha256)
+        else:
+            shutil.copyfile(source, partial)
+            if sha256(partial) != expected_sha256:
+                raise ValueError(f"Linked original changed while staging: {source.name}")
+        os.replace(partial, target)
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 def stage_sources(
@@ -246,7 +266,12 @@ def stage_sources(
 
 
 def stage_sources_with_specs(
-    sources: list[tuple[Path, str]], work: Path, ffprobe: Path, projection: str
+    sources: list[tuple[Path, str]],
+    work: Path,
+    ffprobe: Path,
+    projection: str,
+    *,
+    project: Path | None = None,
 ) -> tuple[list[str], list[ClipSpec], int]:
     """Snapshot imported sources and return ``(staged_paths, video_specs, photo_count)``."""
     folder = work / "sources"
@@ -258,7 +283,7 @@ def stage_sources_with_specs(
         if source.is_dir():
             staged_dir = stage_image_set(source, folder / f"{index:04d}-{source.name}")
             staged.append(str(staged_dir))
-            images = sorted(p for p in staged_dir.iterdir() if p.is_file())
+            images = sorted(p for p in staged_dir.iterdir() if is_image(p) and p.is_file())
             photo_count += len(images)
             if projection == "equirectangular":
                 for image in images:
@@ -272,7 +297,12 @@ def stage_sources_with_specs(
         target = folder / (
             source.name if len(sources) == 1 else f"{index:04d}{source.suffix.lower()}"
         )
-        _stage_file(source, target, digest)
+        _stage_file(
+            source,
+            target,
+            digest,
+            allow_hardlink=project is None or source.is_relative_to(project),
+        )
         metadata = probe_video(target, executable=str(ffprobe))
         if projection == "equirectangular":
             validate_erp_video(target, metadata)
@@ -297,30 +327,24 @@ def stage_sources_with_specs(
 def stage_image_set(source: Path, target: Path) -> Path:
     """Hardlink or copy a verified project image set into the work root."""
     target.mkdir(parents=True, exist_ok=True)
-    wanted = {path.name for path in source.iterdir() if path.is_file()}
+    members = image_set_members(source)
+    wanted = {name for name, _, _ in members}
+    allow_hardlink = not is_referenced_image_set(source)
+    for path in target.iterdir():
+        if is_appledouble(path) and local_path(path).is_file():
+            # Only remove metadata from the managed run cache, never from source media.
+            path.unlink()
     extra = sorted(path.name for path in target.iterdir() if path.name not in wanted)
     if extra:
         raise ValueError(f"Unexpected files in the staged image set: {', '.join(extra[:3])}")
-    for image in sorted(source.iterdir()):
-        if not image.is_file():
-            continue
-        copied = target / image.name
-        if copied.is_file():
-            with contextlib.suppress(OSError):
-                if os.path.samefile(image, copied):
-                    continue
-        digest = file_sha256(image)
-        _stage_file(image, copied, digest)
+    for name, image, digest in members:
+        _stage_file(image, target / name, digest, allow_hardlink=allow_hardlink)
     return target
 
 
 def image_options(sources: list[tuple[Path, str]], order: str) -> list[str]:
     """Native confirmations for photo sets: matching order and the <30 photo warning."""
-    counts = [
-        sum(1 for path in folder.iterdir() if path.is_file())
-        for folder, _ in sources
-        if folder.is_dir()
-    ]
+    counts = [len(image_set_members(folder)) for folder, _ in sources if folder.is_dir()]
     if not counts:
         return []
     if order == "auto":
@@ -484,7 +508,7 @@ def reconstruct(
     try:
         native.mkdir(parents=True, exist_ok=True)
         staged_sources, clip_specs, photo_count = stage_sources_with_specs(
-            sources, work, ffprobe, projection
+            sources, work, ffprobe, projection, project=project
         )
         scratch = work / "tmp"
         scratch.mkdir(exist_ok=True)
@@ -1022,6 +1046,9 @@ def main() -> int:
         default=True,
         help="When using --input-folder, scan sub-folders recursively (default: true)",
     )
+    parser.add_argument(
+        "--no-copy", action="store_true", help="Reference local originals with --input-folder"
+    )
     parser.add_argument("--upstream", type=Path, help="Verified local OOOSplat checkout")
     parser.add_argument(
         "--backend",
@@ -1085,6 +1112,8 @@ def main() -> int:
         "--stop", action="store_true", help="Ask the run already going for PROJECT to stop"
     )
     args = parser.parse_args()
+    if args.no_copy and args.input_folder is None:
+        parser.error("--no-copy requires --input-folder")
     if args.pause or args.stop:
         kind = "pause" if args.pause else "stop"
         try:
@@ -1111,6 +1140,7 @@ def main() -> int:
                 args.project,
                 recursive=args.recursive,
                 executable=str(tools["ffprobe"]),
+                copy_sources=not args.no_copy,
             )
         except (OSError, ValueError) as error:
             sys.stderr.write(f"{error}\n")

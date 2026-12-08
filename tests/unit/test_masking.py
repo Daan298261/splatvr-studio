@@ -55,3 +55,65 @@ def test_filmer_cone_writes_rgba_and_masks(tmp_path: Path) -> None:
 def test_parse_mask_settings_validates_bounds() -> None:
     with pytest.raises(ValueError):
         parse_mask_settings(mode="off", nadir_angle=90)
+
+
+def test_sample_preview_extracts_mp4_to_separate_thumbnail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from splatvr_studio import masking
+
+    source = tmp_path / "capture.MP4"
+    source.write_bytes(b"untouched source")
+    ffmpeg = tmp_path / "ffmpeg"
+    ffmpeg.touch()
+    calls = []
+
+    def extract(binary: Path, video: Path, sample: Path) -> None:
+        calls.append((binary, video, sample))
+        Image.new("RGB", (128, 64), (40, 80, 120)).save(sample)
+
+    monkeypatch.setattr(masking, "_extract_sample_frame", extract)
+    output = masking.preview_project_mask(
+        [(source, "a")],
+        MaskSettings(mode=MaskMode.FILMER_CONE, dilation_px=0),
+        "equirectangular",
+        ffmpeg=ffmpeg,
+    )
+    assert len(calls) == 1
+    assert calls[0][:2] == (ffmpeg, source)
+    assert source.read_bytes() == b"untouched source"
+    with Image.open(output) as image:
+        assert image.getpixel((64, 0)) == (40, 80, 120)
+        assert image.getpixel((64, 63))[0] > 100
+
+
+def test_photo_preview_preserves_source_and_needs_no_ffmpeg(tmp_path: Path) -> None:
+    from splatvr_studio import masking
+
+    photo = tmp_path / "large.jpg"
+    Image.new("RGB", (2560, 1280), (40, 80, 120)).save(photo)
+    source_bytes = photo.read_bytes()
+    output = masking.preview_project_mask(
+        [(photo, "a")],
+        MaskSettings(mode=MaskMode.FILMER_CONE),
+        "equirectangular",
+        ffmpeg=None,
+    )
+    with Image.open(output) as image:
+        assert image.size == (1280, 640)
+    assert photo.read_bytes() == source_bytes
+
+
+def test_missing_neural_runtime_gives_supported_alternative(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from splatvr_studio import masking
+
+    photo = tmp_path / "image.png"
+    Image.new("RGB", (128, 64)).save(photo)
+    monkeypatch.setattr(masking, "find_spec", lambda _: None)
+    monkeypatch.setattr(masking, "vision_python", lambda: None)
+    with pytest.raises(RuntimeError, match="nadir cone"):
+        masking.preview_project_mask(
+            [(photo, "a")], MaskSettings(mode=MaskMode.BOTH), "equirectangular", ffmpeg=None
+        )

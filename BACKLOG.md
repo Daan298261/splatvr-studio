@@ -44,3 +44,10 @@ Priority is execution order within Phase 0, followed by the guide's P0/P1/P2. Up
 | UNITY-01 | P2 / DEFERRED | §15.4, AT-18 | Require signed educational need and real headset comparison; otherwise record skipped and keep Unity out of MVP. |
 
 MVP release requires AT-01–12, AT-14, AT-17 and AT-19. AT-13 is a stretch goal. AT-15/16 apply if AI is enabled. AT-18 records the Unity decision. AT-20 records the stakeholder gate.
+
+- DOC-02 / UX-04: offline F1 help, control hints and measured/indeterminate activity feedback.
+  Verify the operator flow on each released platform.
+- SRC-02: opt-in same-volume source references and AppleDouble filtering. Keep legacy copied
+  manifests readable, originals immutable and media out of scene archives.
+- MASK-02: one bounded video-frame/photo overlay; test high-resolution ERP and offline model
+  availability independently from end-to-end reconstruction.

@@ -46,7 +46,7 @@ def ffprobe_executable() -> str:
 
 
 def probe_video(path: Path, *, executable: str | None = None) -> VideoMetadata:
-    # The source is a local staged copy. Restrict both protocol and demuxer,
+    # The source is a checked local file. Restrict both protocol and demuxer,
     # and prevent MOV external data references from resolving.
     args = [
         executable or ffprobe_executable(),

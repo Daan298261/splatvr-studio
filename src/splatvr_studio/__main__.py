@@ -19,6 +19,9 @@ def main() -> int:
     importer = commands.add_parser("import", help="Copy a local MP4/MOV into a new project")
     importer.add_argument("source", type=Path)
     importer.add_argument("project", type=Path)
+    importer.add_argument(
+        "--no-copy", action="store_true", help="Reference the original on the local drive"
+    )
     collection = commands.add_parser(
         "import-sources", help="Copy videos, photos and image folders into a new project"
     )
@@ -26,6 +29,9 @@ def main() -> int:
     collection.add_argument("sources", type=Path, nargs="+")
     collection.add_argument(
         "--recursive", action="store_true", help="Include photos in sub-folders"
+    )
+    collection.add_argument(
+        "--no-copy", action="store_true", help="Reference originals on the local drive"
     )
     commands.add_parser("doctor", help="Check the local FFprobe prerequisite")
     exporter = commands.add_parser("pack-scene", help="Package a completed reconstruction result")
@@ -51,9 +57,12 @@ def main() -> int:
                 [ffprobe_executable(), "-version"], check=True, timeout=10
             )
         elif args.command == "import":
-            sys.stdout.write(f"{import_video(args.source, args.project)}\n")
+            created = import_video(args.source, args.project, copy_sources=not args.no_copy)
+            sys.stdout.write(f"{created}\n")
         elif args.command == "import-sources":
-            created = import_collection(args.sources, args.project, recursive=args.recursive)
+            created = import_collection(
+                args.sources, args.project, recursive=args.recursive, copy_sources=not args.no_copy
+            )
             sys.stdout.write(f"{created}\n")
         elif args.command == "pack-scene":
             sys.stdout.write(f"{export_package(args.result, args.output)}\n")

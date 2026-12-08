@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import atexit
+import hashlib
 import math
 import os
+import shutil
 import subprocess
+import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import lru_cache
 from importlib import import_module
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +26,7 @@ from splatvr_studio.lingbot import Installation
 from splatvr_studio.lingbot import home as lingbot_home
 from splatvr_studio.lingbot import status as lingbot_status
 from splatvr_studio.local_files import local_path
+from splatvr_studio.sources import image_set_members
 
 
 class MaskMode(StrEnum):
@@ -150,8 +157,10 @@ def erp_nadir_cone_mask(width: int, height: int, nadir_degrees: float) -> np.nda
 
 def _dilate_numpy(mask: np.ndarray, radius: int) -> np.ndarray:
     padded = np.pad(mask, radius, mode="constant")
-    windows = np.lib.stride_tricks.sliding_window_view(padded, (2 * radius + 1, 2 * radius + 1))
-    return np.asarray(windows.max(axis=(-1, -2)), dtype=np.uint8)
+    size = 2 * radius + 1
+    horizontal = np.lib.stride_tricks.sliding_window_view(padded, size, axis=1).max(axis=-1)
+    vertical = np.lib.stride_tricks.sliding_window_view(horizontal, size, axis=0).max(axis=-1)
+    return np.asarray(vertical, dtype=np.uint8)
 
 
 def _dilate_mask(mask: np.ndarray, radius: int) -> np.ndarray:
@@ -178,42 +187,65 @@ def _load_rgb(path: Path) -> tuple[np.ndarray, bool]:
     return rgb, rgba
 
 
+@lru_cache(maxsize=2)
+def _load_person_model(model_name: str, device: str) -> tuple[Any, Any]:
+    torch = import_module("torch")
+    models = import_module(
+        "torchvision.models.detection"
+        if model_name == "accurate"
+        else "torchvision.models.segmentation"
+    )
+    if model_name == "accurate":
+        weights = models.MaskRCNN_ResNet50_FPN_V2_Weights.DEFAULT
+        factory = models.maskrcnn_resnet50_fpn_v2
+    else:
+        weights = models.DeepLabV3_MobileNet_V3_Large_Weights.DEFAULT
+        factory = models.deeplabv3_mobilenet_v3_large
+    name = weights.url.rsplit("/", 1)[-1]
+    expected = name.rsplit("-", 1)[-1].removesuffix(".pth")
+    checkpoint = local_path(Path(torch.hub.get_dir()) / "checkpoints" / name)
+    if not checkpoint.is_file():
+        raise RuntimeError(
+            "AI person masking needs pretrained model weights already installed locally. "
+            "Choose 360° Filmer (nadir cone) for offline geometric masking without a model."
+        )
+    with checkpoint.open("rb") as stream:
+        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    if len(expected) < 8 or not actual.startswith(expected):
+        raise RuntimeError("The cached vision model failed its integrity check.")
+    model = factory(weights=None, weights_backbone=None)
+    model.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
+    model.eval().to(device)
+    return model, weights.transforms()
+
+
 def _segment_people(rgb: np.ndarray, settings: MaskSettings, device: str) -> np.ndarray:
     torch = import_module("torch")
-    T = import_module("torchvision.transforms")
-    segmentation = import_module("torchvision.models.segmentation")
-
-    if settings.model == "accurate":
-        weights = None
-        model = segmentation.maskrcnn_resnet50_fpn_v2(weights=weights)
-        model.eval().to(device)
-        transform = T.Compose([T.ToTensor()])
-        tensor = transform(rgb).to(device)
-        with torch.inference_mode(), torch.autocast(device_type="cuda", enabled=device == "cuda"):
+    model, transform = _load_person_model(settings.model, device)
+    tensor = transform(Image.fromarray(rgb)).to(device)
+    with torch.inference_mode(), torch.autocast(device_type="cuda", enabled=device == "cuda"):
+        if settings.model == "accurate":
             outputs = model([tensor])[0]
-        if outputs["labels"].numel() == 0:
-            return np.zeros(rgb.shape[:2], dtype=np.uint8)
-        keep = (outputs["labels"] == 1) | (outputs["labels"] == PERSON_CLASS)
-        masks = outputs["masks"][keep, 0] > 0.5
-        if masks.numel() == 0:
-            return np.zeros(rgb.shape[:2], dtype=np.uint8)
-        combined = torch.any(masks, dim=0).float()
-        person = (combined.cpu().numpy() * 255).astype(np.uint8)
-    else:
-        weights = segmentation.DeepLabV3_MobileNet_V3_Large_Weights.DEFAULT
-        model = segmentation.deeplabv3_mobilenet_v3_large(weights=weights)
-        model.eval().to(device)
-        transform = weights.transforms()
-        tensor = transform(Image.fromarray(rgb)).unsqueeze(0).to(device)
-        with torch.inference_mode(), torch.autocast(device_type="cuda", enabled=device == "cuda"):
-            logits = model(tensor)["out"]
-        labels = logits.argmax(1).squeeze(0)
-        person = (labels == PERSON_CLASS).cpu().numpy().astype(np.uint8) * 255
+            masks = outputs["masks"][outputs["labels"] == 1, 0] > 0.5
+            if masks.numel() == 0:
+                return np.zeros(rgb.shape[:2], dtype=np.uint8)
+            labels = torch.any(masks, dim=0)
+        else:
+            labels = model(tensor.unsqueeze(0))["out"].argmax(1).squeeze(0) == PERSON_CLASS
+    person = (labels.cpu().numpy() * 255).astype(np.uint8)
+    if person.shape != rgb.shape[:2]:
+        resized = Image.fromarray(person).resize(
+            (rgb.shape[1], rgb.shape[0]), resample=Image.Resampling.NEAREST
+        )
+        person = np.asarray(resized, dtype=np.uint8)
     return np.asarray(person, dtype=np.uint8)
 
 
 def _erp_people_mask(
-    rgb: np.ndarray, settings: MaskSettings, device: str, nadir_keep: np.ndarray | None
+    rgb: np.ndarray,
+    settings: MaskSettings,
+    device: str,
+    nadir_keep: np.ndarray | None,
 ) -> np.ndarray:
     torch = import_module("torch")
     F = import_module("torch.nn.functional")
@@ -357,6 +389,7 @@ def _delegate_auto_mask_script(
     *,
     settings: MaskSettings,
     projection: str,
+    timeout: int | None = None,
 ) -> MaskRunStats:
     vision = vision_python()
     if vision is None:
@@ -386,6 +419,7 @@ def _delegate_auto_mask_script(
         check=True,
         capture_output=True,
         text=True,
+        timeout=timeout,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
     import json
@@ -468,17 +502,152 @@ def parse_mask_settings(
 
 def preview_overlay(path: Path, settings: MaskSettings, projection: str, out: Path) -> None:
     """Write a red-overlay preview PNG for UI tuning."""
-    keep, _ = mask_frame(
-        path,
-        settings=settings,
-        projection=projection,
-        device=None if not settings.mode.needs_neural else "cuda",
-    )
     rgb, _ = _load_rgb(path)
+    if settings.mode.needs_neural:
+        # Preview must never trigger the provider's default weight download.
+        keep = _local_neural_preview_mask(path, settings, projection)
+    else:
+        keep, _ = mask_frame(path, settings=settings, projection=projection, device=None)
     overlay = rgb.copy()
     mask = keep < 128
     overlay[mask] = (overlay[mask] * 0.45 + np.array([220, 40, 40]) * 0.55).astype(np.uint8)
     Image.fromarray(overlay).save(out)
+
+
+def _local_neural_preview_mask(path: Path, settings: MaskSettings, projection: str) -> np.ndarray:
+    if find_spec("torch") is None or find_spec("torchvision") is None:
+        if vision_python() is None:
+            raise RuntimeError(
+                "This build does not include Torch and torchvision for AI person-mask preview. "
+                "For stitched 360° images, use 360° Filmer (nadir cone) without AI."
+            )
+        # The delegated pipeline may rewrite its inputs, so use only a private
+        # thumbnail copy. Never pass a source path or a hardlink here.
+        with tempfile.TemporaryDirectory(prefix="splatvr-mask-ai-") as directory:
+            root = Path(directory).resolve()
+            frames, output = root / "frames", root / "masks"
+            frames.mkdir()
+            shutil.copyfile(path, frames / "sample.png")
+            try:
+                _delegate_auto_mask_script(
+                    frames, output, settings=settings, projection=projection, timeout=180
+                )
+            except subprocess.CalledProcessError as error:
+                message = (error.stderr or "").strip().splitlines()
+                raise RuntimeError(
+                    message[-1] if message else "The local AI model could not make a preview."
+                ) from error
+            with Image.open(output / "sample.png") as keep:
+                return np.array(keep.convert("L"), dtype=np.uint8)
+    torch = import_module("torch")
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    keep, _ = mask_frame(path, settings=settings, projection=projection, device=device)
+    return keep
+
+
+def _extract_sample_frame(ffmpeg: Path, video: Path, target: Path) -> None:
+    exe = local_path(ffmpeg)
+    if not exe.is_file():
+        raise FileNotFoundError("The local FFmpeg tool needed for video preview is missing.")
+    # Decode just one frame. Scale the thumbnail, not the source or reconstruction input.
+    for seek in ("1", "0"):
+        command = [
+            str(exe),
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-protocol_whitelist",
+            "file",
+            "-threads",
+            "2",
+            "-ss",
+            seek,
+            "-i",
+            str(video),
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=w='min(iw,1280)':h=-2",
+            "-threads",
+            "1",
+            "-c:v",
+            "png",
+            "-f",
+            "image2",
+            "-update",
+            "1",
+            str(target),
+        ]
+        try:
+            completed = subprocess.run(  # noqa: S603 - verified local executable, no shell
+                command,
+                capture_output=True,
+                check=False,
+                timeout=35,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError("The video sample did not decode within 35 seconds.") from error
+        if completed.returncode == 0 and target.is_file() and target.stat().st_size:
+            return
+        target.unlink(missing_ok=True)
+    raise ValueError(f"No video frame could be decoded from {video.name}.")
+
+
+def preview_project_mask(
+    sources: Sequence[tuple[Path, str]],
+    settings: MaskSettings,
+    projection: str,
+    *,
+    ffmpeg: Path | None,
+) -> Path:
+    """Create one local overlay from a verified clip or photo, without changing project inputs."""
+    settings.validate()
+    if not settings.mode.active:
+        raise ValueError("Choose an auto-mask mode first.")
+    if projection != "equirectangular" and settings.mode is MaskMode.FILMER_CONE:
+        raise ValueError("The nadir cone is only available for stitched 360° sources.")
+    work = Path(tempfile.mkdtemp(prefix="splatvr-mask-preview-")).resolve()
+    thumbnail, overlay = work / "sample.png", work / "mask-overlay.png"
+    try:
+        # Prefer an actual frame from the first clip. For a photo-only project use
+        # the middle member of the first verified set.
+        for source, _ in sources:
+            if source.is_file() and source.suffix.lower() in {".mp4", ".mov"}:
+                if ffmpeg is None:
+                    raise FileNotFoundError(  # noqa: TRY301 - clean up this preview workspace
+                        "Prepare local FFmpeg before previewing a video."
+                    )
+                _extract_sample_frame(ffmpeg, local_path(source), thumbnail)
+                break
+        else:
+            for source, _ in sources:
+                if source.is_dir():
+                    images = image_set_members(source)
+                    photo = images[len(images) // 2][1] if images else None
+                else:
+                    photo = source if source.suffix.lower() in {".jpg", ".jpeg", ".png"} else None
+                if photo is not None:
+                    with Image.open(local_path(photo)) as image:
+                        image.draft("RGB", (1280, 720))
+                        image.thumbnail((1280, 1280))
+                        image.convert("RGB").save(thumbnail)
+                    break
+            else:
+                raise ValueError(  # noqa: TRY301 - clean up this preview workspace
+                    "No supported video or still photo is available for mask preview."
+                )
+        preview_overlay(thumbnail, settings, projection, overlay)
+        thumbnail.unlink()
+    except Exception:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
+    atexit.register(shutil.rmtree, work, ignore_errors=True)
+    return overlay
 
 
 def extract_video_for_masking(
