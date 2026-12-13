@@ -15,8 +15,10 @@ for candidate in (HERE.parents[1] / "src", HERE.parents[1]):
 from splatvr_studio.colmap_cameras import scale_cameras_bin  # noqa: E402
 from splatvr_studio.enhance import (  # noqa: E402
     availability_message,
-    default_weights_dir,
+    enhance_directory,
     enhance_ready,
+    ensure_weights_installed,
+    resolve_weights_dir,
 )
 
 
@@ -32,6 +34,12 @@ def main() -> int:
     )
     parser.add_argument("--scale", type=float, default=2.0)
     parser.add_argument("--weights-dir", type=Path, default=None)
+    parser.add_argument(
+        "--output-images",
+        type=Path,
+        default=None,
+        help="Optional output folder (default: overwrite --images in place)",
+    )
     args = parser.parse_args()
 
     sparse = args.sparse.resolve()
@@ -44,32 +52,49 @@ def main() -> int:
         sys.stderr.write(f"Images directory not found: {images}\n")
         return 2
 
-    weights_dir = args.weights_dir or default_weights_dir()
     needs_models = args.mode != "intrinsics-only"
+    if args.mode == "deblur":
+        scale = 1.0
+    elif args.mode in {"sr2x", "both"} and abs(args.scale - 1.0) < 1e-9:
+        scale = 2.0
+    else:
+        scale = args.scale
+
     if needs_models:
+        try:
+            weights_dir = ensure_weights_installed(args.weights_dir)
+        except FileNotFoundError as error:
+            sys.stderr.write(str(error) + "\n")
+            return 2
+        weights_dir = resolve_weights_dir(weights_dir)
         blocker = availability_message(weights_dir)
         if blocker:
             sys.stderr.write(blocker + "\n")
             return 2
         if not enhance_ready(weights_dir):
             sys.stderr.write(
-                "enhance_frames needs spandrel in the LingBot-Map venv and local weights.\n"
+                "enhance_frames needs spandrel in the LingBot-Map venv "
+                "(scripts/wave6b_ai_install.py) and local weights.\n"
             )
             return 2
+    else:
+        weights_dir = resolve_weights_dir(args.weights_dir)
 
-    if args.scale != 1.0:
-        scale_cameras_bin(cameras, cameras, args.scale)
+    if abs(scale - 1.0) > 1e-9:
+        scale_cameras_bin(cameras, cameras, scale)
 
     if needs_models:
-        sys.stderr.write(
-            f"enhance_frames: model pass ({args.mode}) requires LingBot venv; "
-            "run via `lingbot env` python with local weights "
-            f"under {weights_dir}.\n"
+        code = enhance_directory(
+            images,
+            mode=args.mode,
+            weights_dir=weights_dir,
+            output=args.output_images,
         )
-        return 2
+        if code != 0:
+            return code
 
     print(
-        f"enhance_frames: mode={args.mode} scale={args.scale} cameras={cameras}",
+        f"enhance_frames: mode={args.mode} scale={scale} cameras={cameras} images={images}",
         flush=True,
     )
     return 0

@@ -22,11 +22,11 @@ Pillar 4 requires sharper 3D maps without paid APIs: sharpness-aware frame picki
 4. **`frame_budget.py`** — `ultra` total frame budget **900**.
 5. Installer pins patch `0009` SHA and rebuilt `splatstudio.exe` SHA-256 in `scripts/stage-installer.py`.
 
-### Wave 6B (deferred on VRPC)
+### Wave 6B (see ADR 0015 / 0016)
 
-- **`scripts/enhance_frames.py`** — spandrel NAFNet / RealESRGAN + `cameras.bin` scaling (not bundled).
-- **`src/splatvr_studio/gsplat_backend.py`** — gsplat MCMC + Bilateral Grid blocked without **CUDA Toolkit `nvcc`** on this host.
-- Optional **kornia / LightGlue** COLMAP importer — not bundled in 6A.
+- **`scripts/enhance_frames.py`** — spandrel NAFNet / RealESRGAN + `cameras.bin` scaling; offline weights via `wave6b_ai_install.py` / installer embed.
+- **`scripts/aliked_colmap.py`** — kornia ALIKED + LightGlue COLMAP SQLite importer (opt-in).
+- **`src/splatvr_studio/gsplat_backend.py`** — gsplat CUDA ops still blocked without **CUDA Toolkit `nvcc`** or a matching cu128 wheel on this host.
 
 ## Consequences
 

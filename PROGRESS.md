@@ -89,9 +89,18 @@ Ships PERF-01 (CLI `F83884B9`, patches 0001–0003), STAB-02 (Brush mid-training
 
 The installed build passed the payload check, the launch, the drop harness, a timed 360° run, stop plus resume (start_iter=3000) and LingBot from the installed app code. CI is off, so QA is local. Evidence: [VERIFICATION-PREVIEW22](docs/VERIFICATION-PREVIEW22.md).
 
+## Wave 6B AI embeds (preview28 target)
+
+Offline optional AI stack on VRPC (`cursor/wave6b-ai-embeds-99ea`, ADR 0016):
+
+- **Enhance:** pinned NAFNet + RealESRGAN weights under `%LOCALAPPDATA%\SplatVR Studio\enhance-models` and installer `.verify/vendor/enhance-models`; `enhance_frames.py` runs a real spandrel pass via the LingBot venv (smoke: 2 frames deblur on CUDA).
+- **ALIKED/LightGlue:** `aliked_colmap.py` writes keypoints/descriptors/matches into COLMAP SQLite using `kornia` (smoke: 55–60 keypoints/image on CUDA; random-noise matches may be zero).
+- **gsplat:** `gsplat==1.5.3` installs as pure-Python; CUDA ops disabled without `nvcc` / matching cu128 wheel — fail-closed; Brush Ultra remains default.
+- Provisioner: `scripts/wave6b_ai_install.py`. No new OOOSplat patch (0010 still tip).
+
 ## Resume here
 
 1. Raise coverage on representative perspective recordings and measure other 360° cameras before adopting a default sampling policy. Use the [local reconstruction command](docs/LOCAL-WORKFLOW.md) for both supported projections.
 2. Stage recovery shipped in Preview19; INST-02/UX-02 in Preview20. PERF-01, STAB-02, multi-clip 360°, LingBot-Map and drag-and-drop shipped in Preview22. Next: Brush training time on 360° (it dominates ERP runs), LingBot checkpoints for resume, a real OLE drag test, then the open lock-screen, reboot, disk-full and OOM tests. Native dual-fisheye input remains future work. Existing stitched ERP results can exercise the viewer packaging path.
 3. Pin a compatible Godot/GDGS pair and exercise an attached HTC Vive. SteamVR OpenXR runtime is installed. No attached Vive was detected. Use a real viewer-only station for air-gap and portability tests. See [risks](docs/RISKS.md).
-4. Validate the installer on a separate clean offline Windows machine. Complete redistribution review, full network-isolation checks, stage recovery and image-folder intake. Deferred AI and Unity work remain outside this phase.
+4. Validate the installer on a separate clean offline Windows machine. Complete redistribution review, full network-isolation checks, stage recovery and image-folder intake. Deferred Unity work remains outside this phase; Wave 6B optional AI embeds are in ADR 0016.
