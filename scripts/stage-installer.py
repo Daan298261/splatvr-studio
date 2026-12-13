@@ -56,7 +56,7 @@ UPSTREAM_PATCHES = {
 PINNED = {
     "engines/manifest.json": "6e12d2004af9c075a1f76789a32aea94e2c62c9a2dd54dc08c4eb2e5f81355cd",
     "src-tauri/target/debug/splatstudio.exe": (
-        "5cc54a9f1502ac97ebdfa39c6c03ab5191294c690275da5191f3037da134094d"
+        "6f9bbdb9287d5e58018528465af0c17c9d2043a2e834cb04031005730e40e447"
     ),
     ".cache/html-viewer/runtime.js": (
         "dafdf25da97299dc6135c3000c15f64b3f64b250d5f40ebeb989d2af28460b05"
