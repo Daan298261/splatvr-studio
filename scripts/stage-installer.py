@@ -110,6 +110,25 @@ APP_SCRIPTS = (
     "lingbot_install.py",
     "lingbot_infer.py",
     "auto_mask.py",
+    # Wave 6B optional AI (ADR 0015 / 0016): enhance + ALIKED importer + provisioner.
+    "enhance_frames.py",
+    "_enhance_worker.py",
+    "aliked_colmap.py",
+    "wave6b_ai_install.py",
+)
+# Offline enhance checkpoints (gitignored under .verify/vendor). Provision with:
+#   python scripts/wave6b_ai_install.py --skip-packages
+ENHANCE_MODELS = (
+    (
+        ".verify/vendor/enhance-models/NAFNet-REDS-width64.pth",
+        "175fe8b3cdf3abedfbc87769779c3d9f491e05bb2e73ea9d627883f90a4b2df3",
+        271_756_689,
+    ),
+    (
+        ".verify/vendor/enhance-models/RealESRGAN_x2plus.pth",
+        "49fafd45f8fd7aa8d31ab2a22d14d91b536c34494a5cfe31eb5d89c2fa266abb",
+        67_061_725,
+    ),
 )
 EXCLUDE_DIRS = {"site-packages", "__pycache__", "test", "tests", "ensurepip", "idlelib"}
 
@@ -188,6 +207,51 @@ def copy_masking_wheels(repo: Path, runtime: Path, app: Path) -> dict[str, dict[
     return vendor_meta
 
 
+def copy_enhance_models(repo: Path, payload: Path) -> dict[str, dict[str, str]]:
+    """Embed pinned offline enhance weights when the build cache is provisioned."""
+    meta: dict[str, dict[str, str]] = {}
+    missing: list[str] = []
+    target_root = payload / "enhance-models"
+    for relative, digest, size in ENHANCE_MODELS:
+        source = local_path(repo / relative)
+        if not source.is_file():
+            missing.append(relative)
+            continue
+        if source.stat().st_size != size or file_sha256(source) != digest:
+            raise ValueError(f"Enhance weight digest/size mismatch: {relative}")
+        name = PurePosixPath(relative).name
+        copy_file(source, target_root / name, digest)
+        meta[name] = {"sha256": digest, "bytes": str(size)}
+    if missing and meta:
+        raise ValueError(
+            "Partial enhance-models cache; provision both weights "
+            "(scripts/wave6b_ai_install.py --skip-packages)."
+        )
+    if not meta:
+        # CI / incomplete build cache: installer still builds; enhance stays fail-closed.
+        return {}
+    notices = payload / "app" / "vendor" / "licenses"
+    notices.mkdir(parents=True, exist_ok=True)
+    (notices / "enhance-models-NOTICE.txt").write_text(
+        "NAFNet-REDS-width64.pth — MIT (megvii-research/NAFNet)\n"
+        "RealESRGAN_x2plus.pth — BSD-3-Clause (xinntao/Real-ESRGAN)\n"
+        "Pinned URLs and SHA-256 live in splatvr_studio.enhance.WEIGHTS / ENHANCE_MODELS.\n",
+        encoding="utf-8",
+    )
+    # Optional ALIKED/LightGlue caches (sizes vary by mirror; copy when present).
+    feature_src = repo / ".verify" / "vendor" / "feature-models"
+    feature_dst = payload / "feature-models"
+    if feature_src.is_dir():
+        for path in sorted(feature_src.iterdir()):
+            if path.is_file() and path.stat().st_size > 1024:
+                copy_file(path, feature_dst / path.name)
+                meta[f"feature/{path.name}"] = {
+                    "sha256": file_sha256(feature_dst / path.name),
+                    "bytes": str(path.stat().st_size),
+                }
+    return meta
+
+
 def copy_tkdnd(repo: Path, app: Path) -> None:
     wheel = local_path(repo / DND_WHEEL[0])
     if not wheel.is_file() or file_sha256(wheel) != DND_WHEEL[1]:
@@ -254,6 +318,7 @@ def stage(upstream: Path, destination: Path, viewer_runtime: Path) -> None:
             copy_file(repo / "scripts" / script, app / "scripts" / script)
         masking_vendor = copy_masking_wheels(repo, runtime, app)
         copy_tkdnd(repo, app)
+        enhance_vendor = copy_enhance_models(repo, payload)
         for filename, digest in PINNED.items():
             source = (
                 viewer_runtime
@@ -289,6 +354,7 @@ def stage(upstream: Path, destination: Path, viewer_runtime: Path) -> None:
             "vendor": {
                 "tkinterdnd2": {"version": "0.7.0", "wheelSha256": DND_WHEEL[1]},
                 **masking_vendor,
+                **({"enhanceModels": enhance_vendor} if enhance_vendor else {}),
             },
             "files": {
                 path.relative_to(payload).as_posix(): file_sha256(path)
