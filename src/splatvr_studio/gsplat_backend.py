@@ -27,9 +27,7 @@ def cuda_ops_available() -> bool:
     compiled = getattr(backend, "_C", None)
     if compiled is None:
         # Some builds expose helpers without _C; probe CameraModelType as a second signal.
-        return (
-            hasattr(backend, "CameraModelType") and backend.CameraModelType is not None
-        )
+        return hasattr(backend, "CameraModelType") and backend.CameraModelType is not None
     return True
 
 
