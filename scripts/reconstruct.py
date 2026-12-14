@@ -36,6 +36,8 @@ from splatvr_studio.checkpoints import (
     write_json_atomic,
 )
 from splatvr_studio.frame_budget import (
+    MIN_TARGET_FPS,
+    OOOSPLAT_ERP_MIN_TARGET_FPS,
     ClipSpec,
     FrameBudgetPlan,
     ImageOrder,
@@ -541,6 +543,11 @@ def reconstruct(
                 quality=quality,
                 max_total_frames=max_total_frames,
                 existing_photo_frames=photo_count,
+                minimum_target_fps=(
+                    OOOSPLAT_ERP_MIN_TARGET_FPS
+                    if projection == "equirectangular"
+                    else MIN_TARGET_FPS
+                ),
             )
             if mask_settings.mode.active:
                 staged_sources = prepare_sources_for_masking(

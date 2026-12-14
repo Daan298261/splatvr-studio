@@ -33,7 +33,13 @@ from splatvr_studio import dnd, lingbot, lingbot_v2, masking
 from splatvr_studio.build_info import bundle_build
 from splatvr_studio.checkpoints import RESUMABLE, attempts, set_aside_work
 from splatvr_studio.desktop_layout import ScrollColumn, wrap_to_width
-from splatvr_studio.frame_budget import ClipSpec, allocate_frame_budget, parse_frame_rate
+from splatvr_studio.frame_budget import (
+    MIN_TARGET_FPS,
+    OOOSPLAT_ERP_MIN_TARGET_FPS,
+    ClipSpec,
+    allocate_frame_budget,
+    parse_frame_rate,
+)
 from splatvr_studio.godot_viewer import launch as launch_godot
 from splatvr_studio.godot_viewer import prepare_from_package
 from splatvr_studio.local_files import local_path
@@ -1469,6 +1475,11 @@ class CaseWorkspace:
             self.loaded_clip_specs,
             quality=quality,
             existing_photo_frames=self.loaded_photo_count,
+            minimum_target_fps=(
+                OOOSPLAT_ERP_MIN_TARGET_FPS
+                if PROJECTIONS.get(self.projection.get()) == "equirectangular"
+                else MIN_TARGET_FPS
+            ),
         )
         self.budget_hint.set(plan.summary())
 
