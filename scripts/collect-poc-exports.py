@@ -120,12 +120,20 @@ def main() -> None:
     if output.exists():
         raise FileExistsError(output)
     source = local_path(args.external_scene or run / "final.ply")
-    model = local_path(run / "work/colmap/authoritative")
+    coverage_model = local_path(run / "work/colmap/authoritative")
     training_model = (
-        model
+        coverage_model
         if args.external_scene is not None
         else local_path(run / "work/brush/dataset/sparse/0")
     )
+    # Native ERP Brush trains in a derived COLMAP frame. Publish its matching
+    # poses/cloud, not the ERP model used to report registration coverage.
+    use_training_frame = (
+        args.projection == "equirectangular"
+        and args.external_scene is None
+        and args.outputs != "cloud"
+    )
+    model = training_model if use_training_frame else coverage_model
     hashes = {name: sha256(model / name) for name in ("cameras.bin", "images.bin", "points3D.bin")}
     # Point-cloud-only runs stop before the engine stages a Gaussian training dataset.
     trained = args.outputs != "cloud" or (training_model / "images.bin").is_file()
@@ -173,6 +181,11 @@ def main() -> None:
                 "count": len(camera_centers),
             },
         }
+        if use_training_frame:
+            manifest["coordinateFrameSource"] = "brush-training-colmap"
+            manifest["coverageModelSha256"] = {
+                name: sha256(coverage_model / name) for name in hashes
+            }
         gaussian_info = None
         if args.outputs != "cloud":
             _link_or_copy(source, scene)
@@ -194,7 +207,7 @@ def main() -> None:
         if len(args.clip_name) > 1:
             authority_text = Path(work) / "authoritative"
             authority_text.mkdir()
-            convert_model(colmap, model, authority_text, "TXT")
+            convert_model(colmap, coverage_model, authority_text, "TXT")
             manifest["clipAlignment"] = alignment_report(
                 authority_text, local_path(run / "work/frames"), args.clip_name
             )

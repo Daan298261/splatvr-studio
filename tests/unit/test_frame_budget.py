@@ -104,3 +104,25 @@ def test_rejects_invalid_budget_or_quality() -> None:
     assert ultra.total_budget == 900
     with pytest.raises(ValueError, match="at least 2"):
         allocate_frame_budget([clip], max_total_frames=1)
+
+
+def test_preview28_erp_budget_respects_one_fps_without_hiding_overage() -> None:
+    clips = [
+        ClipSpec(0, "walk.mp4", 107.052625, 9.999699905),
+        ClipSpec(1, "detail.mp4", 163.359188, 10.000293266),
+        ClipSpec(3, "slow.mp4", 43.0034, 1.999839289),
+        ClipSpec(4, "room.mp4", 40.126271, 9.999663900),
+    ]
+    baseline = allocate_frame_budget(clips, existing_photo_frames=13)
+    assert baseline.total_video_frames == 307
+    assert all(item.target_fps < 1 for item in baseline.allocations)
+    compatible = allocate_frame_budget(clips, existing_photo_frames=13, minimum_target_fps=1)
+    assert compatible.total_frames == 366
+    assert all(item.source_fps - item.frame_removal_fps >= 1 for item in compatible.allocations)
+    assert "exceeds 320-frame target" in compatible.summary()
+    very_slow = allocate_frame_budget(
+        [ClipSpec(0, "timelapse.mp4", 60, 0.5)],
+        minimum_target_fps=1,
+    )
+    assert very_slow.allocations[0].target_fps == 0.5
+    assert very_slow.allocations[0].frame_removal_fps == 0

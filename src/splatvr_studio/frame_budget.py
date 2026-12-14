@@ -26,6 +26,8 @@ QUALITY_TOTAL_FRAME_BUDGET: dict[str, int] = {
 MIN_CLIP_FRAMES = 6
 HARD_MIN_CLIP_FRAMES = 4
 MIN_TARGET_FPS = 0.1
+# Preview28 inspects sub-1 FPS collections but rejects them during generation.
+OOOSPLAT_ERP_MIN_TARGET_FPS = 1.0
 MAX_TARGET_FPS = 30.0
 # Keep a tiny safety margin above OOOSplat's 0.1 FPS floor against float rounding.
 _FPS_SAFETY_EPS = 1e-4
@@ -139,6 +141,7 @@ def allocate_frame_budget(
     max_total_frames: int | None = None,
     min_frames_per_clip: int = MIN_CLIP_FRAMES,
     existing_photo_frames: int = 0,
+    minimum_target_fps: float = MIN_TARGET_FPS,
 ) -> FrameBudgetPlan:
     """Allocate a total frame budget proportionally across video clips by duration.
 
@@ -147,6 +150,11 @@ def allocate_frame_budget(
     water-filled proportionally to clip duration without exceeding each clip's
     native frame count or ``MAX_TARGET_FPS``.
     """
+    if (
+        not math.isfinite(minimum_target_fps)
+        or not MIN_TARGET_FPS <= minimum_target_fps <= MAX_TARGET_FPS
+    ):
+        raise ValueError("Invalid minimum target frame rate.")
     if max_total_frames is not None:
         if max_total_frames < 2:
             raise ValueError("Total frame budget must be at least 2 frames.")
@@ -222,7 +230,7 @@ def allocate_frame_budget(
 
     allocations: list[ClipAllocation] = []
     for clip, dur, src_fps, count in zip(clips, durations, source_fps_list, frames, strict=True):
-        min_fps = min(MIN_TARGET_FPS, src_fps)
+        min_fps = min(minimum_target_fps, src_fps)
         raw_target = count / dur
         safe_floor = min(src_fps, min_fps + _FPS_SAFETY_EPS) if src_fps > min_fps else src_fps
         target_fps = max(safe_floor, min(src_fps, raw_target))
@@ -231,13 +239,19 @@ def allocate_frame_budget(
         # dips below OOOSplat's minimum due to decimal rounding.
         removal = math.floor(removal * 1_000_000) / 1_000_000
         effective_target = max(min_fps, src_fps - removal)
+        # Report the effective native floor, including unavoidable budget overage.
+        reported_frames = (
+            max(count, 1, round(dur * effective_target))
+            if minimum_target_fps > MIN_TARGET_FPS
+            else count
+        )
         allocations.append(
             ClipAllocation(
                 index=clip.index,
                 name=clip.name,
                 duration_s=dur,
                 source_fps=src_fps,
-                target_frames=count,
+                target_frames=reported_frames,
                 target_fps=round(effective_target, 4),
                 frame_removal_fps=removal,
             )
@@ -266,6 +280,8 @@ def format_budget_summary(plan: FrameBudgetPlan) -> str:
     ]
     if plan.photo_frames:
         parts.append(f"+ {plan.photo_frames} photo{'s' if plan.photo_frames != 1 else ''}")
+    if plan.total_frames > plan.total_budget:
+        parts.append(f"(exceeds {plan.total_budget}-frame target to respect minimums)")
     return " ".join(parts)
 
 
