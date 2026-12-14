@@ -54,6 +54,7 @@ from splatvr_studio.native_process import (
     NativeStopped,
     RunControl,
     SupervisionReport,
+    format_exit_code,
     run_supervised,
 )
 from splatvr_studio.progress import (
@@ -129,6 +130,38 @@ def native_failure_message(log: Path) -> str | None:
     return None
 
 
+class NativeFailure(ValueError):
+    """The native subprocess exited non-zero; preserves exit status and supervision report."""
+
+    def __init__(self, message: str, report: SupervisionReport) -> None:
+        super().__init__(message)
+        self.returncode = report.exit_code
+        self.report = report
+
+
+def _supervision_summary(report: SupervisionReport, idle_limit_s: float) -> dict[str, object]:
+    return {
+        "elapsedSeconds": round(report.elapsed_s, 1),
+        "longestQuietSeconds": round(report.max_idle_s, 1),
+        "idleLimitSeconds": idle_limit_s,
+        "stageStartedAtSeconds": report.stages,
+    }
+
+
+def _record_failure_diagnostic(
+    log: Path, report: SupervisionReport, *, label: str = "native subprocess"
+) -> None:
+    last_stage = next(reversed(report.stages), None)
+    stage_note = f"; last stage: {last_stage}" if last_stage else ""
+    with contextlib.suppress(OSError):
+        append_log_line(
+            log,
+            f"SplatVR diagnostic: {label} exited with code "
+            f"{format_exit_code(report.exit_code)} after {report.elapsed_s:.1f} s "
+            f"(longest quiet {report.max_idle_s:.1f} s{stage_note}).",
+        )
+
+
 def run_native(
     command: list[str],
     root: Path,
@@ -151,9 +184,11 @@ def run_native(
     )
     if report.exit_code != 0:
         message = native_failure_message(log)
+        _record_failure_diagnostic(log, report)
+        code_text = format_exit_code(report.exit_code)
         if message:
-            raise ValueError(message)
-        raise subprocess.CalledProcessError(report.exit_code, command)
+            raise NativeFailure(f"{message} (exit code {code_text})", report)
+        raise NativeFailure(f"Native engine exited with code {code_text}.", report)
     return report
 
 
@@ -700,6 +735,7 @@ def reconstruct(
                 idle_limit_s=EXPORT_IDLE_LIMIT_S,
             )
             if exported.exit_code != 0:
+                _record_failure_diagnostic(log, exported, label="export subprocess")
                 raise subprocess.CalledProcessError(  # noqa: TRY301 - keep the job log context
                     exported.exit_code, collect_args
                 )
@@ -783,12 +819,7 @@ def reconstruct(
                 "coverageReviewBelowRatio": COVERAGE_REVIEW_RATIO,
                 "exports": "exports.json",
                 "nativeLog": "../native.log",
-                "supervision": {
-                    "elapsedSeconds": round(supervision.elapsed_s, 1),
-                    "longestQuietSeconds": round(supervision.max_idle_s, 1),
-                    "idleLimitSeconds": idle_limit_s,
-                    "stageStartedAtSeconds": supervision.stages,
-                },
+                "supervision": _supervision_summary(supervision, idle_limit_s),
                 **({"resumedFrom": resumed_from["runId"]} if resumed_from else {}),
             }
             if "preview" in exports:
@@ -814,7 +845,10 @@ def reconstruct(
         raise RunInterrupted(f"Reconstruction stopped: {hung}\nLog: {log}", "hung") from hung
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         exit_code = getattr(error, "returncode", None)
-        finish("failed", detail=str(error), exitCode=exit_code)
+        failure_extra: dict[str, object] = {"detail": str(error), "exitCode": exit_code}
+        if isinstance(error, NativeFailure):
+            failure_extra["supervision"] = _supervision_summary(error.report, idle_limit_s)
+        finish("failed", **failure_extra)
         raise ValueError(f"Reconstruction stopped: {error}\nLog: {log}") from error
     except BaseException:
         finish("interrupted")

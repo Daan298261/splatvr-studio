@@ -86,6 +86,13 @@ class SupervisionReport:
     stages: dict[str, float] = field(default_factory=dict)  # stage -> first seen (s)
 
 
+def format_exit_code(exit_code: int) -> str:
+    """Format a subprocess exit code, adding 32-bit hex for Windows NTSTATUS-range values."""
+    if exit_code >= 0x80000000 or exit_code <= -0x10000:
+        return f"{exit_code} (0x{exit_code & 0xFFFFFFFF:08X})"
+    return str(exit_code)
+
+
 STAGE_LINE = re.compile(rb"^\s*\d+(?:\.\d+)?% (\w+):", re.MULTILINE)
 
 
