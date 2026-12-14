@@ -1,24 +1,36 @@
 Getting a SplatVR room onto the original HTC Vive
 
-This is the short path. You need the Vive PC, Steam, and SteamVR. SplatVR does not install those.
+This is the short path. You need the Vive PC, Steam, and SteamVR. SplatVR does not install Steam, SteamVR, the GPU driver, or HTC Vive drivers.
 
-1. On the computer that ran the reconstruction, choose Save Vive folder. That writes a folder named SplatVR-Room.
-2. Copy the whole SplatVR-Room folder to the Vive PC. A USB drive or a shared folder is enough. Do not copy only scene.ply.
-3. On the Vive PC, install Steam and SteamVR if they are not already there. Install the GPU driver from the PC maker or NVIDIA. Turn the headset on and turn on both Lighthouse base stations. Start SteamVR once and finish its room setup.
-4. Double-click SplatVR-Room\Open-in-SteamVR.bat.
-   The bat registers "SplatVR Room" with SteamVR, then starts the viewer.
-5. Put the headset on. You should be standing in the room at the height stored in scene\vive-scene.json.
+Verification status
+- The SteamVR/Godot folder bundle exists and is unit-tested.
+- Physical HTC Vive stereo, Lighthouse two-base-station tracking, both controllers, recenter, metric scale/orientation, sustained 90 Hz FPS/frame times, a separate clean offline viewer PC, and observed network egress are NOT verified yet.
 
-If SteamVR does not list the app, open Steam, choose Games, Add a Non-Steam Game, pick Open-in-SteamVR.bat, then set that game's properties to use SteamVR.
+Quick launch steps
+1. On the computer that ran the reconstruction, choose "Save Vive folder..." (or run: python -m splatvr_studio pack-vive-folder <result-dir> <output-dir>\SplatVR-Room --height-cm 165). That writes a folder named SplatVR-Room with the baked metric scene, Godot project, GDGS 3.3.0 plugin, SteamVR manifest, and Open-in-SteamVR.bat.
+2. Provide the pinned Godot 4.3 executable if it is not already in SplatVR-Room\viewer\Godot.exe:
+   - "Save Vive folder..." / pack-vive-folder does not copy Godot.exe automatically.
+   - Copy Godot.exe from an installed SplatVR build (viewer\godot\Godot.exe) or from dist\SplatVR-Vive-headset.zip into SplatVR-Room\viewer\Godot.exe, OR set the environment variable SPLATVR_GODOT to your local Godot 4.3 executable on the Vive PC.
+3. Copy the whole SplatVR-Room folder to the Vive PC (for example via USB drive). Do not copy only scene.ply, and do not copy source videos or photos.
+4. On the Vive PC, ensure the GPU driver, Steam, and SteamVR are installed offline-ready, SteamVR is set as the active OpenXR runtime, the Vive headset and both Lighthouse base stations are powered on, and SteamVR Room Setup is complete.
+5. Double-click SplatVR-Room\Open-in-SteamVR.bat.
+   The batch file registers "SplatVR Room" with SteamVR via vrpathreg.exe, then starts SPLATVR_GODOT or viewer\Godot.exe --path viewer\.
+6. Put the headset on. The scene is baked in metres (Y up, floor at 0) using captureHeightM from scene\vive-scene.json.
 
-The viewer
+If SteamVR does not list the app, open Steam, choose Games -> Add a Non-Steam Game, pick Open-in-SteamVR.bat, and set it to launch with SteamVR.
 
-The folder includes Godot 4.3 and the MIT GDGS 3.3.0 plugin (addons/gdgs). GDGS 3.3.0 needs Godot's Forward Plus renderer. The project uses that renderer and asks GDGS for its Raster backend. Open-in-SteamVR.bat starts viewer\Godot.exe. If you already have another Godot build, set SPLATVR_GODOT to that exe instead.
+The viewer and current control limits
+- viewer\ contains the Godot 4.3 project (Forward Plus renderer, OpenXR enabled) and the MIT GDGS 3.3.0 plugin (viewer\addons\gdgs, Raster backend).
+- Monitor preview controls: W A S D move, Q moves up, E moves down, Shift moves faster, right-drag looks around, Left/Right arrows snap 45 degrees, and R recenters.
+- OpenXR controller status (audited, not yet hardware-verified): vive_room.gd currently reads RightHand "primary" (trackpad X-axis on original HTC Vive wands) for 45-degree snap turns and "ax_button" for recenter. Original HTC Vive wands have a trackpad and menu/trigger/grip buttons, not an A/X button, so recenter requires keyboard R or a SteamVR OpenXR binding until updated in code. Left-hand controls and teleport are not wired yet, and viewer/godot still needs a physical OpenXR viewport/action-map check (see docs/MVP-ACCEPTANCE.md and docs/SECOND-PC-CHECKLIST.md).
 
-On the monitor preview, W A S D move, Q moves up, and E moves down. Hold Shift to move faster. Right-drag looks around. Left and Right snap the view by 45 degrees. R recenters. On the Vive controllers, the right stick snaps and the AX button recenters. Those controls are in the project. A recorded stereo, tracking, and frame-time pass still has to be done with the headset on.
+Physical Vive acceptance checklist (record results before closing AT-03 / AT-12 / AT-19)
+- Record host OS build, GPU + driver version, SteamVR version, active OpenXR runtime, Godot 4.3 SHA-512 check, and GDGS version (3.3.0).
+- Confirm the Vive PC has no network access (or outbound traffic blocked and logged) and record zero app-owned external DNS/HTTP egress.
+- Confirm SplatVR-Room contains no source videos/photos and scene\scene.ply matches the SHA-256 in scene\vive-scene.json.
+- Verify in-headset: stereo view renders without eye swap/clipping, Lighthouse tracking responds cleanly to 6-DOF head movement, both Vive controllers track and respond, recenter resets origin/yaw, floor height and metric scale match captureHeightM, and sustained CPU/GPU frame times stay within budget at 90 Hz (record SteamVR Frame Timing values).
 
 What this folder is not
+A browser viewer such as SuperSplat or SplatVR's offline preview.html opens a Gaussian PLY on a monitor. It does not connect the HTC Vive or the two Lighthouse base stations. Use SplatVR-Room and SteamVR for the headset.
 
-A website viewer such as SuperSplat can open a Gaussian PLY on a monitor. It does not connect the Vive or the two base stations. Use the folder and SteamVR for the headset.
-
-The original scene.ply in the project is left untouched. The file inside SplatVR-Room is the baked copy, in metres, with the floor at 0.
+The original scene.ply in the project is left untouched. The file inside SplatVR-Room is the baked metric copy, in metres, with the floor at 0.
