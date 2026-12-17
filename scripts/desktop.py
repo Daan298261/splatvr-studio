@@ -592,7 +592,7 @@ class CaseWorkspace:
         )
         project_status.pack(fill="x")
         wrap_to_width(project_status)
-        self.switch_button = ttk.Button(bar, text="Projects\u2026", command=self.show_start)
+        self.switch_button = ttk.Button(bar, text="Browse projects\u2026", command=self.show_start)
         self.switch_button.pack(side="right", anchor="n")
         self.sources_button = ttk.Button(bar, text="Sources\u2026", command=self.show_sources)
         self.sources_button.pack(side="right", anchor="n", padx=(0, 7))
@@ -1161,6 +1161,15 @@ class CaseWorkspace:
         self.work_view.pack_forget()
         self.start_view.pack(fill="both", expand=True)
         self.view = "start"
+        # Keep the current (possibly failed) project selected. Browsing is navigation,
+        # not a request to discard its sources or start a new reconstruction.
+        for index, (project, _summary) in enumerate(self.recent_rows):
+            if project == self.project:
+                iid = str(index)
+                self.recent_table.selection_set(iid)
+                self.recent_table.focus(iid)
+                self.recent_table.see(iid)
+                break
 
     def show_work(self) -> None:
         self.start_view.pack_forget()
@@ -1184,12 +1193,14 @@ class CaseWorkspace:
             )
             self.recent_rows.append((project, summary))
         self.recent_empty.set("" if self.recent_rows else "No recent projects yet.")
-        first = self.recent_rows[0] if self.recent_rows else None
-        self.last_unfinished = first[0] if first and first[1] and first[1].unfinished else None
-        if first is not None and self.last_unfinished is not None and first[1] is not None:
-            summary = first[1]
+        unfinished = [row for row in self.recent_rows if row[1] and row[1].unfinished]
+        candidate = next((row for row in unfinished if row[0] == self.project), None)
+        candidate = candidate or (unfinished[0] if unfinished else None)
+        self.last_unfinished = candidate[0] if candidate else None
+        if candidate is not None and candidate[1] is not None:
+            project, summary = candidate
             self.start_banner.set(
-                f"{first[0].name}: {summary.describe()}\n"
+                f"{project.name}: {summary.describe()}\n"
                 f"Original settings: {summary.settings_text()}\n"
                 "Continue run picks up from the last valid checkpoint."
             )
@@ -1201,7 +1212,11 @@ class CaseWorkspace:
     def open_selected(self) -> None:
         selected = self.recent_table.selection()
         if selected:
-            self.open_project(self.recent_rows[int(selected[0])][0])
+            project = self.recent_rows[int(selected[0])][0]
+            if project == self.project:
+                self.show_work()
+            else:
+                self.open_project(project)
 
     def open_last_unfinished(self) -> None:
         if self.last_unfinished is not None:
@@ -1493,7 +1508,10 @@ class CaseWorkspace:
     def choose_project(self) -> None:
         if self.busy:
             return
-        path = filedialog.askdirectory(parent=self.root, title="Open a SplatVR project")
+        options = {"parent": self.root, "title": "Open a SplatVR project", "mustexist": True}
+        if self.project is not None and self.project.parent.is_dir():
+            options["initialdir"] = str(self.project.parent)
+        path = filedialog.askdirectory(**options)
         if path:
             self.open_project(Path(path))
 
@@ -2392,7 +2410,7 @@ class CaseWorkspace:
             self.activity.set("Action stopped")
             self.detail.set(str(value).splitlines()[0][:380] if value else "See the native log.")
         self.update_project_bar()
-        if kind in {"project", "interrupted"}:
+        if kind in {"project", "interrupted"} or (kind == "error" and self.resumable):
             self.check_continue()
         else:
             self.continue_token = None

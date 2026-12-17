@@ -1,5 +1,9 @@
 # Phase 0 progress and handoff
 
+## macOS recovery navigation
+
+Intel macOS bundled Python/Tk verified that Browse projects selects the current project and Open selected returns to it without resetting project state. Four focused tests cover navigation, the existing-directory picker, preserving the active unfinished project, and the checkpoint check after an engine failure. No reconstruction was started.
+
 ## Baseline
 
 Workspace attachment SplatVR Studio Requirements & Implementation Guide v1.2, 24 pages. SHA-256 c093a4c4c2325fe02d506b25ea6edc3b8e1c6c634bbce4b6010d246c4e1c2366. The attachment remains under the parent workspace's .codex-attachments directory. The cover identifies v1.2 and running headers show v1.1. Use the supplied document and its stable FR/NFR/AT references.
