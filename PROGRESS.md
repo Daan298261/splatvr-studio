@@ -125,6 +125,11 @@ Sharp-frame selection keeps a spread of the sharper frames when a LingBot photo 
 3. Pin a compatible Godot/GDGS pair and exercise an attached HTC Vive. SteamVR OpenXR runtime is installed. No attached Vive was detected. Use a real viewer-only station for air-gap and portability tests. See [risks](docs/RISKS.md). `pack-vive` and `viewer/godot` now prepare that file from a Gaussian result; the unit tests above do not close POC-03 or VR-01.
 4. Validate the installer on a separate clean offline Windows machine. Complete redistribution review, full network-isolation checks, stage recovery and image-folder intake. Deferred AI and Unity work remain outside this phase.
 
+## Spirulae preferred on compatible Windows jobs (2026-12-18)
+
+- The Windows Desktop and CLI select Spirulae automatically for perspective splats with a local trainer installed. Auto selects OOOSplat before launch for ERP, masking, cloud-only and resume. Explicit engine selection still works; a failed Spirula run does not silently switch engines.
+- The installed VRPC executable matches the previously validated fork SHA-256. The upstream project supports broader input and meshing, but this adapter does not yet expose those capabilities. See [ADR 0016](docs/adr/0016-reconstruction-backend-registry.md).
+
 ## Backend registry and Spirula (2026-12-05)
 
 - The Desktop selector and reconstruction CLI use one registry. The existing

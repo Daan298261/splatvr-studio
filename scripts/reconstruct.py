@@ -1027,7 +1027,8 @@ def reconstruct(
     return job / "result" / "result.json"
 
 
-DEFAULT_BACKEND = "ooosplat"
+DEFAULT_BACKEND = "ooosplat"  # Stable ID for the native route and checkpoints.
+AUTO_BACKEND = "auto"
 
 
 @dataclass(frozen=True)
@@ -1185,7 +1186,34 @@ def supported_backends() -> tuple[str, ...]:
     return (DEFAULT_BACKEND,) if _running_on_macos() else tuple(BACKENDS)
 
 
+def automatic_backend(
+    *, projection: str, outputs: str, masked: bool = False, resume: bool = False
+) -> tuple[str, str]:
+    """Prefer Spirula for verified Windows perspective workflows, before a run starts."""
+    if resume:
+        return DEFAULT_BACKEND, "OOOSplat selected to continue the existing checkpoint."
+    if projection != "perspective":
+        return DEFAULT_BACKEND, "OOOSplat selected for stitched 360-degree input."
+    if masked:
+        return DEFAULT_BACKEND, "OOOSplat selected because masking is enabled."
+    if outputs == "cloud":
+        return DEFAULT_BACKEND, "OOOSplat selected for point-cloud-only output."
+    if sys.platform != "win32" or spirula.status():
+        return (
+            DEFAULT_BACKEND,
+            "OOOSplat selected because the Windows Spirula trainer is unavailable.",
+        )
+    return spirula.ID, "Spirulae selected for perspective splat training."
+
+
 def run_backend(key: str, request: BackendRequest) -> Path:
+    if key == AUTO_BACKEND:
+        key, _ = automatic_backend(
+            projection=request.projection,
+            outputs=request.outputs,
+            resume=request.resume,
+            masked=bool(request.mask_settings and request.mask_settings.mode.active),
+        )
     backend = BACKENDS.get(key)
     if backend is None:
         raise ValueError(f"Unknown reconstruction backend: {key}")
@@ -1261,8 +1289,9 @@ def main() -> int:
     parser.add_argument("--upstream", type=Path, help="Verified local OOOSplat checkout")
     parser.add_argument(
         "--backend",
-        choices=[key for key, backend in BACKENDS.items() if backend.selectable],
-        default=DEFAULT_BACKEND,
+        choices=[AUTO_BACKEND, *[key for key, backend in BACKENDS.items() if backend.selectable]],
+        default=AUTO_BACKEND,
+        help="Auto prefers Spirulae on supported Windows perspective splat jobs.",
     )
     parser.add_argument("--fps", default=3.0, type=float)
     parser.add_argument(
@@ -1359,29 +1388,36 @@ def main() -> int:
         clear_requests(args.project)
     threading.Thread(target=watch_requests, args=(args.project, control, done), daemon=True).start()
     try:
-        result = run_backend(
-            args.backend,
-            BackendRequest(
-                args.project,
-                args.upstream,
-                args.fps,
-                args.quality,
-                preview=args.preview,
-                projection=args.projection,
-                outputs=args.outputs,
-                resume=args.resume,
-                idle_limit_s=args.idle_limit,
-                control=control,
-                auto_budget=not args.fixed_fps,
-                max_total_frames=args.max_total_frames,
-                mask_settings=parse_mask_settings(
-                    mode=args.mask_people,
-                    nadir_angle=args.nadir_angle,
-                    mask_model=args.mask_model,
-                    dilation=args.mask_dilation,
-                ),
+        request = BackendRequest(
+            args.project,
+            args.upstream,
+            args.fps,
+            args.quality,
+            preview=args.preview,
+            projection=args.projection,
+            outputs=args.outputs,
+            resume=args.resume,
+            idle_limit_s=args.idle_limit,
+            control=control,
+            auto_budget=not args.fixed_fps,
+            max_total_frames=args.max_total_frames,
+            mask_settings=parse_mask_settings(
+                mode=args.mask_people,
+                nadir_angle=args.nadir_angle,
+                mask_model=args.mask_model,
+                dilation=args.mask_dilation,
             ),
         )
+        key = args.backend
+        if key == AUTO_BACKEND:
+            key, reason = automatic_backend(
+                projection=request.projection,
+                outputs=request.outputs,
+                resume=request.resume,
+                masked=bool(request.mask_settings and request.mask_settings.mode.active),
+            )
+            sys.stderr.write(f"{reason}\n")
+        result = run_backend(key, request)
         sys.stdout.write(f"{result}\n")
     except (RunInterrupted, lingbot.LingBotInterrupted) as error:
         sys.stderr.write(f"{error}\n")

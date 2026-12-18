@@ -158,19 +158,31 @@ def main() -> None:
             math.isfinite(coord) for center in camera_centers for coord in center
         ):
             raise ValueError("Authoritative images.bin has no finite camera poses.")
-        convert_model(colmap, model, sparse, "PLY")
-        sparse_info = validate_ply(sparse, "sparse")
-        if trained and not training_matches:
-            seed = Path(work) / "training-seed.ply"
-            convert_model(colmap, training_model, seed, "PLY")
-            if sha256(seed) != sparse_info.sha256:
-                raise ValueError("Gaussian training seed and authoritative XYZ/RGB cloud differ.")
+        # Splat-only does not need a derived RGB PLY. Still verify provenance:
+        # identical source seed binaries don't need two equivalent conversions.
+        same_seed = training_hashes is not None and (
+            hashes["points3D.bin"] == training_hashes["points3D.bin"]
+        )
+        needs_ply = args.outputs != "splat" or (trained and not same_seed)
+        sparse_info = None
+        if needs_ply:
+            convert_model(colmap, model, sparse, "PLY")
+            sparse_info = validate_ply(sparse, "sparse")
+            if trained and not training_matches:
+                seed = Path(work) / "training-seed.ply"
+                convert_model(colmap, training_model, seed, "PLY")
+                if sha256(seed) != sparse_info.sha256:
+                    raise ValueError(
+                        "Gaussian training seed and authoritative XYZ/RGB cloud differ."
+                    )
+        seed_digest = sparse_info.sha256 if trained and sparse_info is not None else None
         manifest: dict[str, object] = {
             "schemaVersion": 1,
             "sourceModelSha256": hashes,
             "trainingModelByteMatch": training_matches,
             "trainingModelSha256": training_hashes,
-            "trainingSeedPlySha256": sparse_info.sha256 if trained else None,
+            "trainingSeedPlySha256": seed_digest,
+            "trainingSeedPoints3DBinSha256": hashes["points3D.bin"] if trained else None,
             "coordinateFrame": {
                 "world": "colmap-reconstruction",
                 "scale": "arbitrary",
@@ -199,13 +211,15 @@ def main() -> None:
                 **asdict(gaussian_info),
             }
         if args.outputs != "splat":
+            if sparse_info is None:
+                raise ValueError("Point cloud export is missing.")
             manifest["points"] = {
                 "path": sparse.name,
                 "format": "colmap-sparse-rgb-ply",
                 **asdict(sparse_info),
             }
         else:
-            sparse.unlink()
+            sparse.unlink(missing_ok=True)
         authority_text: Path | None = None
         if len(args.clip_name) > 1:
             authority_text = Path(work) / "authoritative"

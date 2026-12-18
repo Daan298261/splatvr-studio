@@ -5,8 +5,11 @@
 Use an adapter registry, rather than a data-storage repository, for processing
 engines. The Desktop Backend control and the reconstruction CLI share the
 registry and typed request in `scripts/reconstruct.py`. Each adapter owns its
-availability, options and execution. Keep OOOSplat + Brush as the default,
-LingBot-Map + Brush as optional, and the unvalidated hybrid disabled. OOOSplat
+availability, options and execution. Auto is the default in Desktop and CLI.
+On Windows, Auto prefers Spirula for perspective splat runs when its separately
+installed executable is available. It picks OOOSplat for stitched 360-degree
+input, masking, point-cloud-only output, resume or unavailable Spirula. LingBot
+stays opt-in and the unvalidated hybrid stays disabled. OOOSplat
 continues to own its existing checkpoint and offline workflow. For LingBot,
 RGB-only skips Brush and still identifies the points as predicted.
 
@@ -37,7 +40,7 @@ and checkpoint provenance.
   `python scripts/reconstruct.py PROJECT --upstream OOOSPLAT --backend spirula --outputs both --preview`.
 - First release: perspective video and photos, not stitched ERP/360,
   masking or pause/resume. Choose OOOSplat for those. RGB-only requests do
-  not need the Spirula executable. No silent fallback when training fails.
+  not need the Spirula executable. The selected trainer is shown before the run. No automatic fallback after training starts.
 
 ## Verification
 

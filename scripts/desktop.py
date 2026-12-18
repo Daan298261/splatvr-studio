@@ -17,17 +17,19 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any, cast
 
 from reconstruct import (
-    BACKENDS as BACKEND_REGISTRY,
-)
-from reconstruct import (
+    AUTO_BACKEND,
     DEFAULT_BACKEND,
     BackendRequest,
     ContinueCheck,
     RunInterrupted,
+    automatic_backend,
     continue_check,
     engine_tools,
     run_backend,
     supported_backends,
+)
+from reconstruct import (
+    BACKENDS as BACKEND_REGISTRY,
 )
 
 from splatvr_studio import dnd, lingbot, lingbot_v2, masking
@@ -100,7 +102,11 @@ PRESETS = {
     "Ultra detail": "ultra",
 }
 # Backend choices and execution share the same registry as the CLI.
-BACKENDS = {backend.label: key for key, backend in BACKEND_REGISTRY.items()}
+AUTO_BACKEND_LABEL = "Auto (Spirulae preferred)"
+BACKENDS = {
+    AUTO_BACKEND_LABEL: AUTO_BACKEND,
+    **{backend.label: key for key, backend in BACKEND_REGISTRY.items()},
+}
 LINGBOT_KEY = "lingbot-map"
 LINGBOT = BACKEND_REGISTRY[LINGBOT_KEY].label
 LINGBOT_INSTALL = (
@@ -378,7 +384,7 @@ class CaseWorkspace:
         self.want_cloud = tk.BooleanVar(value=True)
         self.want_splats = tk.BooleanVar(value=True)
         self.run_can_pause = False
-        self.backend = tk.StringVar(value=BACKEND_REGISTRY[DEFAULT_BACKEND].label)
+        self.backend = tk.StringVar(value=AUTO_BACKEND_LABEL)
         self.backend_note = tk.StringVar(value="")
         self.method_card = tk.StringVar(value="")
         self.also_v1 = tk.BooleanVar(value=False)
@@ -439,6 +445,8 @@ class CaseWorkspace:
         self.preset.trace_add("write", lambda *_: self.update_budget_hint())
         self.preset.trace_add("write", lambda *_: self.refresh_method_card())
         self.projection.trace_add("write", lambda *_: self.refresh_method_card())
+        self.mask_mode.trace_add("write", lambda *_: self.refresh_method_card())
+        self.want_splats.trace_add("write", lambda *_: self.refresh_method_card())
         self.also_v1.trace_add("write", lambda *_: self.refresh_method_card())
         self.also_v2.trace_add("write", lambda *_: self.refresh_method_card())
         self.backend.trace_add("write", lambda *_: self.refresh_method_card())
@@ -846,7 +854,10 @@ class CaseWorkspace:
         self.backend_box = ttk.Combobox(
             backend_row,
             textvariable=self.backend,
-            values=tuple(BACKEND_REGISTRY[key].label for key in supported_backends()),
+            values=(
+                AUTO_BACKEND_LABEL,
+                *(BACKEND_REGISTRY[key].label for key in supported_backends()),
+            ),
             state="readonly",
             width=30,
         )
@@ -855,8 +866,8 @@ class CaseWorkspace:
         self.inputs.append(self.backend_box)
         self.tips.add(
             self.backend_box,
-            "Use OOOSplat for your first run. Other methods may need separately prepared "
-            "local tools and do not support every input type.",
+            "Auto prefers Spirulae for supported perspective splats. OOOSplat handles 360, "
+            "masking and point-cloud-only jobs.",
         )
         backend_note = tk.Label(
             fields,
@@ -921,6 +932,14 @@ class CaseWorkspace:
             fields, text="Include offline preview", variable=self.preview
         )
         self.preview_check.pack(anchor="w")
+        quick_export = ttk.Button(fields, text="Splat only (no preview)", command=self.splat_only)
+        quick_export.pack(anchor="w", pady=(2, 0))
+        self.inputs.append(quick_export)
+        self.tips.add(
+            quick_export,
+            "Export only the full Gaussian splat and camera poses. Keep the chosen "
+            "quality; skip the separate RGB cloud and HTML preview.",
+        )
 
         activity = section(right, "Run activity")
         activity.pack(fill="x", pady=(0, 12))
@@ -1682,7 +1701,7 @@ class CaseWorkspace:
             )
         if not methods:
             if self.backend.get() in {LINGBOT, LINGBOT_V2}:
-                self.backend.set(next(iter(BACKENDS)))
+                self.backend.set(AUTO_BACKEND_LABEL)
             return
         if (
             "ooosplat" in methods
@@ -1759,6 +1778,14 @@ class CaseWorkspace:
             ),
         )
 
+    def splat_only(self) -> None:
+        if self.busy:
+            return
+        self.want_cloud.set(False)
+        self.want_splats.set(True)
+        self.preview.set(False)
+        self.refresh_controls()
+
     def refresh_method_card(self) -> None:
         if not hasattr(self, "method_card"):
             return
@@ -1771,6 +1798,14 @@ class CaseWorkspace:
 
     def chosen_methods(self, projection: str) -> list[str]:
         primary = BACKENDS[self.backend.get()]
+        if primary == AUTO_BACKEND:
+            primary, reason = automatic_backend(
+                projection=projection,
+                outputs="splat" if self.want_splats.get() else "cloud",
+                masked=DESKTOP_VALUES.get(self.mask_mode.get(), MaskMode.OFF.value)
+                != MaskMode.OFF.value,
+            )
+            self.backend_note.set(reason)
         selected = [primary]
         if self.also_v1.get():
             selected.append("lingbot-map")
@@ -2505,6 +2540,9 @@ class CaseWorkspace:
 
     def choose_backend(self) -> None:
         key = BACKENDS[self.backend.get()]
+        if key == AUTO_BACKEND:
+            self.refresh_method_card()
+            return
         backend = BACKEND_REGISTRY[key]
         problem = backend.availability()
         self.backend_note.set(problem or backend.note)
