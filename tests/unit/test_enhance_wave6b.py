@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 import types
 from pathlib import Path
@@ -193,8 +194,50 @@ def test_gsplat_availability_message_branches(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(gsplat_backend, "nvcc_available", lambda: True)
     assert "not installed" in gsplat_backend.availability_message().lower()
 
+    monkeypatch.setattr(gsplat_backend, "_import_gsplat", lambda: True)
+    monkeypatch.setattr(gsplat_backend, "nvcc_available", lambda: True)
+    monkeypatch.setattr(gsplat_backend, "cuda_home", lambda: Path("C:/CUDA"))
+    assert "failed to load" in gsplat_backend.availability_message().lower()
+
+    monkeypatch.setattr(gsplat_backend, "_import_gsplat", lambda: False)
     monkeypatch.setattr(gsplat_backend, "nvcc_available", lambda: False)
     assert "Brush Ultra" in gsplat_backend.availability_message()
+
+
+def test_resolve_nvcc_and_cuda_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CUDA_HOME", raising=False)
+    monkeypatch.delenv("CUDA_PATH", raising=False)
+    monkeypatch.setattr(gsplat_backend.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(gsplat_backend, "_CUDA_CANDIDATE_ROOTS", (tmp_path / "missing",))
+    assert gsplat_backend.resolve_nvcc() is None
+    assert gsplat_backend.cuda_home() is None
+    assert gsplat_backend.nvcc_available() is False
+
+    toolkit = tmp_path / "CUDA" / "v12.8"
+    nvcc = toolkit / "bin" / ("nvcc.exe" if os.name == "nt" else "nvcc")
+    nvcc.parent.mkdir(parents=True)
+    nvcc.write_bytes(b"")
+    monkeypatch.setattr(gsplat_backend, "_CUDA_CANDIDATE_ROOTS", (tmp_path / "CUDA",))
+    assert gsplat_backend.resolve_nvcc() == nvcc
+    assert gsplat_backend.cuda_home() == toolkit
+    assert gsplat_backend.nvcc_available() is True
+
+    monkeypatch.setenv("CUDA_HOME", str(toolkit))
+    monkeypatch.setattr(gsplat_backend, "_CUDA_CANDIDATE_ROOTS", (tmp_path / "missing",))
+    assert gsplat_backend.resolve_nvcc() == nvcc
+
+
+def test_ensure_cuda_env_sets_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    toolkit = tmp_path / "toolkit"
+    nvcc = toolkit / "bin" / ("nvcc.exe" if os.name == "nt" else "nvcc")
+    nvcc.parent.mkdir(parents=True)
+    nvcc.write_bytes(b"")
+    monkeypatch.delenv("CUDA_HOME", raising=False)
+    monkeypatch.delenv("CUDA_PATH", raising=False)
+    monkeypatch.setattr(gsplat_backend, "cuda_home", lambda: toolkit)
+    assert gsplat_backend.ensure_cuda_env() == toolkit
+    assert os.environ["CUDA_HOME"] == str(toolkit)
+    assert str(toolkit / "bin") in os.environ["PATH"]
 
 
 def test_gsplat_cuda_ops_available_handles_import_failure(

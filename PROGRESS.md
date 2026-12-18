@@ -98,6 +98,14 @@ Offline optional AI stack on VRPC (`cursor/wave6b-ai-embeds-99ea`, ADR 0016):
 - **gsplat:** `gsplat==1.5.3` installs as pure-Python; CUDA ops disabled without `nvcc` / matching cu128 wheel — fail-closed; Brush Ultra remains default.
 - Provisioner: `scripts/wave6b_ai_install.py`. No new OOOSplat patch (0010 still tip).
 
+## Wave 6B gsplat CUDA toolkit (preview29 target)
+
+ADR 0017 (`cursor/cuda-nvcc-gaps-0f51`):
+
+- `gsplat_backend` discovers `nvcc` via PATH, `CUDA_HOME`/`CUDA_PATH`, Program Files toolkit, and `%LOCALAPPDATA%\SplatVR Studio\cuda-toolkit`; `ensure_cuda_env()` primes imports so a warm `gsplat_cuda.pyd` loads without `cl.exe`.
+- `wave6b_ai_install.py` + `scripts/patch_gsplat_windows.py` install gsplat (`--no-deps`), apply Windows patches, and JIT-compile when nvcc+MSVC are present; keep fail-closed when toolkit is absent.
+- VRPC (2026-12-18): CUDA Toolkit 12.8.1 extracted to AppData (`nvcc` V12.8.93), MSVC 14.44, `cuda_ops_available()` True, `gsplat.rendering.rasterization` smoke on RTX 5070 Ti / torch `2.11.0+cu128`. MCMC trainer CLI still unwired (Brush Ultra default). System-wide Toolkit install still needs interactive UAC.
+
 ## Resume here
 
 1. Raise coverage on representative perspective recordings and measure other 360° cameras before adopting a default sampling policy. Use the [local reconstruction command](docs/LOCAL-WORKFLOW.md) for both supported projections.

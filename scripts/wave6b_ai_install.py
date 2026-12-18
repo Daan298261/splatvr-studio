@@ -1,6 +1,10 @@
 """Provision Wave 6B offline AI deps: enhance weights + LingBot venv packages.
 
 Build-time / operator-driven network use only. Runtime reconstruction stays offline.
+
+When NVIDIA CUDA Toolkit ``nvcc`` matching the LingBot torch CUDA build is present
+(and MSVC ``cl.exe`` is on PATH via vcvars), this script rebuilds ``gsplat`` so CUDA
+ops load. Without nvcc, packages still install and gsplat stays fail-closed.
 """
 
 from __future__ import annotations
@@ -8,6 +12,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import http.client
+import os
 import shutil
 import subprocess
 import sys
@@ -22,6 +27,7 @@ for candidate in (HERE.parents[1] / "src", HERE.parents[1]):
         break
 
 from splatvr_studio.enhance import WEIGHTS, default_weights_dir  # noqa: E402
+from splatvr_studio import gsplat_backend  # noqa: E402
 
 CHUNK = 8 * 2**20
 RETRIES = 6
@@ -117,8 +123,28 @@ def lingbot_python() -> Path:
     return exe
 
 
+def _cuda_env() -> dict[str, str]:
+    """Environment with CUDA_HOME/PATH populated when nvcc is discoverable."""
+    env = dict(os.environ)
+    home = gsplat_backend.cuda_home()
+    nvcc = gsplat_backend.resolve_nvcc()
+    if home is not None:
+        env["CUDA_HOME"] = str(home)
+        env["CUDA_PATH"] = str(home)
+        bin_dir = str(home / "bin")
+        path = env.get("PATH", "")
+        if bin_dir.lower() not in path.lower():
+            env["PATH"] = bin_dir + os.pathsep + path
+    if nvcc is not None and shutil.which("nvcc", path=env.get("PATH")) is None:
+        # Ensure the resolved nvcc directory is on PATH even for flat layouts.
+        bin_dir = str(nvcc.parent)
+        env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+    return env
+
+
 def install_packages(python: Path) -> None:
     print("Installing Wave 6B Python packages into LingBot venv…", flush=True)
+    env = _cuda_env()
     subprocess.run(
         [
             str(python),
@@ -130,7 +156,80 @@ def install_packages(python: Path) -> None:
             *PACKAGES,
         ],
         check=True,
+        env=env,
     )
+
+
+def _apply_windows_gsplat_patches(python: Path) -> None:
+    """Apply torch/gsplat Windows JIT patches (small macro, MSVC flags, .pyd load)."""
+    if os.name != "nt":
+        return
+    patch = HERE.parent / "patch_gsplat_windows.py"
+    if not patch.is_file():
+        print(f"WARNING: missing {patch}; Windows JIT patches skipped", flush=True)
+        return
+    subprocess.run([str(python), str(patch)], check=False)
+
+
+def rebuild_gsplat_cuda(python: Path) -> None:
+    """Force a source/JIT-capable gsplat install when nvcc is present.
+
+    The default PyPI wheel is pure-Python. With CUDA Toolkit nvcc (+ MSVC on PATH),
+    ``--no-build-isolation`` lets torch's cpp_extension compile ops at install/import.
+    """
+    if not gsplat_backend.nvcc_available():
+        print(
+            "nvcc not found: leaving gsplat pure-Python (CUDA ops stay fail-closed).",
+            flush=True,
+        )
+        return
+    if shutil.which("cl") is None and os.name == "nt":
+        print(
+            "WARNING: cl.exe not on PATH. Open a VS x64 Developer shell (vcvars64) "
+            "and re-run this script so gsplat can compile CUDA ops.",
+            flush=True,
+        )
+    home = gsplat_backend.cuda_home()
+    print(f"Rebuilding gsplat==1.5.3 with CUDA toolkit at {home}…", flush=True)
+    env = _cuda_env()
+    # Prefer architectures that match this host when torch reports a device.
+    if "TORCH_CUDA_ARCH_LIST" not in env:
+        env["TORCH_CUDA_ARCH_LIST"] = "8.9;9.0;10.0;12.0"
+    if os.name == "nt":
+        env.setdefault("DISTUTILS_USE_SDK", "1")
+        # Avoid rpcndr.h ``#define small char`` colliding with torch headers.
+        env["CL"] = (env.get("CL", "") + " /Usmall").strip()
+    # Never pull a different torch: keep the LingBot cu128 pin intact.
+    subprocess.run(
+        [
+            str(python),
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "--no-input",
+            "--no-deps",
+            "gsplat==1.5.3",
+        ],
+        check=True,
+        env=env,
+    )
+    _apply_windows_gsplat_patches(python)
+    # Trigger JIT compile once so subsequent imports see a warm extension.
+    jit = subprocess.run(
+        [
+            str(python),
+            "-c",
+            "from gsplat.cuda._backend import _C; print('gsplat_cuda_ops', _C is not None)",
+        ],
+        check=False,
+        env=env,
+    )
+    if jit.returncode != 0:
+        print(
+            "gsplat CUDA ops probe failed; ops stay fail-closed until compile succeeds.",
+            flush=True,
+        )
 
 
 def install_feature_weights(vendor: Path, appdata: Path) -> None:
@@ -190,6 +289,27 @@ def install_weights(destination: Path, vendor: Path | None) -> None:
         print(f"  {name}: OK ({size} bytes)", flush=True)
 
 
+def probe_packages(python: Path) -> None:
+    env = _cuda_env()
+    probe = (
+        "import importlib.util, os, shutil, sys\n"
+        "sys.path.insert(0, r'" + str(HERE.parents[1] / "src").replace("\\", "\\\\") + "')\n"
+        "from splatvr_studio import gsplat_backend\n"
+        "print('spandrel', bool(importlib.util.find_spec('spandrel')))\n"
+        "print('kornia', bool(importlib.util.find_spec('kornia')))\n"
+        "print('gsplat', bool(importlib.util.find_spec('gsplat')))\n"
+        "print('nvcc', gsplat_backend.nvcc_available())\n"
+        "print('cuda_home', gsplat_backend.cuda_home())\n"
+        "print('cuda_ops', gsplat_backend.cuda_ops_available())\n"
+        "print('torch_cuda', end=' ')\n"
+        "try:\n"
+        " import torch; print(torch.version.cuda)\n"
+        "except Exception as e:\n"
+        " print('err', e)\n"
+    )
+    subprocess.run([str(python), "-c", probe], check=False, env=env)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--weights-dir", type=Path, default=default_weights_dir())
@@ -201,10 +321,17 @@ def main() -> int:
     )
     parser.add_argument("--skip-packages", action="store_true")
     parser.add_argument("--skip-weights", action="store_true")
+    parser.add_argument(
+        "--skip-gsplat-rebuild",
+        action="store_true",
+        help="Do not force-rebuild gsplat even when nvcc is present",
+    )
     args = parser.parse_args()
 
     if not args.skip_packages:
         install_packages(lingbot_python())
+        if not args.skip_gsplat_rebuild:
+            rebuild_gsplat_cuda(lingbot_python())
     if not args.skip_weights:
         install_weights(args.weights_dir.resolve(), args.vendor_dir.resolve())
         install_feature_weights(
@@ -213,14 +340,7 @@ def main() -> int:
         )
     if not args.skip_packages:
         # Probe gsplat CUDA ops; never fail the install when nvcc is absent.
-        probe = (
-            "import importlib.util, shutil;\n"
-            "print('spandrel', bool(importlib.util.find_spec('spandrel')));\n"
-            "print('kornia', bool(importlib.util.find_spec('kornia')));\n"
-            "print('gsplat', bool(importlib.util.find_spec('gsplat')));\n"
-            "print('nvcc', bool(shutil.which('nvcc')));\n"
-        )
-        subprocess.run([str(lingbot_python()), "-c", probe], check=False)
+        probe_packages(lingbot_python())
     print("Wave 6B AI install complete.", flush=True)
     return 0
 
