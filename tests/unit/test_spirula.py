@@ -111,6 +111,7 @@ def test_registry_dispatches_cloud_without_requiring_spirula(
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
     monkeypatch.setenv("SPLATVR_SPIRULA_EXE", str(tmp_path / "not-installed.exe"))
     module = importlib.import_module("reconstruct")
+    monkeypatch.setattr(module, "supported_backends", lambda: tuple(module.BACKENDS))
     observed: list[object] = []
 
     def record(*_args: object, **kwargs: object) -> Path:

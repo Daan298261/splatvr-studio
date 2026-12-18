@@ -249,6 +249,10 @@ def continue_check(project: Path, upstream: Path) -> ContinueCheck | None:
     return _continue_check(project, rows, binaries, tools["ooosplatCli"])
 
 
+def _running_on_macos() -> bool:
+    return sys.platform == "darwin"
+
+
 def macos_engine_directory(upstream: Path, architecture: str) -> Path:
     """Locate a native engine payload without PATH or cross-architecture fallback."""
     if architecture not in {"arm64", "x86_64"}:
@@ -258,7 +262,7 @@ def macos_engine_directory(upstream: Path, architecture: str) -> Path:
 
 
 def engine_root(upstream: Path) -> Path:
-    if sys.platform == "darwin":
+    if _running_on_macos():
         return local_path(macos_engine_directory(upstream, platform.machine()))
     return local_path(upstream / "engines")
 
@@ -272,7 +276,7 @@ def engine_tools(upstream: Path) -> dict[str, Path]:
         "ffmpeg": local_path(engines / "ffmpeg/ffmpeg.exe"),
         "brush": local_path(engines / "brush/brush_app.exe"),
     }
-    if sys.platform == "darwin":
+    if _running_on_macos():
         bin_dir = engines / "bin"
         tools = {
             "ooosplatCli": local_path(upstream / "src-tauri/target/debug/splatstudio"),
@@ -286,7 +290,7 @@ def engine_tools(upstream: Path) -> dict[str, Path]:
             "brush": local_path(bin_dir / "brush_app"),
         }
     for path in tools.values():
-        if not path.is_file() or (sys.platform == "darwin" and not os.access(path, os.X_OK)):
+        if not path.is_file() or (_running_on_macos() and not os.access(path, os.X_OK)):
             raise FileNotFoundError(
                 f"Local reconstruction executable missing or not runnable: {path}"
             )
@@ -645,7 +649,7 @@ def reconstruct(
             sys.stderr.flush()
     work = Path(resumed_from["workRoot"]) if resumed_from else durable_work_root(project) / job.name
     native = work / "native"
-    if sys.platform == "darwin" and not resumed_from and not work.is_relative_to(project):
+    if _running_on_macos() and not resumed_from and not work.is_relative_to(project):
         with log.open("a", encoding="utf-8") as stream:
             stream.write("Engine scratch uses the Mac's local disk; exports stay in the project.\n")
             with contextlib.suppress(OSError):
@@ -696,7 +700,7 @@ def reconstruct(
         scratch = work / "tmp"
         scratch.mkdir(exist_ok=True)
         native_env = {**os.environ, "TMP": str(scratch), "TEMP": str(scratch)}
-        if sys.platform == "darwin":
+        if _running_on_macos():
             native_env["TMPDIR"] = str(scratch)
         if mask_settings.mode.active:
             native_env["SPLATSTUDIO_BINARY_MASK_ALPHA"] = "1"
@@ -807,7 +811,7 @@ def reconstruct(
             append_detail_cli(command, quality)
             if mask_settings.mode.active:
                 command.extend(["--brush-alpha-mode", "masked"])
-        if sys.platform == "darwin" and not resumed_from:
+        if _running_on_macos() and not resumed_from:
             append_log_line(log, "1% PreparingEngine: Detecting local graphics devices")
             gpu = macos_recommended_gpu(command, work, native_env, control)
             if gpu is not None:
@@ -1178,7 +1182,7 @@ BACKENDS = {
 
 def supported_backends() -> tuple[str, ...]:
     """The first macOS release uses the native COLMAP/Brush route only."""
-    return (DEFAULT_BACKEND,) if sys.platform == "darwin" else tuple(BACKENDS)
+    return (DEFAULT_BACKEND,) if _running_on_macos() else tuple(BACKENDS)
 
 
 def run_backend(key: str, request: BackendRequest) -> Path:
