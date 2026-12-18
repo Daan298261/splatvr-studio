@@ -78,6 +78,9 @@ def test_short_projects_keep_native_work_inside_the_project(
 def test_deep_projects_use_a_durable_short_root_not_temp(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(checkpoints, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(checkpoints, "MAX_PROJECT_LOCAL_ROOT", len(str(tmp_path)) + 20)
     project = tmp_path / ("deep-folder-" * 8) / "case"
     project.mkdir(parents=True)

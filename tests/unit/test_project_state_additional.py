@@ -146,6 +146,9 @@ def test_unreadable_native_task_records_do_not_invent_jobs(
 def test_long_project_does_not_invent_work_root_without_local_app_data(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(checkpoints, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.delenv("LOCALAPPDATA")
     monkeypatch.setattr(checkpoints, "MAX_PROJECT_LOCAL_ROOT", 1)
     project = tmp_path / "case"

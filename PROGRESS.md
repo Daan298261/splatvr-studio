@@ -14,7 +14,7 @@ Topic branch windows-installer-mvp continues desktop-case-workspace. Follow [AGE
 
 - Tested on Intel macOS with the app's local OOOSplat, FFmpeg and COLMAP. The no-budget masking path no longer passes a removal rate as a target rate or tries to save RGBA as JPEG. The mask path stages private PNGs, stages source snapshots with cooperative cancellation, and exposes the current preparation phase without a made-up percentage.
 - Native subprocesses now honor Stop during preparation and use an isolated process group; on macOS, child groups in the private session are included. Before checkpoints exist, Pause resolves to Stopped. An active reconstruction waits up to two minutes for a checkpoint before stopping; the previous result is preserved.
-- The Intel Mac's two-GPU configuration reproduced the native confirmation error. An offline inspect selects the engine's unambiguous recommended Radeon and logs the choice. Verified a 360° Balanced / 4 FPS fixture passed mask generation and reached COLMAP matching; full reconstruction of the reported project remains unverified because its external drive was not mounted.
+- The Intel Mac's two-GPU configuration reproduced the native confirmation error. An offline inspect selects the engine's unambiguous recommended Radeon and logs the choice. Verified a 360° Balanced / 4 FPS fixture passed mask generation and registered 30 camera views and exported 28,309 verified sparse points; full reconstruction of the reported project remains unverified because its external drive was not mounted.
 - Local focused verification: 39 passing control, linked-source, masking and desktop tests (one Windows-only skip), plus 8 passing native diagnostics/inspection tests. No hosted CI or dependency download.
 
 ## Browser preview detail

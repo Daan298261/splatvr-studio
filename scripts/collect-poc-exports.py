@@ -58,6 +58,7 @@ def build_preview(
     panorama: bool,
     splat_count: int | None = None,
     preview_format: str = "auto",
+    panorama_manifest: Path | None = None,
     minimap_colmap: Path | None = None,
     clip_names: list[str] | None = None,
 ) -> dict[str, str]:
@@ -80,6 +81,7 @@ def build_preview(
             preview_format,
             *(["--panorama-front"] if panorama else []),
             *(["--splat-count", str(splat_count)] if splat_count is not None else []),
+            *(["--panorama-manifest", str(panorama_manifest)] if panorama_manifest else []),
             *(["--minimap-colmap", str(minimap_colmap)] if minimap_colmap is not None else []),
             *(f"--clip-name={name}" for name in (clip_names or [])),
         ],
@@ -115,8 +117,9 @@ def main() -> None:
     if args.outputs == "cloud" and args.preview_upstream is not None:
         parser.error("The HTML preview requires Gaussian splats.")
     run, colmap, output = map(local_path, (args.run, args.colmap, args.output))
-    if colmap.name.lower() != "colmap.exe" or not colmap.is_file():
-        raise ValueError("Select colmap.exe from your verified local engine bundle.")
+    colmap_name = "colmap" if sys.platform == "darwin" else "colmap.exe"
+    if colmap.name.lower() != colmap_name or not colmap.is_file():
+        raise ValueError(f"The verified local engine bundle must contain {colmap_name}.")
     if output.exists():
         raise FileExistsError(output)
     source = local_path(args.external_scene or run / "final.ply")
@@ -217,6 +220,7 @@ def main() -> None:
             preview_model = (
                 local_path(run / "work/panorama-training/sparse/0") if panorama else training_model
             )
+            face_map = preview_model.parents[1] / "manifest.json" if panorama else None
             manifest["preview"] = build_preview(
                 local_path(args.preview_upstream),
                 colmap,
@@ -226,7 +230,9 @@ def main() -> None:
                 panorama=panorama,
                 splat_count=gaussian_info.vertices if gaussian_info is not None else None,
                 preview_format=args.preview_format,
-                minimap_colmap=authority_text,
+                # Coverage coordinates may differ from the trained ERP scene.
+                minimap_colmap=None if panorama else authority_text,
+                panorama_manifest=face_map if face_map and face_map.is_file() else None,
                 clip_names=args.clip_name if len(args.clip_name) > 1 else None,
             )
         (staged / "exports.json").write_text(
