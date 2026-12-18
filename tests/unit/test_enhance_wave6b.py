@@ -207,7 +207,7 @@ def test_gsplat_availability_message_branches(monkeypatch: pytest.MonkeyPatch) -
 def test_resolve_nvcc_and_cuda_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CUDA_HOME", raising=False)
     monkeypatch.delenv("CUDA_PATH", raising=False)
-    monkeypatch.setattr(gsplat_backend.shutil, "which", lambda _name: None)
+    monkeypatch.setattr("splatvr_studio.gsplat_backend.shutil.which", lambda _name: None)
     monkeypatch.setattr(gsplat_backend, "_CUDA_CANDIDATE_ROOTS", (tmp_path / "missing",))
     assert gsplat_backend.resolve_nvcc() is None
     assert gsplat_backend.cuda_home() is None

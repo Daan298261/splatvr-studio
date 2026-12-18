@@ -8,13 +8,10 @@ import shutil
 import sys
 from pathlib import Path
 
-
 # Standard Toolkit layouts plus optional operator-managed extract under AppData.
 _CUDA_CANDIDATE_ROOTS = (
     Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA"),
-    Path(os.environ.get("LOCALAPPDATA") or Path.home())
-    / "SplatVR Studio"
-    / "cuda-toolkit",
+    Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "SplatVR Studio" / "cuda-toolkit",
 )
 
 

@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 def patch_torch_small() -> None:
-    import torch
+    import torch  # type: ignore[import-not-found]
 
     path = (
         Path(torch.__file__).resolve().parent
@@ -30,17 +30,14 @@ def patch_torch_small() -> None:
 
 
 def patch_gsplat_backend() -> None:
-    import gsplat
+    import gsplat  # type: ignore[import-not-found]
 
     path = Path(gsplat.__file__).resolve().parent / "cuda" / "_backend.py"
     text = path.read_text(encoding="utf-8")
     changed = False
 
     old_flags = 'extra_cflags = [opt_level, "-Wno-attributes"]'
-    new_flags = (
-        'extra_cflags = [opt_level] if os.name == "nt" else '
-        '[opt_level, "-Wno-attributes"]'
-    )
+    new_flags = 'extra_cflags = [opt_level] if os.name == "nt" else [opt_level, "-Wno-attributes"]'
     if new_flags not in text and old_flags in text:
         text = text.replace(old_flags, new_flags, 1)
         changed = True
@@ -68,27 +65,32 @@ def patch_gsplat_backend() -> None:
                 verbose=VERBOSE,
             )"""
         # Also match the pre-.pyd-patch variant.
-        old_block_orig = """        if os.path.exists(os.path.join(build_dir, f"{name}.so")) or os.path.exists(
-            os.path.join(build_dir, f"{name}.lib")
-        ):
-            # If the build exists, we assume the extension has been built
-            # and we can load it.
-            _C = load_extension(
-                name=name,
-                sources=sources,
-                extra_cflags=extra_cflags,
-                extra_cuda_cflags=extra_cuda_cflags,
-                extra_include_paths=extra_include_paths,
-                build_directory=build_dir,
-                verbose=VERBOSE,
-            )"""
-        new_block = f"""        # {warm_marker}: load a warm Windows .pyd without invoking cl.exe/JIT.
-        if (
-            os.path.exists(os.path.join(build_dir, f"{{name}}.so"))
-            or os.path.exists(os.path.join(build_dir, f"{{name}}.lib"))
-            or os.path.exists(os.path.join(build_dir, f"{{name}}.pyd"))
-        ):
-            _C = _import_module_from_library(name, build_dir, True)"""
+        old_block_orig = (
+            '        if os.path.exists(os.path.join(build_dir, f"{name}.so"))'
+            " or os.path.exists(\n"
+            '            os.path.join(build_dir, f"{name}.lib")\n'
+            "        ):\n"
+            "            # If the build exists, we assume the extension has been built\n"
+            "            # and we can load it.\n"
+            "            _C = load_extension(\n"
+            "                name=name,\n"
+            "                sources=sources,\n"
+            "                extra_cflags=extra_cflags,\n"
+            "                extra_cuda_cflags=extra_cuda_cflags,\n"
+            "                extra_include_paths=extra_include_paths,\n"
+            "                build_directory=build_dir,\n"
+            "                verbose=VERBOSE,\n"
+            "            )"
+        )
+        new_block = (
+            f"        # {warm_marker}: load warm .pyd without cl.exe/JIT.\n"
+            "        if (\n"
+            '            os.path.exists(os.path.join(build_dir, f"{name}.so"))\n'
+            '            or os.path.exists(os.path.join(build_dir, f"{name}.lib"))\n'
+            '            or os.path.exists(os.path.join(build_dir, f"{name}.pyd"))\n'
+            "        ):\n"
+            "            _C = _import_module_from_library(name, build_dir, True)"
+        )
         if old_block in text:
             text = text.replace(old_block, new_block, 1)
             changed = True

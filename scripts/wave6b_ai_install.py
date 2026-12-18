@@ -26,8 +26,8 @@ for candidate in (HERE.parents[1] / "src", HERE.parents[1]):
         sys.path.insert(0, str(candidate))
         break
 
-from splatvr_studio.enhance import WEIGHTS, default_weights_dir  # noqa: E402
 from splatvr_studio import gsplat_backend  # noqa: E402
+from splatvr_studio.enhance import WEIGHTS, default_weights_dir  # noqa: E402
 
 CHUNK = 8 * 2**20
 RETRIES = 6
