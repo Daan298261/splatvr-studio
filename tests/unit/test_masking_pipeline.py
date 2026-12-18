@@ -69,9 +69,10 @@ def test_mask_preparation_routes_photos_and_budgeted_video(
     prepared = masking.prepare_sources_for_masking(sources, specs, settings=settings, **payload)
     assert prepared == [str(photos), str(work / "mask-prep/0001/frames")]
     assert Path(extractor_args[0]) == engine and extractor_args[3] == "extract"
-    assert extractor_args[-1] == str(plan.allocations[0].frame_removal_fps)
+    assert extractor_args[-1] == str(plan.allocations[0].target_fps)
     assert video.read_bytes() == b"untouched source"
-    assert len(messages) == 2
+    assert len(messages) == 3
+    assert messages[1] == "Extracting frames for masking: input clip.mp4"
     for target in (
         photos / "00.png",
         work / "mask-prep/0001/frames/processed.png",
@@ -190,3 +191,24 @@ def test_mask_inputs_refuse_invalid_controls_and_missing_frames(
             settings=MaskSettings(mode=MaskMode.OFF),
             projection="perspective",
         )
+
+
+def test_extracted_jpeg_is_staged_as_png_with_alpha(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(masking, "import_module", torch_unavailable)
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    frame = frames / "000001.jpg"
+    rgba_fixture(frame)
+    masks = tmp_path / "masks"
+    masking.apply_masks_to_directory(
+        frames,
+        masks,
+        settings=MaskSettings(mode=MaskMode.FILMER_CONE),
+        projection="equirectangular",
+    )
+    assert not frame.exists()
+    with Image.open(frame.with_suffix(".png")) as image:
+        assert image.mode == "RGBA"
+        assert np.any(np.asarray(image)[..., 3] == 0)

@@ -87,7 +87,7 @@ def durable_work_root(project: Path, *, local_app_data: str | None = None) -> Pa
         root = prefer_local
         root.mkdir(parents=True, exist_ok=True)
         reason = "macOS external project; internal engine cache avoids filesystem metadata"
-    elif len(str(candidate)) <= MAX_PROJECT_LOCAL_ROOT:
+    elif sys.platform == "darwin" or len(str(candidate)) <= MAX_PROJECT_LOCAL_ROOT:
         root, reason = candidate, "project-local"
     else:
         base = local_app_data or os.environ.get("LOCALAPPDATA")

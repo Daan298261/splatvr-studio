@@ -26,6 +26,8 @@ from splatvr_studio.lingbot import Installation
 from splatvr_studio.lingbot import home as lingbot_home
 from splatvr_studio.lingbot import status as lingbot_status
 from splatvr_studio.local_files import local_path
+from splatvr_studio.native_process import RunControl, run_supervised
+from splatvr_studio.sharpness import native_quality
 from splatvr_studio.sources import image_set_members
 
 
@@ -355,6 +357,32 @@ def _frame_paths(frames_dir: Path) -> list[Path]:
     )
 
 
+def normalize_mask_frames(frames_dir: Path, *, control: RunControl | None) -> list[Path]:
+    """Use PNG staging files because JPEG cannot carry the trainer's alpha mask."""
+    paths = _frame_paths(frames_dir)
+    stems = [path.stem.casefold() for path in paths]
+    if len(set(stems)) != len(stems):
+        raise ValueError("Masking requires distinct frame names before converting to PNG.")
+    result = []
+    for path in paths:
+        if control is not None:
+            control.check_preparation()
+        if path.suffix.lower() in {".jpg", ".jpeg"}:
+            png = path.with_suffix(".png")
+            temporary = png.with_suffix(".png.partial")
+            try:
+                with Image.open(path) as image:
+                    image.convert("RGB").save(temporary, format="PNG", compress_level=1)
+                temporary.replace(png)
+                path.unlink()
+            finally:
+                temporary.unlink(missing_ok=True)
+            result.append(png)
+        else:
+            result.append(path)
+    return result
+
+
 def _resolve_device(settings: MaskSettings) -> str | None:
     if not settings.mode.needs_neural:
         return None
@@ -390,6 +418,7 @@ def _delegate_auto_mask_script(
     settings: MaskSettings,
     projection: str,
     timeout: int | None = None,
+    control: RunControl | None = None,
 ) -> MaskRunStats:
     vision = vision_python()
     if vision is None:
@@ -414,17 +443,31 @@ def _delegate_auto_mask_script(
         str(settings.dilation_px),
     ]
     # Local Python and packaged script; arguments are not interpreted by a shell.
-    completed = subprocess.run(  # noqa: S603
-        command,
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-    )
+    if control is None:
+        output = subprocess.run(  # noqa: S603
+            command,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        ).stdout
+    else:
+        mask_log = masks_dir / "neural-mask.log"
+        report = run_supervised(
+            command,
+            cwd=masks_dir,
+            env=dict(os.environ),
+            log=mask_log,
+            control=control,
+            checkpoint_pause=False,
+        )
+        if report.exit_code != 0:
+            raise subprocess.CalledProcessError(report.exit_code, command)
+        output = mask_log.read_text(encoding="utf-8", errors="replace")
     import json
 
-    payload = json.loads(completed.stdout.strip().splitlines()[-1])
+    payload = json.loads(output.strip().splitlines()[-1])
     return MaskRunStats(
         frames=int(payload["frames"]),
         masked_mean_fraction=float(payload["maskedMeanFraction"]),
@@ -440,6 +483,7 @@ def apply_masks_to_directory(
     settings: MaskSettings,
     projection: str,
     on_progress: Callable[[str], None] | None = None,
+    control: RunControl | None = None,
 ) -> MaskRunStats:
     settings.validate()
     if not settings.mode.active:
@@ -451,15 +495,18 @@ def apply_masks_to_directory(
         import_module("torch")
     except ImportError:
         if settings.mode.needs_neural:
+            normalize_mask_frames(frames_dir, control=control)
             return _delegate_auto_mask_script(
-                frames_dir, masks_dir, settings=settings, projection=projection
+                frames_dir, masks_dir, settings=settings, projection=projection, control=control
             )
     device = _resolve_device(settings)
-    paths = _frame_paths(frames_dir)
+    paths = normalize_mask_frames(frames_dir, control=control)
     if not paths:
         raise ValueError(f"No frames to mask in {frames_dir}")
     stats: list[MaskFrameStats] = []
     for index, frame in enumerate(paths, 1):
+        if control is not None:
+            control.check_preparation()
         if on_progress:
             on_progress(f"Masking frame {index}/{len(paths)}: {frame.name}")
         keep, rgba_arr = mask_frame(frame, settings=settings, projection=projection, device=device)
@@ -660,6 +707,7 @@ def extract_video_for_masking(
     sampling_fps: float,
     env: dict[str, str],
     log: Path,
+    control: RunControl | None = None,
 ) -> Path:
     """Extract frames with the bundled OOOSplat CLI into ``extract_root/frames``."""
     frames = extract_root / "frames"
@@ -672,10 +720,22 @@ def extract_video_for_masking(
         str(video),
         str(frames),
         "--quality",
-        quality,
+        native_quality(quality),
         "--frame-sampling-fps",
         str(sampling_fps),
     ]
+    if control is not None:
+        report = run_supervised(
+            command,
+            cwd=extract_root,
+            env=env,
+            log=log,
+            control=control,
+            checkpoint_pause=False,
+        )
+        if report.exit_code != 0:
+            raise subprocess.CalledProcessError(report.exit_code, command)
+        return frames
     with log.open("a", encoding="utf-8") as stream:
         # The adapter supplies the verified local OOOSplat binary, never shell text.
         subprocess.run(  # noqa: S603
@@ -705,6 +765,7 @@ def prepare_sources_for_masking(
     env: dict[str, str],
     log: Path,
     on_progress: Callable[[str], None] | None = None,
+    control: RunControl | None = None,
 ) -> list[str]:
     """Extract videos when needed, apply masks, and return paths ready for ``generate``."""
     if not settings.mode.active:
@@ -714,6 +775,8 @@ def prepare_sources_for_masking(
     prep = work / "mask-prep"
     prep.mkdir(parents=True, exist_ok=True)
     for idx, path_str in enumerate(staged):
+        if control is not None:
+            control.check_preparation()
         path = Path(path_str)
         if path.is_dir():
             masks = path.parent / f"{path.name}-colmap-masks"
@@ -723,13 +786,16 @@ def prepare_sources_for_masking(
                 settings=settings,
                 projection=projection,
                 on_progress=on_progress,
+                control=control,
             )
             updated.append(str(path))
             continue
         sample_fps = fps
         if idx in alloc_by_index:
-            sample_fps = alloc_by_index[idx].frame_removal_fps
+            sample_fps = alloc_by_index[idx].target_fps
         root = prep / f"{idx:04d}"
+        if on_progress is not None:
+            on_progress(f"Extracting frames for masking: {path.name}")
         frames = extract_video_for_masking(
             cli,
             engines,
@@ -739,6 +805,7 @@ def prepare_sources_for_masking(
             sampling_fps=sample_fps,
             env=env,
             log=log,
+            control=control,
         )
         masks = root / "masks"
         masks.mkdir(exist_ok=True)
@@ -748,6 +815,7 @@ def prepare_sources_for_masking(
             settings=settings,
             projection=projection,
             on_progress=on_progress,
+            control=control,
         )
         updated.append(str(frames))
     return updated

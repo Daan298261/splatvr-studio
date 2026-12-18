@@ -46,6 +46,7 @@ def test_height_starts_at_165_and_the_first_result_shows_before_the_second_retur
     scripts = Path(__file__).resolve().parents[2] / "scripts"
     monkeypatch.syspath_prepend(str(scripts))
     desktop = importlib.import_module("desktop")
+    monkeypatch.setattr(desktop, "supported_backends", lambda: tuple(desktop.BACKEND_REGISTRY))
     released = threading.Event()
     second_returned = threading.Event()
 
@@ -74,7 +75,7 @@ def test_height_starts_at_165_and_the_first_result_shows_before_the_second_retur
     monkeypatch.setattr(
         desktop,
         "project_sources",
-        lambda _project: [(tmp_path / "clip.mp4", "ab" * 32)],
+        lambda _project, **_kwargs: [(tmp_path / "clip.mp4", "ab" * 32)],
     )
     try:
         app = desktop.CaseWorkspace(root, upstream=str(tmp_path))

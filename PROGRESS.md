@@ -10,6 +10,13 @@ Workspace attachment SplatVR Studio Requirements & Implementation Guide v1.2, 24
 
 Topic branch windows-installer-mvp continues desktop-case-workspace. Follow [AGENTS.md](AGENTS.md), [README.md](README.md) and [BACKLOG.md](BACKLOG.md). The origin is the private GitHub repository Daan298261/splatvr-studio. Run quality gates locally per the owner's instruction to skip hosted CI and GitHub spending.
 
+## Intel Mac run-control recovery
+
+- Tested on Intel macOS with the app's local OOOSplat, FFmpeg and COLMAP. The no-budget masking path no longer passes a removal rate as a target rate or tries to save RGBA as JPEG. The mask path stages private PNGs, stages source snapshots with cooperative cancellation, and exposes the current preparation phase without a made-up percentage.
+- Native subprocesses now honor Stop during preparation and use an isolated process group; on macOS, child groups in the private session are included. Before checkpoints exist, Pause resolves to Stopped. An active reconstruction waits up to two minutes for a checkpoint before stopping; the previous result is preserved.
+- The Intel Mac's two-GPU configuration reproduced the native confirmation error. An offline inspect selects the engine's unambiguous recommended Radeon and logs the choice. Verified a 360° Balanced / 4 FPS fixture passed mask generation and reached COLMAP matching; full reconstruction of the reported project remains unverified because its external drive was not mounted.
+- Local focused verification: 39 passing control, linked-source, masking and desktop tests (one Windows-only skip), plus 8 passing native diagnostics/inspection tests. No hosted CI or dependency download.
+
 ## Browser preview detail
 
 The offline viewer has an optional, bounded supersampling mode. Normal render output is unchanged; two matched raw-PLY/WebGPU browser runs are documented in [OFFLINE-PREVIEW-QUALITY.md](docs/OFFLINE-PREVIEW-QUALITY.md).

@@ -212,3 +212,70 @@ def test_power_request_is_a_noop_without_windows(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr("splatvr_studio.native_process.os.name", "posix")
     with PowerRequest() as request:
         assert not request.acquired
+
+
+def test_pause_without_checkpoint_stops_without_claiming_pause(tmp_path: Path) -> None:
+    control = RunControl()
+    control.request_pause()
+    clock = FakeClock(step=60)
+    with pytest.raises(NativeStopped, match=r"^stopped$"):
+        run_supervised(
+            python("import time; time.sleep(60)"),
+            cwd=tmp_path,
+            env={},
+            log=tmp_path / "run.log",
+            control=control,
+            clock=clock,
+            sleep=clock.sleep,
+        )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+@pytest.mark.parametrize("interrupt", ["stop", "pause"])
+def test_interrupt_scopes_termination_to_owned_process_group(
+    tmp_path: Path, interrupt: str
+) -> None:
+    ready = tmp_path / "ready"
+    leaked = tmp_path / "leaked"
+
+    def interrupt_when_ready() -> None:
+        for _ in range(100):
+            if ready.is_file():
+                getattr(control, f"request_{interrupt}")()
+                return
+            time.sleep(0.02)
+        control.request_stop()
+
+    control = RunControl()
+    child = (
+        "from pathlib import Path; import sys, time;"
+        "Path(sys.argv[1]).touch(); time.sleep(1.0); Path(sys.argv[2]).touch()"
+    )
+    parent = (
+        "import subprocess, sys, time;"
+        f"subprocess.Popen([sys.executable, '-c', {child!r}, *sys.argv[1:]]); time.sleep(60)"
+    )
+    worker = threading.Thread(target=interrupt_when_ready)
+    bystander = subprocess.Popen(python("import time; time.sleep(60)"))
+    worker.start()
+    try:
+        started = time.monotonic()
+        with pytest.raises(NativeStopped, match=r"^stopped$"):
+            run_supervised(
+                [*python(parent), str(ready), str(leaked)],
+                cwd=tmp_path,
+                env={},
+                log=tmp_path / "run.log",
+                control=control,
+                poll_s=0.02,
+                checkpoint_pause=False,
+            )
+        assert ready.is_file()
+        assert time.monotonic() - started < 1
+        time.sleep(1.05)
+        assert not leaked.exists()
+        assert bystander.poll() is None
+    finally:
+        worker.join(timeout=3)
+        bystander.kill()
+        bystander.wait(timeout=5)

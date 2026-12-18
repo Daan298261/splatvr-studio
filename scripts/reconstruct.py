@@ -11,6 +11,7 @@ import contextlib
 import json
 import math
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -248,8 +249,22 @@ def continue_check(project: Path, upstream: Path) -> ContinueCheck | None:
     return _continue_check(project, rows, binaries, tools["ooosplatCli"])
 
 
+def macos_engine_directory(upstream: Path, architecture: str) -> Path:
+    """Locate a native engine payload without PATH or cross-architecture fallback."""
+    if architecture not in {"arm64", "x86_64"}:
+        raise ValueError(f"Unsupported macOS architecture: {architecture}")
+    base = upstream / "engines" / "macos" / architecture
+    return base / ".pixi/envs/default" if architecture == "x86_64" else base
+
+
+def engine_root(upstream: Path) -> Path:
+    if sys.platform == "darwin":
+        return local_path(macos_engine_directory(upstream, platform.machine()))
+    return local_path(upstream / "engines")
+
+
 def engine_tools(upstream: Path) -> dict[str, Path]:
-    engines = upstream / "engines"
+    engines = engine_root(upstream)
     tools = {
         "ooosplatCli": local_path(upstream / "src-tauri/target/debug/splatstudio.exe"),
         "colmap": local_path(engines / "colmap/bin/colmap.exe"),
@@ -257,38 +272,116 @@ def engine_tools(upstream: Path) -> dict[str, Path]:
         "ffmpeg": local_path(engines / "ffmpeg/ffmpeg.exe"),
         "brush": local_path(engines / "brush/brush_app.exe"),
     }
-    if any(not path.is_file() for path in tools.values()):
-        raise FileNotFoundError("The local reconstruction engine is missing or incomplete.")
+    if sys.platform == "darwin":
+        bin_dir = engines / "bin"
+        tools = {
+            "ooosplatCli": local_path(upstream / "src-tauri/target/debug/splatstudio"),
+            "colmap": local_path(
+                engines / "colmap/bin/colmap"
+                if (engines / "colmap/bin/colmap").is_file()
+                else bin_dir / "colmap"
+            ),
+            "ffprobe": local_path(bin_dir / "ffprobe"),
+            "ffmpeg": local_path(bin_dir / "ffmpeg"),
+            "brush": local_path(bin_dir / "brush_app"),
+        }
+    for path in tools.values():
+        if not path.is_file() or (sys.platform == "darwin" and not os.access(path, os.X_OK)):
+            raise FileNotFoundError(
+                f"Local reconstruction executable missing or not runnable: {path}"
+            )
     return tools
 
 
+def macos_recommended_gpu(
+    command: list[str], work: Path, env: dict[str, str], control: RunControl | None
+) -> tuple[str, str] | None:
+    """Get the engine's exact recommended device without creating a generation task."""
+    inspection = command.copy()
+    # Insert before any positional inputs, not after a possible `--` separator.
+    inspection.insert(inspection.index("generate") + 1, "--inspect")
+    inspect_log = work / "engine-inspect.log"
+    inspect_log.write_text("", encoding="utf-8")
+    report = run_supervised(
+        inspection,
+        cwd=work,
+        env=env,
+        log=inspect_log,
+        control=control,
+        idle_limit_s=30.0,
+        checkpoint_pause=False,
+    )
+    if report.exit_code != 0:
+        tail = inspect_log.read_text(encoding="utf-8", errors="replace").strip()
+        raise ValueError(
+            f"GPU preflight failed: {native_failure_message(inspect_log) or tail[:300]}"
+        )
+    gpu = json.loads(inspect_log.read_text(encoding="utf-8"))["gpu"]
+    devices = gpu["devices"]
+    if len(devices) <= 1:
+        return None  # The native engine selects a single device itself.
+    selected = gpu["recommendedDeviceId"]
+    choices = [
+        row
+        for row in devices
+        if row.get("localDeviceId") == selected and row.get("recommended") is True
+    ]
+    if (
+        len(choices) != 1
+        or not isinstance(selected, str)
+        or not re.fullmatch(r"gpu-[0-9a-f]{16}", selected)
+    ):
+        raise ValueError("The engine found multiple GPUs but no unambiguous recommended device.")
+    return selected, str(choices[0]["name"])
+
+
 def _stage_file(
-    source: Path, target: Path, expected_sha256: str, *, allow_hardlink: bool = True
+    source: Path,
+    target: Path,
+    expected_sha256: str,
+    *,
+    allow_hardlink: bool = True,
+    check: Callable[[], None] | None = None,
 ) -> None:
     """Hardlink a verified immutable source on the same volume, falling back to verified copy."""
+    if check is not None:
+        check()
     source, target = local_path(source), local_path(target)
     if target.is_file():
         same_file = os.path.samefile(source, target)
         if allow_hardlink and same_file:
             return
         if not same_file:
-            actual = file_sha256(target) if allow_hardlink else sha256(target)
+            actual = (
+                file_sha256(target, check=check) if allow_hardlink else sha256(target, check=check)
+            )
             if actual == expected_sha256:
                 return
     partial = target.with_name(f".{target.name}.partial")
     with contextlib.suppress(FileNotFoundError):
         partial.unlink()
     try:
+        linked = False
         if allow_hardlink:
             try:
                 os.link(source, partial)
+                linked = True
             except OSError:
-                shutil.copyfile(source, partial)
-                check_source_snapshot(partial, expected_sha256)
-        else:
-            shutil.copyfile(source, partial)
-            if sha256(partial) != expected_sha256:
-                raise ValueError(f"Linked original changed while staging: {source.name}")
+                pass  # Files on a different volume need a private copy.
+        if not linked:
+            with source.open("rb") as src, partial.open("xb") as dst:
+                while True:
+                    if check is not None:
+                        check()
+                    block = src.read(1024 * 1024)
+                    if not block:
+                        break
+                    dst.write(block)
+            if sha256(partial, check=check) != expected_sha256:
+                kind = "Source" if allow_hardlink else "Linked original"
+                raise ValueError(f"{kind} changed while staging: {source.name}")
+        if check is not None:
+            check()
         os.replace(partial, target)
     finally:
         partial.unlink(missing_ok=True)
@@ -309,6 +402,9 @@ def stage_sources_with_specs(
     projection: str,
     *,
     project: Path | None = None,
+    control: RunControl | None = None,
+    on_progress: Callable[[str], None] | None = None,
+    private_photos: bool = False,
 ) -> tuple[list[str], list[ClipSpec], int]:
     """Snapshot imported sources and return ``(staged_paths, video_specs, photo_count)``."""
     folder = work / "sources"
@@ -316,14 +412,26 @@ def stage_sources_with_specs(
     staged: list[str] = []
     specs: list[ClipSpec] = []
     photo_count = 0
+    check = control.check_preparation if control is not None else None
     for index, (source, digest) in enumerate(sources, 1):
+        if check is not None:
+            check()
+        if on_progress is not None:
+            on_progress(f"Staging source {index}/{len(sources)}: {source.name}")
         if source.is_dir():
-            staged_dir = stage_image_set(source, folder / f"{index:04d}-{source.name}")
+            staged_dir = stage_image_set(
+                source,
+                folder / f"{index:04d}-{source.name}",
+                check=check,
+                allow_hardlink=not private_photos,
+            )
             staged.append(str(staged_dir))
             images = sorted(p for p in staged_dir.iterdir() if is_image(p) and p.is_file())
             photo_count += len(images)
             if projection == "equirectangular":
                 for image in images:
+                    if check is not None:
+                        check()
                     width, height = image_size(image)
                     if width != 2 * height:
                         raise ValueError(
@@ -339,7 +447,10 @@ def stage_sources_with_specs(
             target,
             digest,
             allow_hardlink=project is None or source.is_relative_to(project),
+            check=check,
         )
+        if check is not None:
+            check()
         metadata = probe_video(target, executable=str(ffprobe))
         if projection == "equirectangular":
             validate_erp_video(target, metadata)
@@ -363,18 +474,24 @@ def stage_sources_with_specs(
     return staged, specs, photo_count
 
 
-def stage_image_set(source: Path, target: Path) -> Path:
+def stage_image_set(
+    source: Path,
+    target: Path,
+    *,
+    check: Callable[[], None] | None = None,
+    allow_hardlink: bool = True,
+) -> Path:
     """Hardlink or copy a verified project image set into the work root."""
     target.mkdir(parents=True, exist_ok=True)
-    members = image_set_members(source)
+    members = image_set_members(source, check=check)
     wanted = {name for name, _, _ in members}
-    allow_hardlink = not is_referenced_image_set(source)
+    allow_hardlink = allow_hardlink and not is_referenced_image_set(source)
     remove_appledouble_cache(target)
     extra = sorted(path.name for path in target.iterdir() if path.name not in wanted)
     if extra:
         raise ValueError(f"Unexpected files in the staged image set: {', '.join(extra[:3])}")
     for name, image, digest in members:
-        _stage_file(image, target / name, digest, allow_hardlink=allow_hardlink)
+        _stage_file(image, target / name, digest, allow_hardlink=allow_hardlink, check=check)
     remove_appledouble_cache(target)
     return target
 
@@ -432,15 +549,30 @@ def reconstruct(
     max_total_frames: int | None = None,
     mask_settings: MaskSettings | None = None,
     trainer: ExternalTrainer | None = None,
+    on_preparation: Callable[[str], None] | None = None,
 ) -> Path:
     project, upstream = local_path(project), local_path(upstream)
-    sources = project_sources(project)
-    engines = local_path(upstream / "engines")
-    tools = engine_tools(upstream)
-    cli, colmap, ffprobe = tools["ooosplatCli"], tools["colmap"], tools["ffprobe"]
-    binaries = {name: file_sha256(path) for name, path in tools.items()}
-    if trainer is not None:
-        binaries[trainer.key] = file_sha256(trainer.executable)
+    check_preparation = control.check_preparation if control is not None else None
+    try:
+        if on_preparation is not None:
+            on_preparation("Checking source locations and checksums")
+        sources = project_sources(project, check=check_preparation)
+        if on_preparation is not None:
+            on_preparation("Checking the local reconstruction engine")
+        engines = engine_root(upstream)
+        tools = engine_tools(upstream)
+        cli, colmap, ffprobe = tools["ooosplatCli"], tools["colmap"], tools["ffprobe"]
+        binaries = {
+            name: file_sha256(path, check=check_preparation) for name, path in tools.items()
+        }
+        if trainer is not None:
+            binaries[trainer.key] = file_sha256(trainer.executable, check=check_preparation)
+        if check_preparation is not None:
+            check_preparation()
+    except NativeStopped as error:
+        raise RunInterrupted(
+            "Stopped during input checks. Start a new run to retry.", "stopped"
+        ) from error
     source_rows = [[source.name, digest] for source, digest in sources]
     resumed_from = None
     if resume:
@@ -552,11 +684,20 @@ def reconstruct(
     try:
         native.mkdir(parents=True, exist_ok=True)
         staged_sources, clip_specs, photo_count = stage_sources_with_specs(
-            sources, work, ffprobe, projection, project=project
+            sources,
+            work,
+            ffprobe,
+            projection,
+            project=project,
+            control=control,
+            on_progress=lambda line: append_log_line(log, f"0% Created: {line}"),
+            private_photos=mask_settings.mode.active,
         )
         scratch = work / "tmp"
         scratch.mkdir(exist_ok=True)
         native_env = {**os.environ, "TMP": str(scratch), "TEMP": str(scratch)}
+        if sys.platform == "darwin":
+            native_env["TMPDIR"] = str(scratch)
         if mask_settings.mode.active:
             native_env["SPLATSTUDIO_BINARY_MASK_ALPHA"] = "1"
         native_env["SPLATSTUDIO_DETAIL_SHARPNESS"] = mode_from_quality(quality)
@@ -590,7 +731,7 @@ def reconstruct(
                     clip_specs,
                     work=work,
                     cli=cli,
-                    engines=local_path(upstream / "engines"),
+                    engines=engine_root(upstream),
                     settings=mask_settings,
                     projection=projection,
                     quality=quality,
@@ -598,7 +739,8 @@ def reconstruct(
                     budget_plan=budget_plan,
                     env=native_env,
                     log=log,
-                    on_progress=lambda line, _log=log: append_log_line(_log, line),
+                    on_progress=lambda line: append_log_line(log, f"1% PreparingMasks: {line}"),
+                    control=control,
                 )
             manifest_doc = build_ooosplat_input_manifest(
                 [Path(p) for p in staged_sources],
@@ -630,18 +772,12 @@ def reconstruct(
         else:
             budget_plan = None
             if clip_specs and mask_settings.mode.active:
-                budget_plan = allocate_frame_budget(
-                    clip_specs,
-                    quality=quality,
-                    max_total_frames=max_total_frames,
-                    existing_photo_frames=photo_count,
-                )
                 staged_sources = prepare_sources_for_masking(
                     staged_sources,
                     clip_specs,
                     work=work,
                     cli=cli,
-                    engines=local_path(upstream / "engines"),
+                    engines=engine_root(upstream),
                     settings=mask_settings,
                     projection=projection,
                     quality=quality,
@@ -649,7 +785,8 @@ def reconstruct(
                     budget_plan=budget_plan,
                     env=native_env,
                     log=log,
-                    on_progress=lambda line, _log=log: append_log_line(_log, line),
+                    on_progress=lambda line: append_log_line(log, f"1% PreparingMasks: {line}"),
+                    control=control,
                 )
             command = [
                 str(cli),
@@ -670,6 +807,16 @@ def reconstruct(
             append_detail_cli(command, quality)
             if mask_settings.mode.active:
                 command.extend(["--brush-alpha-mode", "masked"])
+        if sys.platform == "darwin" and not resumed_from:
+            append_log_line(log, "1% PreparingEngine: Detecting local graphics devices")
+            gpu = macos_recommended_gpu(command, work, native_env, control)
+            if gpu is not None:
+                gpu_id, gpu_name = gpu
+                command[command.index("generate") + 1 : command.index("generate") + 1] = [
+                    "--gpu",
+                    gpu_id,
+                ]
+                append_log_line(log, f"1% PreparingEngine: Selected {gpu_name}")
         # Point cloud only: stop once validated COLMAP geometry exists; skip Gaussian training.
         sparse_only = outputs == "cloud" or trainer is not None
         supervision = run_native(
@@ -733,6 +880,7 @@ def reconstruct(
                 log=log,
                 control=control,
                 idle_limit_s=EXPORT_IDLE_LIMIT_S,
+                checkpoint_pause=False,
             )
             if exported.exit_code != 0:
                 _record_failure_diagnostic(log, exported, label="export subprocess")
@@ -897,6 +1045,7 @@ class BackendRequest:
     max_total_frames: int | None = None
     mask_settings: MaskSettings | None = None
     prepared_frames: Path | None = None
+    on_preparation: Callable[[str], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -926,6 +1075,7 @@ def _run_colmap(request: BackendRequest, trainer: ExternalTrainer | None = None)
         max_total_frames=request.max_total_frames,
         mask_settings=request.mask_settings,
         trainer=trainer,
+        on_preparation=request.on_preparation,
     )
 
 
@@ -1026,10 +1176,17 @@ BACKENDS = {
 }
 
 
+def supported_backends() -> tuple[str, ...]:
+    """The first macOS release uses the native COLMAP/Brush route only."""
+    return (DEFAULT_BACKEND,) if sys.platform == "darwin" else tuple(BACKENDS)
+
+
 def run_backend(key: str, request: BackendRequest) -> Path:
     backend = BACKENDS.get(key)
     if backend is None:
         raise ValueError(f"Unknown reconstruction backend: {key}")
+    if key not in supported_backends():
+        raise ValueError(f"{backend.label} is not validated on macOS. Choose OOOSplat.")
     if request.outputs not in {"both", "splat", "cloud"} or (
         request.preview and request.outputs == "cloud"
     ):

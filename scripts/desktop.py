@@ -1,4 +1,4 @@
-"""Offline Windows case workspace for the existing SplatVR pipeline."""
+"""Offline SplatVR case workspace for the existing SplatVR pipeline."""
 
 import argparse
 import contextlib
@@ -27,6 +27,7 @@ from reconstruct import (
     continue_check,
     engine_tools,
     run_backend,
+    supported_backends,
 )
 
 from splatvr_studio import dnd, lingbot, lingbot_v2, masking
@@ -87,7 +88,7 @@ INK = "#132c43"
 MUTED = "#51677b"
 GREEN = "#17634f"
 RED = "#a51e28"
-FONT = "Segoe UI"
+FONT = "Helvetica Neue" if sys.platform == "darwin" else "Segoe UI"
 PROJECTIONS = {
     "Perspective (standard video)": "perspective",
     "360° (stitched ERP)": "equirectangular",
@@ -681,9 +682,13 @@ class CaseWorkspace:
             tk.Label(
                 fields,
                 text=(
-                    "Engine unavailable. Reinstall SplatVR Studio."
-                    if self.installed
-                    else "Engine unavailable. Open the installed SplatVR Studio from Start."
+                    "Engine unavailable. See docs/MACOS.md for the local engine setup."
+                    if sys.platform == "darwin"
+                    else (
+                        "Engine unavailable. Reinstall SplatVR Studio."
+                        if self.installed
+                        else "Engine unavailable. Open the installed SplatVR Studio from Start."
+                    )
                 ),
                 bg=PAPER,
                 fg=RED,
@@ -841,7 +846,7 @@ class CaseWorkspace:
         self.backend_box = ttk.Combobox(
             backend_row,
             textvariable=self.backend,
-            values=tuple(BACKENDS),
+            values=tuple(BACKEND_REGISTRY[key].label for key in supported_backends()),
             state="readonly",
             width=30,
         )
@@ -867,10 +872,13 @@ class CaseWorkspace:
         wrap_to_width(backend_note)
         also = tk.Frame(fields, bg=PAPER)
         also.pack(fill="x", pady=(0, 6))
-        for label, variable in (
-            ("Also run LingBot-Map", self.also_v1),
-            ("Also run LingBot-Map v2", self.also_v2),
-        ):
+        toggles = (
+            (LINGBOT_KEY, "Also run LingBot-Map", self.also_v1),
+            (LINGBOT_V2_KEY, "Also run LingBot-Map v2", self.also_v2),
+        )
+        for key, label, variable in toggles:
+            if key not in supported_backends():
+                continue
             option = ttk.Checkbutton(also, text=label, variable=variable)
             option.pack(side="left", padx=(0, 12))
             self.inputs.append(option)
@@ -1744,6 +1752,7 @@ class CaseWorkspace:
                 preview=preview,
                 control=control,
                 on_log=lambda path: self.events.put(("log", path)),
+                on_preparation=lambda step: self.events.put(("preparation", step)),
                 auto_budget=True if learned else auto_budget,
                 mask_settings=None if learned else mask_settings,
                 prepared_frames=frames if learned else None,
@@ -1815,10 +1824,19 @@ class CaseWorkspace:
 
                     def step(command: list[str]) -> None:
                         _stop_frame_extract(control)
-                        subprocess.run(command, check=True)
+                        report = run_supervised(
+                            command,
+                            cwd=project,
+                            env=dict(os.environ),
+                            log=frames.with_suffix(".log"),
+                            control=control,
+                            checkpoint_pause=False,
+                        )
+                        if report.exit_code != 0:
+                            raise subprocess.CalledProcessError(report.exit_code, command)
 
                     lingbot.stage_sources_frames(
-                        project_sources(project),
+                        project_sources(project, check=control.check_preparation),
                         frames,
                         fps,
                         engine_tools(upstream)["ffmpeg"],
@@ -1833,6 +1851,8 @@ class CaseWorkspace:
                     ValueError,
                     subprocess.SubprocessError,
                     lingbot.LingBotInterrupted,
+                    NativeStopped,
+                    NativeHung,
                 ):
                     holder["frames"] = None
 
@@ -1907,6 +1927,7 @@ class CaseWorkspace:
                     "fast",
                     resume=True,
                     on_log=lambda path: self.events.put(("log", path)),
+                    on_preparation=lambda step: self.events.put(("preparation", step)),
                     control=control,
                 ),
             ),
@@ -1939,12 +1960,17 @@ class CaseWorkspace:
     def pause(self) -> None:
         if self.control is not None and self.busy and self.run_can_pause:
             self.control.request_pause()
-            self.activity.set("Pausing after safe checkpoint")
+            self.activity.set("Pause requested")
+            self.detail.set(
+                "Waiting for a safe checkpoint (up to 2 minutes). Before training or "
+                "without a checkpoint, the run stops and keeps existing files."
+            )
 
     def stop(self) -> None:
         if self.control is not None and self.busy:
             self.control.request_stop()
             self.activity.set("Stopping")
+            self.detail.set("Waiting for the current operation to release its files.")
 
     def layout_activity_strip(self) -> None:
         """Place feedback above both views, independent of the scrolling workspace."""
@@ -2041,15 +2067,8 @@ class CaseWorkspace:
             job = jobs.pop()
             try:
                 result = job()
-            except (
-                OSError,
-                ValueError,
-                TypeError,
-                KeyError,
-                AttributeError,
-                subprocess.SubprocessError,
-            ) as error:
-                result = ("error", str(error))
+            except Exception as error:  # noqa: BLE001 - always clear the busy UI on worker failure
+                result = ("error", str(error) or type(error).__name__)
             del job
             events.put(result)
 
@@ -2161,6 +2180,11 @@ class CaseWorkspace:
                 break
             if kind == "log":
                 self.log = value
+            elif kind == "preparation":
+                if self.control is not None and not (
+                    self.control.stop.is_set() or self.control.pause.is_set()
+                ):
+                    self.detail.set(str(value))
             elif kind == "continue":
                 self.on_continue(value)
             elif kind == "resources":
@@ -2192,10 +2216,14 @@ class CaseWorkspace:
             self.tracker = EtaTracker(history=load_history(timing_history_path(), self.history_key))
         estimate = self.tracker.update(progress, time.monotonic())
         paused = self.control is not None and self.control.pause.is_set()
-        if not paused and not (self.control and self.control.stop.is_set()):
-            self.show_working(False)
-            self.percent.set(progress.percent)
-            self.activity.set(progress.label)
+        if paused or (self.control and self.control.stop.is_set()):
+            return
+        self.show_working(
+            progress.percent <= 1
+            and progress.stage in {"Created", "PreparingMasks", "PreparingEngine"}
+        )
+        self.percent.set(progress.percent)
+        self.activity.set(progress.label)
         stage_line, total_line = estimate.lines()
         finish_at = (
             time.strftime("%H:%M", time.localtime(time.time() + estimate.total_remaining_s))
@@ -2444,8 +2472,14 @@ class CaseWorkspace:
         )
         self.resume_button.state(["!disabled"] if can_resume else ["disabled"])
         running = self.busy and self.control is not None
-        self.pause_button.state(["!disabled"] if running and self.run_can_pause else ["disabled"])
-        self.stop_button.state(["!disabled"] if running else ["disabled"])
+        stopping = self.control is not None and self.control.stop.is_set()
+        pausing = self.control is not None and self.control.pause.is_set()
+        self.pause_button.state(
+            ["!disabled"]
+            if running and self.run_can_pause and not (stopping or pausing)
+            else ["disabled"]
+        )
+        self.stop_button.state(["!disabled"] if running and not stopping else ["disabled"])
         self.history_button.state(["disabled"] if self.project is None else ["!disabled"])
         self.sources_button.state(
             ["disabled"] if self.project is None or self.busy else ["!disabled"]

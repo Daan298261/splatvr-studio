@@ -13,11 +13,13 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import signal
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -26,6 +28,8 @@ from typing import Any
 CHECKPOINT_MARKER = "正在保存生成检查点"  # "Saving generation checkpoint" in the native log.
 DEFAULT_IDLE_LIMIT_S = 60 * 60.0
 DEFAULT_POLL_S = 2.0
+PAUSE_GRACE_S = 120.0
+TERMINATE_WAIT_S = 5.0
 
 _ES_CONTINUOUS = 0x80000000
 _ES_SYSTEM_REQUIRED = 0x00000001
@@ -73,6 +77,10 @@ class RunControl:
 
     def request_pause(self) -> None:
         self.pause.set()
+
+    def check_preparation(self) -> None:
+        if self.stop.is_set() or self.pause.is_set():
+            raise NativeStopped("stopped")
 
 
 @dataclass
@@ -223,11 +231,38 @@ _KILL_ON_JOB_CLOSE = 0x2000
 _PROCESS_ALL_ACCESS = 0x1F0FFF
 
 
+def _mac_session_processes(session: int) -> list[tuple[int, float]]:
+    """Read CPU time for the private macOS session, including new child groups."""
+    try:
+        table = subprocess.run(
+            ["/bin/ps", "-ax", "-o", "pid=", "-o", "time="],
+            check=True,
+            timeout=3,
+            capture_output=True,
+            text=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    members = []
+    for row in table.splitlines():
+        try:
+            pid_text, cpu = row.split()
+            pid = int(pid_text)
+            if os.getsid(pid) != session:
+                continue
+            seconds = sum(float(part) * 60**i for i, part in enumerate(cpu.split(":")[::-1]))
+            members.append((pid, seconds))
+        except (OSError, ValueError):
+            continue
+    return members
+
+
 class OwnedTree:
     """The native process and every descendant it starts, scoped by a Job Object."""
 
-    def __init__(self, process: subprocess.Popen[bytes]) -> None:
+    def __init__(self, process: subprocess.Popen[bytes], *, process_group: bool = False) -> None:
         self.process = process
+        self._process_group = process_group
         self._job: int | None = None
         if os.name == "nt":
             self._attach()
@@ -257,9 +292,12 @@ class OwnedTree:
 
     @property
     def scoped(self) -> bool:
-        return self._job is not None
+        return self._job is not None or self._process_group
 
     def activity(self) -> Activity | None:
+        if self._process_group and sys.platform == "darwin":
+            rows = _mac_session_processes(self.process.pid)
+            return Activity(sum(seconds for _, seconds in rows), 0) if rows else None
         if self._job is None:
             return None
         info = _BasicAndIoAccounting()
@@ -280,8 +318,26 @@ class OwnedTree:
         """Terminate only the owned tree."""
         if self._job is not None:
             _kernel32().TerminateJobObject(ctypes.c_void_p(self._job), 1)
+        elif self._process_group:
+            with suppress(ProcessLookupError):
+                os.killpg(self.process.pid, signal.SIGKILL)
+            if sys.platform == "darwin":
+                # A child can move to a new process group inside our private session.
+                for pid, _ in _mac_session_processes(self.process.pid):
+                    with suppress(ProcessLookupError, PermissionError):
+                        if os.getsid(pid) == self.process.pid:
+                            os.kill(pid, signal.SIGKILL)
         elif self.process.poll() is None:
             self.process.kill()
+
+    def terminate_and_wait(self) -> None:
+        self.terminate()
+        try:
+            self.process.wait(TERMINATE_WAIT_S)
+        except subprocess.TimeoutExpired as error:
+            raise OSError(
+                "The engine did not exit after termination; check the engine process."
+            ) from error
 
     def close(self) -> None:
         if self._job is not None:
@@ -297,18 +353,16 @@ def _log_size(log: Path) -> int:
 
 
 @contextmanager
-def _owned(process: subprocess.Popen[bytes]) -> Iterator[OwnedTree]:
-    tree = OwnedTree(process)
+def _owned(process: subprocess.Popen[bytes], *, process_group: bool) -> Iterator[OwnedTree]:
+    tree = OwnedTree(process, process_group=process_group)
     try:
         yield tree
     finally:
-        if process.poll() is None:
-            tree.terminate()
-            try:
-                process.wait(30)
-            except subprocess.TimeoutExpired:
-                process.kill()
-        tree.close()
+        try:
+            if process.returncode is None:
+                tree.terminate_and_wait()
+        finally:
+            tree.close()
 
 
 def run_supervised(
@@ -326,6 +380,7 @@ def run_supervised(
     popen: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
     power: PowerRequest | None = None,
     finish_when: Callable[[], bool] | None = None,
+    checkpoint_pause: bool = True,
 ) -> SupervisionReport:
     """Run a trusted local executable until it ends, is stopped, or truly hangs."""
     control = control or RunControl()
@@ -333,7 +388,11 @@ def run_supervised(
     started = clock()
     samples = 0
     max_idle = 0.0
-    pause_offset: int | None = None
+    pause_offset = max(0, _log_size(log))
+    pause_started: float | None = None
+    if control.stop.is_set() or (control.pause.is_set() and not checkpoint_pause):
+        raise NativeStopped("stopped")
+    process_group = os.name == "posix"
     with power or PowerRequest(), log.open("ab") as output:
         process = popen(
             list(command),
@@ -341,9 +400,10 @@ def run_supervised(
             env=env,
             stdout=output,
             stderr=subprocess.STDOUT,
+            start_new_session=process_group,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
-        with _owned(process) as tree:
+        with _owned(process, process_group=process_group) as tree:
             last_activity = probe(tree)
             last_size = _log_size(log)
             last_change = clock()
@@ -356,9 +416,11 @@ def run_supervised(
                     return SupervisionReport(
                         code, outcome, clock() - started, max_idle, samples, "", timeline.stages
                     )
+                if control.stop.is_set():
+                    tree.terminate_and_wait()
+                    raise NativeStopped("stopped")
                 if finish_when is not None and finish_when():
-                    tree.terminate()
-                    process.wait()
+                    tree.terminate_and_wait()
                     timeline.feed(clock())
                     return SupervisionReport(
                         0,
@@ -369,17 +431,17 @@ def run_supervised(
                         "Stopped after the requested outputs were ready.",
                         timeline.stages,
                     )
-                if control.stop.is_set():
-                    tree.terminate()
-                    process.wait()
-                    raise NativeStopped("stopped")
                 if control.pause.is_set():
-                    if pause_offset is None:
-                        pause_offset = max(0, _log_size(log))
-                    elif checkpoint_completed(appended_text(log, pause_offset)):
-                        tree.terminate()
-                        process.wait()
+                    if pause_started is None:
+                        pause_started = clock()
+                    if checkpoint_pause and checkpoint_completed(appended_text(log, pause_offset)):
+                        tree.terminate_and_wait()
                         raise NativeStopped("paused")
+                    if not checkpoint_pause or clock() - pause_started >= PAUSE_GRACE_S:
+                        tree.terminate_and_wait()
+                        raise NativeStopped("stopped")
+                else:
+                    pause_offset = last_size if last_size >= 0 else 0
                 sleep(poll_s)
                 samples += 1
                 now = clock()
@@ -401,8 +463,7 @@ def run_supervised(
                 idle = now - last_change
                 max_idle = max(max_idle, idle)
                 if idle >= idle_limit_s:
-                    tree.terminate()
-                    process.wait()
+                    tree.terminate_and_wait()
                     raise NativeHung(
                         f"The native engine showed no CPU, disk or log activity for {idle:.0f} s "
                         f"(limit {idle_limit_s:.0f} s). Its checkpoints are kept; resume to retry."

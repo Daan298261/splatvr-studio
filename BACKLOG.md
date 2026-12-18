@@ -4,6 +4,7 @@ Priority is execution order within Phase 0, followed by the guide's P0/P1/P2. Up
 
 | ID | Priority / status | Guide trace | Acceptance criteria |
 |---|---|---|---|
+| STAB-MAC | P0 / VERIFIED locally for start and cancellation; real project pending | FR-005–007, AT-05/06 | Intel Mac: show preparation, stop only owned processes, preserve prior results, and resolve the native dual-GPU confirmation. [Evidence](PROGRESS.md#intel-mac-run-control-recovery). |
 | PREVIEW-DETAIL | Verified offline (sampling) | Browser preview quality | Optional 2x bounded Gaussian sampling; preserve normal pixels and raw PLY export. [Evidence](docs/OFFLINE-PREVIEW-QUALITY.md). |
 | ZERO-01 | P0 / VERIFIED locally | §4, §5, §11, §17 | Record reviewed repositories, actual CLI and license constraints, pinned OOOSplat SHA, wrapper ADR, build instructions and a clean topic branch. |
 | LING-01 | Phase 0 / VERIFIED locally | FR-006/008/013, NFR-001/003/009/010, independent research | Audit pinned LingBot-Map code and exact checkpoint terms. Use matched frames to record Windows SDPA, VRAM, pose and geometry agreement, inspect XYZ/RGB export and exercise a real Brush handoff where feasible. Publish an ADR with an evidence-based go/no-go. This investigation is separate from MVP delivery. [ADR](docs/adr/0003-evaluate-lingbot-map.md) and [results](docs/LINGBOT-MAP-EVIDENCE.md). |
