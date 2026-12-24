@@ -87,7 +87,7 @@ def durable_work_root(project: Path, *, local_app_data: str | None = None) -> Pa
         root = prefer_local
         root.mkdir(parents=True, exist_ok=True)
         reason = "macOS external project; internal engine cache avoids filesystem metadata"
-    elif len(str(candidate)) <= MAX_PROJECT_LOCAL_ROOT:
+    elif sys.platform == "darwin" or len(str(candidate)) <= MAX_PROJECT_LOCAL_ROOT:
         root, reason = candidate, "project-local"
     else:
         base = local_app_data or os.environ.get("LOCALAPPDATA")
@@ -150,7 +150,7 @@ def _pid_alive(pid: object) -> bool:
     if os.name == "nt":
         import ctypes
 
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
         kernel32.OpenProcess.restype = ctypes.c_void_p
         handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
         if not handle:

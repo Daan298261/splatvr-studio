@@ -58,7 +58,7 @@ def test_missing_or_failing_probes_degrade_to_what_is_known() -> None:
     assert low.low_disk and low.text().endswith("Low disk space: free some space before a long run")
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows system counters")
+@pytest.mark.skipif(sys.platform not in {"win32", "darwin"}, reason="OS system counters")
 def test_real_windows_counters_are_plausible(tmp_path: Path) -> None:
     monitor = ResourceMonitor(smi="", runner=lambda _: "")
     time.sleep(0.25)  # CPU load is the busy share of the time since the previous sample.

@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from .local_files import local_path
@@ -22,7 +23,17 @@ def godot_executable() -> Path | None:
     if found:
         return Path(found)
     bundled = TEMPLATE / "bin" / ("Godot.exe" if os.name == "nt" else "Godot")
-    return bundled if bundled.is_file() else None
+    if bundled.is_file():
+        return bundled
+    if sys.platform == "darwin":
+        for candidate in (
+            TEMPLATE / "bin" / "Godot.app" / "Contents" / "MacOS" / "Godot",
+            Path("/Applications/Godot.app/Contents/MacOS/Godot"),
+            Path.home() / "Applications" / "Godot.app" / "Contents" / "MacOS" / "Godot",
+        ):
+            if candidate.is_file():
+                return candidate
+    return None
 
 
 def prepare_project(destination: Path, scene_ply: Path, manifest: Path) -> Path:

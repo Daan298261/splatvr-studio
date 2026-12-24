@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -44,7 +44,7 @@ def clear_sha256_cache() -> None:
         _SHA256_CACHE.clear()
 
 
-def file_sha256(path: Path) -> str:
+def file_sha256(path: Path, *, check: Callable[[], None] | None = None) -> str:
     resolved = local_path(path)
     stat_info = resolved.stat()
     key = (str(resolved), stat_info.st_size, stat_info.st_mtime_ns)
@@ -52,8 +52,9 @@ def file_sha256(path: Path) -> str:
         cached = _SHA256_CACHE.get(key)
     if cached is not None:
         return cached
-    with resolved.open("rb") as file:
-        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    from .sources import sha256
+
+    digest = sha256(resolved, check=check)
     with _SHA256_CACHE_LOCK:
         if len(_SHA256_CACHE) >= _SHA256_CACHE_LIMIT:
             _SHA256_CACHE.clear()
@@ -68,20 +69,25 @@ def project_source(project: Path) -> tuple[Path, str]:
     return sources[0]
 
 
-def project_sources(project: Path) -> list[tuple[Path, str]]:
+def project_sources(
+    project: Path, *, check: Callable[[], None] | None = None
+) -> list[tuple[Path, str]]:
     project = local_path(project)
     manifest = json.loads(local_path(project / "project.json").read_text("utf-8"))
     if not isinstance(manifest, dict) or manifest.get("schemaVersion") not in (1, 2, 3, 4):
         raise ValueError("Choose an imported SplatVR project with manifest version 1, 2, 3 or 4.")
     if manifest["schemaVersion"] == 1:
-        return [_project_source(project, manifest.get("source"), ("source",))]
+        return [_project_source(project, manifest.get("source"), ("source",), check=check)]
     if manifest["schemaVersion"] in (3, 4):
         if manifest["schemaVersion"] == 4 and "sources" not in manifest:
             raise ValueError(
                 "Choose an imported SplatVR project with a version 1 to 4 source list."
             )
         return _mixed_sources(
-            project, manifest.get("sources"), allow_references=manifest["schemaVersion"] == 4
+            project,
+            manifest.get("sources"),
+            allow_references=manifest["schemaVersion"] == 4,
+            check=check,
         )
     entries = manifest.get("sources")
     from .sources import MAX_SETS
@@ -89,7 +95,7 @@ def project_sources(project: Path) -> list[tuple[Path, str]]:
     if not isinstance(entries, list) or not 2 <= len(entries) <= MAX_SETS:
         raise ValueError(f"A multi-clip project must contain 2 to {MAX_SETS} sources.")
     sources = [
-        _project_source(project, entry, ("source", f"{index:04d}"))
+        _project_source(project, entry, ("source", f"{index:04d}"), check=check)
         for index, entry in enumerate(entries, 1)
     ]
     if len({digest for _, digest in sources}) != len(sources):
@@ -98,7 +104,11 @@ def project_sources(project: Path) -> list[tuple[Path, str]]:
 
 
 def _mixed_sources(
-    project: Path, entries: object, *, allow_references: bool = False
+    project: Path,
+    entries: object,
+    *,
+    allow_references: bool = False,
+    check: Callable[[], None] | None = None,
 ) -> list[tuple[Path, str]]:
     """Schema 3/4: videos and image sets (folders); image sets are returned as directories."""
     from .sources import MAX_SETS, verify_image_set
@@ -106,10 +116,14 @@ def _mixed_sources(
     if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_SETS:
         raise ValueError(f"A project must contain 1 to {MAX_SETS} sources.")
     sources = [
-        verify_image_set(project, entry, index, allow_references=allow_references)
+        verify_image_set(project, entry, index, allow_references=allow_references, check=check)
         if isinstance(entry, dict) and entry.get("type") == "images"
         else _project_source(
-            project, entry, ("source", f"{index:04d}"), allow_references=allow_references
+            project,
+            entry,
+            ("source", f"{index:04d}"),
+            allow_references=allow_references,
+            check=check,
         )
         for index, entry in enumerate(entries, 1)
     ]
@@ -123,8 +137,15 @@ def project_has_images(project: Path) -> bool:
 
 
 def _project_source(
-    project: Path, entry: object, prefix: tuple[str, ...], *, allow_references: bool = False
+    project: Path,
+    entry: object,
+    prefix: tuple[str, ...],
+    *,
+    allow_references: bool = False,
+    check: Callable[[], None] | None = None,
 ) -> tuple[Path, str]:
+    if check is not None:
+        check()
     if not isinstance(entry, dict) or entry.get("type") != "video":
         raise ValueError("Reconstruction requires an imported local video.")
     name = entry.get("relativePath")
@@ -156,9 +177,9 @@ def _project_source(
     if referenced:
         from .sources import sha256
 
-        digest = sha256(source)
+        digest = sha256(source, check=check)
     else:
-        digest = file_sha256(source)
+        digest = file_sha256(source, check=check)
     if entry.get("sha256") != digest:
         raise ValueError("Source checksum differs from the project. Import the current file again.")
     return source, digest

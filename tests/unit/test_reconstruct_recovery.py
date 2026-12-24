@@ -21,6 +21,8 @@ def recon(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     scripts = Path(__file__).resolve().parents[2] / "scripts"
     monkeypatch.syspath_prepend(str(scripts))
     module = importlib.import_module("reconstruct")
+    # These compatibility fixtures create the Windows tool layout even on macOS.
+    monkeypatch.setattr(module, "_running_on_macos", lambda: False)
     monkeypatch.setattr(module, "probe_video", lambda *_, **__: None)
     return module
 

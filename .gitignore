@@ -21,6 +21,8 @@ coverage.xml
 *.ply
 *.exe
 *.dll
+*.dylib
+src/vendor/
 *.pdb
 *.zip
 *.7z

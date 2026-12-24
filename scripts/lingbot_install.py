@@ -112,6 +112,8 @@ def main() -> int:
     inst.marker.unlink(missing_ok=True)
     if shutil.disk_usage(inst.root).free < FREE_BYTES:
         raise SystemExit(f"LingBot-Map needs about 16 GB free under {inst.root}.")
+    if limit := lingbot.platform_limit():
+        raise SystemExit(limit)
     python = base_python(args.python)
     say(2, "creating the isolated Python environment")
     if not inst.python.is_file():

@@ -1,4 +1,4 @@
-"""Offline Windows case workspace for the existing SplatVR pipeline."""
+"""Offline SplatVR case workspace for the existing SplatVR pipeline."""
 
 import argparse
 import contextlib
@@ -17,16 +17,19 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any, cast
 
 from reconstruct import (
-    BACKENDS as BACKEND_REGISTRY,
-)
-from reconstruct import (
+    AUTO_BACKEND,
     DEFAULT_BACKEND,
     BackendRequest,
     ContinueCheck,
     RunInterrupted,
+    automatic_backend,
     continue_check,
     engine_tools,
     run_backend,
+    supported_backends,
+)
+from reconstruct import (
+    BACKENDS as BACKEND_REGISTRY,
 )
 
 from splatvr_studio import dnd, lingbot, lingbot_v2, masking
@@ -87,7 +90,7 @@ INK = "#132c43"
 MUTED = "#51677b"
 GREEN = "#17634f"
 RED = "#a51e28"
-FONT = "Segoe UI"
+FONT = "Helvetica Neue" if sys.platform == "darwin" else "Segoe UI"
 PROJECTIONS = {
     "Perspective (standard video)": "perspective",
     "360° (stitched ERP)": "equirectangular",
@@ -99,7 +102,11 @@ PRESETS = {
     "Ultra detail": "ultra",
 }
 # Backend choices and execution share the same registry as the CLI.
-BACKENDS = {backend.label: key for key, backend in BACKEND_REGISTRY.items()}
+AUTO_BACKEND_LABEL = "Auto (Spirulae preferred)"
+BACKENDS = {
+    AUTO_BACKEND_LABEL: AUTO_BACKEND,
+    **{backend.label: key for key, backend in BACKEND_REGISTRY.items()},
+}
 LINGBOT_KEY = "lingbot-map"
 LINGBOT = BACKEND_REGISTRY[LINGBOT_KEY].label
 LINGBOT_INSTALL = (
@@ -377,7 +384,7 @@ class CaseWorkspace:
         self.want_cloud = tk.BooleanVar(value=True)
         self.want_splats = tk.BooleanVar(value=True)
         self.run_can_pause = False
-        self.backend = tk.StringVar(value=BACKEND_REGISTRY[DEFAULT_BACKEND].label)
+        self.backend = tk.StringVar(value=AUTO_BACKEND_LABEL)
         self.backend_note = tk.StringVar(value="")
         self.method_card = tk.StringVar(value="")
         self.also_v1 = tk.BooleanVar(value=False)
@@ -438,6 +445,8 @@ class CaseWorkspace:
         self.preset.trace_add("write", lambda *_: self.update_budget_hint())
         self.preset.trace_add("write", lambda *_: self.refresh_method_card())
         self.projection.trace_add("write", lambda *_: self.refresh_method_card())
+        self.mask_mode.trace_add("write", lambda *_: self.refresh_method_card())
+        self.want_splats.trace_add("write", lambda *_: self.refresh_method_card())
         self.also_v1.trace_add("write", lambda *_: self.refresh_method_card())
         self.also_v2.trace_add("write", lambda *_: self.refresh_method_card())
         self.backend.trace_add("write", lambda *_: self.refresh_method_card())
@@ -592,7 +601,7 @@ class CaseWorkspace:
         )
         project_status.pack(fill="x")
         wrap_to_width(project_status)
-        self.switch_button = ttk.Button(bar, text="Projects\u2026", command=self.show_start)
+        self.switch_button = ttk.Button(bar, text="Browse projects\u2026", command=self.show_start)
         self.switch_button.pack(side="right", anchor="n")
         self.sources_button = ttk.Button(bar, text="Sources\u2026", command=self.show_sources)
         self.sources_button.pack(side="right", anchor="n", padx=(0, 7))
@@ -681,9 +690,13 @@ class CaseWorkspace:
             tk.Label(
                 fields,
                 text=(
-                    "Engine unavailable. Reinstall SplatVR Studio."
-                    if self.installed
-                    else "Engine unavailable. Open the installed SplatVR Studio from Start."
+                    "Engine unavailable. See docs/MACOS.md for the local engine setup."
+                    if sys.platform == "darwin"
+                    else (
+                        "Engine unavailable. Reinstall SplatVR Studio."
+                        if self.installed
+                        else "Engine unavailable. Open the installed SplatVR Studio from Start."
+                    )
                 ),
                 bg=PAPER,
                 fg=RED,
@@ -841,7 +854,10 @@ class CaseWorkspace:
         self.backend_box = ttk.Combobox(
             backend_row,
             textvariable=self.backend,
-            values=tuple(BACKENDS),
+            values=(
+                AUTO_BACKEND_LABEL,
+                *(BACKEND_REGISTRY[key].label for key in supported_backends()),
+            ),
             state="readonly",
             width=30,
         )
@@ -850,8 +866,8 @@ class CaseWorkspace:
         self.inputs.append(self.backend_box)
         self.tips.add(
             self.backend_box,
-            "Use OOOSplat for your first run. Other methods may need separately prepared "
-            "local tools and do not support every input type.",
+            "Auto prefers Spirulae for supported perspective splats. OOOSplat handles 360, "
+            "masking and point-cloud-only jobs.",
         )
         backend_note = tk.Label(
             fields,
@@ -867,10 +883,13 @@ class CaseWorkspace:
         wrap_to_width(backend_note)
         also = tk.Frame(fields, bg=PAPER)
         also.pack(fill="x", pady=(0, 6))
-        for label, variable in (
-            ("Also run LingBot-Map", self.also_v1),
-            ("Also run LingBot-Map v2", self.also_v2),
-        ):
+        toggles = (
+            (LINGBOT_KEY, "Also run LingBot-Map", self.also_v1),
+            (LINGBOT_V2_KEY, "Also run LingBot-Map v2", self.also_v2),
+        )
+        for key, label, variable in toggles:
+            if key not in supported_backends():
+                continue
             option = ttk.Checkbutton(also, text=label, variable=variable)
             option.pack(side="left", padx=(0, 12))
             self.inputs.append(option)
@@ -913,6 +932,14 @@ class CaseWorkspace:
             fields, text="Include offline preview", variable=self.preview
         )
         self.preview_check.pack(anchor="w")
+        quick_export = ttk.Button(fields, text="Splat only (no preview)", command=self.splat_only)
+        quick_export.pack(anchor="w", pady=(2, 0))
+        self.inputs.append(quick_export)
+        self.tips.add(
+            quick_export,
+            "Export only the full Gaussian splat and camera poses. Keep the chosen "
+            "quality; skip the separate RGB cloud and HTML preview.",
+        )
 
         activity = section(right, "Run activity")
         activity.pack(fill="x", pady=(0, 12))
@@ -974,8 +1001,7 @@ class CaseWorkspace:
             self.dropin_button,
             self.alignment_button,
         ]
-        if sys.platform != "darwin":
-            result_buttons.append(self.godot_button)
+        result_buttons.append(self.godot_button)
         self.button_grid(actions, tuple(result_buttons))
         for widget, hint in (
             (self.switch_button, "Return to the list of projects."),
@@ -1161,6 +1187,15 @@ class CaseWorkspace:
         self.work_view.pack_forget()
         self.start_view.pack(fill="both", expand=True)
         self.view = "start"
+        # Keep the current (possibly failed) project selected. Browsing is navigation,
+        # not a request to discard its sources or start a new reconstruction.
+        for index, (project, _summary) in enumerate(self.recent_rows):
+            if project == self.project:
+                iid = str(index)
+                self.recent_table.selection_set(iid)
+                self.recent_table.focus(iid)
+                self.recent_table.see(iid)
+                break
 
     def show_work(self) -> None:
         self.start_view.pack_forget()
@@ -1184,12 +1219,14 @@ class CaseWorkspace:
             )
             self.recent_rows.append((project, summary))
         self.recent_empty.set("" if self.recent_rows else "No recent projects yet.")
-        first = self.recent_rows[0] if self.recent_rows else None
-        self.last_unfinished = first[0] if first and first[1] and first[1].unfinished else None
-        if first is not None and self.last_unfinished is not None and first[1] is not None:
-            summary = first[1]
+        unfinished = [row for row in self.recent_rows if row[1] and row[1].unfinished]
+        candidate = next((row for row in unfinished if row[0] == self.project), None)
+        candidate = candidate or (unfinished[0] if unfinished else None)
+        self.last_unfinished = candidate[0] if candidate else None
+        if candidate is not None and candidate[1] is not None:
+            project, summary = candidate
             self.start_banner.set(
-                f"{first[0].name}: {summary.describe()}\n"
+                f"{project.name}: {summary.describe()}\n"
                 f"Original settings: {summary.settings_text()}\n"
                 "Continue run picks up from the last valid checkpoint."
             )
@@ -1201,7 +1238,11 @@ class CaseWorkspace:
     def open_selected(self) -> None:
         selected = self.recent_table.selection()
         if selected:
-            self.open_project(self.recent_rows[int(selected[0])][0])
+            project = self.recent_rows[int(selected[0])][0]
+            if project == self.project:
+                self.show_work()
+            else:
+                self.open_project(project)
 
     def open_last_unfinished(self) -> None:
         if self.last_unfinished is not None:
@@ -1493,7 +1534,10 @@ class CaseWorkspace:
     def choose_project(self) -> None:
         if self.busy:
             return
-        path = filedialog.askdirectory(parent=self.root, title="Open a SplatVR project")
+        options = {"parent": self.root, "title": "Open a SplatVR project", "mustexist": True}
+        if self.project is not None and self.project.parent.is_dir():
+            options["initialdir"] = str(self.project.parent)
+        path = filedialog.askdirectory(**options)
         if path:
             self.open_project(Path(path))
 
@@ -1656,7 +1700,7 @@ class CaseWorkspace:
             )
         if not methods:
             if self.backend.get() in {LINGBOT, LINGBOT_V2}:
-                self.backend.set(next(iter(BACKENDS)))
+                self.backend.set(AUTO_BACKEND_LABEL)
             return
         if (
             "ooosplat" in methods
@@ -1726,11 +1770,20 @@ class CaseWorkspace:
                 preview=preview,
                 control=control,
                 on_log=lambda path: self.events.put(("log", path)),
+                on_preparation=lambda step: self.events.put(("preparation", step)),
                 auto_budget=True if learned else auto_budget,
                 mask_settings=None if learned else mask_settings,
                 prepared_frames=frames if learned else None,
             ),
         )
+
+    def splat_only(self) -> None:
+        if self.busy:
+            return
+        self.want_cloud.set(False)
+        self.want_splats.set(True)
+        self.preview.set(False)
+        self.refresh_controls()
 
     def refresh_method_card(self) -> None:
         if not hasattr(self, "method_card"):
@@ -1744,6 +1797,14 @@ class CaseWorkspace:
 
     def chosen_methods(self, projection: str) -> list[str]:
         primary = BACKENDS[self.backend.get()]
+        if primary == AUTO_BACKEND:
+            primary, reason = automatic_backend(
+                projection=projection,
+                outputs="splat" if self.want_splats.get() else "cloud",
+                masked=DESKTOP_VALUES.get(self.mask_mode.get(), MaskMode.OFF.value)
+                != MaskMode.OFF.value,
+            )
+            self.backend_note.set(reason)
         selected = [primary]
         if self.also_v1.get():
             selected.append("lingbot-map")
@@ -1757,9 +1818,9 @@ class CaseWorkspace:
         for name in methods:
             problem = ""
             if name == "lingbot-map":
-                problem = lingbot.status()
+                problem = lingbot.platform_limit() or lingbot.status()
             elif name == "lingbot-map-v2":
-                problem = lingbot_v2.status()
+                problem = lingbot_v2.platform_limit() or lingbot_v2.status()
             elif name == "spirula":
                 problem = BACKEND_REGISTRY[name].availability()
             if problem:
@@ -1797,10 +1858,19 @@ class CaseWorkspace:
 
                     def step(command: list[str]) -> None:
                         _stop_frame_extract(control)
-                        subprocess.run(command, check=True)
+                        report = run_supervised(
+                            command,
+                            cwd=project,
+                            env=dict(os.environ),
+                            log=frames.with_suffix(".log"),
+                            control=control,
+                            checkpoint_pause=False,
+                        )
+                        if report.exit_code != 0:
+                            raise subprocess.CalledProcessError(report.exit_code, command)
 
                     lingbot.stage_sources_frames(
-                        project_sources(project),
+                        project_sources(project, check=control.check_preparation),
                         frames,
                         fps,
                         engine_tools(upstream)["ffmpeg"],
@@ -1815,6 +1885,8 @@ class CaseWorkspace:
                     ValueError,
                     subprocess.SubprocessError,
                     lingbot.LingBotInterrupted,
+                    NativeStopped,
+                    NativeHung,
                 ):
                     holder["frames"] = None
 
@@ -1889,6 +1961,7 @@ class CaseWorkspace:
                     "fast",
                     resume=True,
                     on_log=lambda path: self.events.put(("log", path)),
+                    on_preparation=lambda step: self.events.put(("preparation", step)),
                     control=control,
                 ),
             ),
@@ -1921,12 +1994,17 @@ class CaseWorkspace:
     def pause(self) -> None:
         if self.control is not None and self.busy and self.run_can_pause:
             self.control.request_pause()
-            self.activity.set("Pausing after safe checkpoint")
+            self.activity.set("Pause requested")
+            self.detail.set(
+                "Waiting for a safe checkpoint (up to 2 minutes). Before training or "
+                "without a checkpoint, the run stops and keeps existing files."
+            )
 
     def stop(self) -> None:
         if self.control is not None and self.busy:
             self.control.request_stop()
             self.activity.set("Stopping")
+            self.detail.set("Waiting for the current operation to release its files.")
 
     def layout_activity_strip(self) -> None:
         """Place feedback above both views, independent of the scrolling workspace."""
@@ -2023,15 +2101,8 @@ class CaseWorkspace:
             job = jobs.pop()
             try:
                 result = job()
-            except (
-                OSError,
-                ValueError,
-                TypeError,
-                KeyError,
-                AttributeError,
-                subprocess.SubprocessError,
-            ) as error:
-                result = ("error", str(error))
+            except Exception as error:  # noqa: BLE001 - always clear the busy UI on worker failure
+                result = ("error", str(error) or type(error).__name__)
             del job
             events.put(result)
 
@@ -2143,6 +2214,11 @@ class CaseWorkspace:
                 break
             if kind == "log":
                 self.log = value
+            elif kind == "preparation":
+                if self.control is not None and not (
+                    self.control.stop.is_set() or self.control.pause.is_set()
+                ):
+                    self.detail.set(str(value))
             elif kind == "continue":
                 self.on_continue(value)
             elif kind == "resources":
@@ -2174,10 +2250,14 @@ class CaseWorkspace:
             self.tracker = EtaTracker(history=load_history(timing_history_path(), self.history_key))
         estimate = self.tracker.update(progress, time.monotonic())
         paused = self.control is not None and self.control.pause.is_set()
-        if not paused and not (self.control and self.control.stop.is_set()):
-            self.show_working(False)
-            self.percent.set(progress.percent)
-            self.activity.set(progress.label)
+        if paused or (self.control and self.control.stop.is_set()):
+            return
+        self.show_working(
+            progress.percent <= 1
+            and progress.stage in {"Created", "PreparingMasks", "PreparingEngine"}
+        )
+        self.percent.set(progress.percent)
+        self.activity.set(progress.label)
         stage_line, total_line = estimate.lines()
         finish_at = (
             time.strftime("%H:%M", time.localtime(time.time() + estimate.total_remaining_s))
@@ -2392,7 +2472,7 @@ class CaseWorkspace:
             self.activity.set("Action stopped")
             self.detail.set(str(value).splitlines()[0][:380] if value else "See the native log.")
         self.update_project_bar()
-        if kind in {"project", "interrupted"}:
+        if kind in {"project", "interrupted"} or (kind == "error" and self.resumable):
             self.check_continue()
         else:
             self.continue_token = None
@@ -2426,8 +2506,14 @@ class CaseWorkspace:
         )
         self.resume_button.state(["!disabled"] if can_resume else ["disabled"])
         running = self.busy and self.control is not None
-        self.pause_button.state(["!disabled"] if running and self.run_can_pause else ["disabled"])
-        self.stop_button.state(["!disabled"] if running else ["disabled"])
+        stopping = self.control is not None and self.control.stop.is_set()
+        pausing = self.control is not None and self.control.pause.is_set()
+        self.pause_button.state(
+            ["!disabled"]
+            if running and self.run_can_pause and not (stopping or pausing)
+            else ["disabled"]
+        )
+        self.stop_button.state(["!disabled"] if running and not stopping else ["disabled"])
         self.history_button.state(["disabled"] if self.project is None else ["!disabled"])
         self.sources_button.state(
             ["disabled"] if self.project is None or self.busy else ["!disabled"]
@@ -2453,11 +2539,24 @@ class CaseWorkspace:
 
     def choose_backend(self) -> None:
         key = BACKENDS[self.backend.get()]
+        if key == AUTO_BACKEND:
+            self.refresh_method_card()
+            return
         backend = BACKEND_REGISTRY[key]
         problem = backend.availability()
         self.backend_note.set(problem or backend.note)
         if not backend.selectable:
             self.backend.set(BACKEND_REGISTRY[DEFAULT_BACKEND].label)
+        mac_limit = ""
+        if key == LINGBOT_KEY:
+            mac_limit = lingbot.platform_limit()
+        elif key == LINGBOT_V2_KEY:
+            mac_limit = lingbot_v2.platform_limit()
+        if mac_limit:
+            self.backend.set(BACKEND_REGISTRY[DEFAULT_BACKEND].label)
+            self.backend_note.set(mac_limit)
+            self.refresh_method_card()
+            return
         if problem and key == LINGBOT_KEY:
             self.backend.set(BACKEND_REGISTRY[DEFAULT_BACKEND].label)
             if not self.busy and messagebox.askyesno(

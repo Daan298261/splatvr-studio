@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -40,9 +41,13 @@ def _checked_work_root(project: Path, record: dict[str, Any]) -> Path | None:
         return None
     recorded = Path(record["path"])
     expected = [project / "cache" / "work"]
+    token = hashlib.sha256(str(project.resolve()).lower().encode()).hexdigest()[:16]
     if base := os.environ.get("LOCALAPPDATA"):
-        token = hashlib.sha256(str(project.resolve()).lower().encode()).hexdigest()[:16]
         expected.append(Path(base) / "SplatVR" / "work" / token)
+    elif sys.platform == "darwin":
+        from splatvr_studio.app_paths import data_directory
+
+        expected.append(data_directory() / "work" / token)
     if not recorded.is_absolute() or recorded not in expected:
         return None
     return local_path(recorded)

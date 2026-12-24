@@ -8,6 +8,7 @@ import importlib
 import json
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -20,6 +21,8 @@ def recon(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     scripts = Path(__file__).resolve().parents[2] / "scripts"
     monkeypatch.syspath_prepend(str(scripts))
     module = importlib.import_module("reconstruct")
+    # These compatibility fixtures create the Windows tool layout even on macOS.
+    monkeypatch.setattr(module, "_running_on_macos", lambda: False)
     monkeypatch.setattr(module, "probe_video", lambda *_, **__: None)
     monkeypatch.setattr(module, "vram_preflight_warning", lambda *_, **__: None)
     return module
@@ -188,3 +191,39 @@ def test_reconstruct_ultra_records_ntstatus_exit_without_silently_lowering_quali
     assert "3221225477 (0xC0000005)" in log_text
     assert "last stage: FeatureExtraction" in log_text
     assert not (log_path.parent / "result").exists()
+
+
+def test_macos_gpu_preflight_uses_explicit_engine_recommendation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recon: ModuleType
+) -> None:
+    from splatvr_studio.native_process import RunControl, SupervisionReport
+
+    device = "gpu-164af06b6ce7e487"
+    control = RunControl()
+
+    def inspect(command: list[str], **kwargs: Any) -> SupervisionReport:
+        assert command[command.index("generate") + 1] == "--inspect"
+        assert kwargs["control"] is control and kwargs["checkpoint_pause"] is False
+        kwargs["log"].write_text(
+            json.dumps(
+                {
+                    "gpu": {
+                        "devices": [
+                            {"localDeviceId": device, "name": "Radeon", "recommended": True},
+                            {
+                                "localDeviceId": "gpu-31b16e0cc8a43e20",
+                                "name": "Intel",
+                                "recommended": False,
+                            },
+                        ],
+                        "recommendedDeviceId": device,
+                    }
+                }
+            )
+        )
+        return SupervisionReport(0, "completed", 0.1, 0, 1)
+
+    monkeypatch.setattr(recon, "run_supervised", inspect)
+    command = ["engine", "--engine-dir", "/local", "generate", "fixture.mp4"]
+    assert recon.macos_recommended_gpu(command, tmp_path, {}, control) == (device, "Radeon")
+    assert "--inspect" not in command

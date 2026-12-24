@@ -58,6 +58,7 @@ def build_preview(
     panorama: bool,
     splat_count: int | None = None,
     preview_format: str = "auto",
+    panorama_manifest: Path | None = None,
     minimap_colmap: Path | None = None,
     clip_names: list[str] | None = None,
 ) -> dict[str, str]:
@@ -80,6 +81,7 @@ def build_preview(
             preview_format,
             *(["--panorama-front"] if panorama else []),
             *(["--splat-count", str(splat_count)] if splat_count is not None else []),
+            *(["--panorama-manifest", str(panorama_manifest)] if panorama_manifest else []),
             *(["--minimap-colmap", str(minimap_colmap)] if minimap_colmap is not None else []),
             *(f"--clip-name={name}" for name in (clip_names or [])),
         ],
@@ -115,8 +117,9 @@ def main() -> None:
     if args.outputs == "cloud" and args.preview_upstream is not None:
         parser.error("The HTML preview requires Gaussian splats.")
     run, colmap, output = map(local_path, (args.run, args.colmap, args.output))
-    if colmap.name.lower() != "colmap.exe" or not colmap.is_file():
-        raise ValueError("Select colmap.exe from your verified local engine bundle.")
+    colmap_name = "colmap" if sys.platform == "darwin" else "colmap.exe"
+    if colmap.name.lower() != colmap_name or not colmap.is_file():
+        raise ValueError(f"The verified local engine bundle must contain {colmap_name}.")
     if output.exists():
         raise FileExistsError(output)
     source = local_path(args.external_scene or run / "final.ply")
@@ -155,19 +158,31 @@ def main() -> None:
             math.isfinite(coord) for center in camera_centers for coord in center
         ):
             raise ValueError("Authoritative images.bin has no finite camera poses.")
-        convert_model(colmap, model, sparse, "PLY")
-        sparse_info = validate_ply(sparse, "sparse")
-        if trained and not training_matches:
-            seed = Path(work) / "training-seed.ply"
-            convert_model(colmap, training_model, seed, "PLY")
-            if sha256(seed) != sparse_info.sha256:
-                raise ValueError("Gaussian training seed and authoritative XYZ/RGB cloud differ.")
+        # Splat-only does not need a derived RGB PLY. Still verify provenance:
+        # identical source seed binaries don't need two equivalent conversions.
+        same_seed = training_hashes is not None and (
+            hashes["points3D.bin"] == training_hashes["points3D.bin"]
+        )
+        needs_ply = args.outputs != "splat" or (trained and not same_seed)
+        sparse_info = None
+        if needs_ply:
+            convert_model(colmap, model, sparse, "PLY")
+            sparse_info = validate_ply(sparse, "sparse")
+            if trained and not training_matches:
+                seed = Path(work) / "training-seed.ply"
+                convert_model(colmap, training_model, seed, "PLY")
+                if sha256(seed) != sparse_info.sha256:
+                    raise ValueError(
+                        "Gaussian training seed and authoritative XYZ/RGB cloud differ."
+                    )
+        seed_digest = sparse_info.sha256 if trained and sparse_info is not None else None
         manifest: dict[str, object] = {
             "schemaVersion": 1,
             "sourceModelSha256": hashes,
             "trainingModelByteMatch": training_matches,
             "trainingModelSha256": training_hashes,
-            "trainingSeedPlySha256": sparse_info.sha256 if trained else None,
+            "trainingSeedPlySha256": seed_digest,
+            "trainingSeedPoints3DBinSha256": hashes["points3D.bin"] if trained else None,
             "coordinateFrame": {
                 "world": "colmap-reconstruction",
                 "scale": "arbitrary",
@@ -196,13 +211,15 @@ def main() -> None:
                 **asdict(gaussian_info),
             }
         if args.outputs != "splat":
+            if sparse_info is None:
+                raise ValueError("Point cloud export is missing.")
             manifest["points"] = {
                 "path": sparse.name,
                 "format": "colmap-sparse-rgb-ply",
                 **asdict(sparse_info),
             }
         else:
-            sparse.unlink()
+            sparse.unlink(missing_ok=True)
         authority_text: Path | None = None
         if len(args.clip_name) > 1:
             authority_text = Path(work) / "authoritative"
@@ -217,6 +234,7 @@ def main() -> None:
             preview_model = (
                 local_path(run / "work/panorama-training/sparse/0") if panorama else training_model
             )
+            face_map = preview_model.parents[1] / "manifest.json" if panorama else None
             manifest["preview"] = build_preview(
                 local_path(args.preview_upstream),
                 colmap,
@@ -226,7 +244,9 @@ def main() -> None:
                 panorama=panorama,
                 splat_count=gaussian_info.vertices if gaussian_info is not None else None,
                 preview_format=args.preview_format,
-                minimap_colmap=authority_text,
+                # Coverage coordinates may differ from the trained ERP scene.
+                minimap_colmap=None if panorama else authority_text,
+                panorama_manifest=face_map if face_map and face_map.is_file() else None,
                 clip_names=args.clip_name if len(args.clip_name) > 1 else None,
             )
         (staged / "exports.json").write_text(

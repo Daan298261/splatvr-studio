@@ -206,3 +206,39 @@ def test_external_work_root_setup_does_not_replace_record_on_error(
         checkpoints.durable_work_root(project)
     assert old.read_bytes() == before
     assert blocked.read_bytes() == b"existing file"
+
+
+def test_stop_during_staging_does_not_publish_partial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from splatvr_studio.native_process import NativeStopped, RunControl
+    from splatvr_studio.sources import sha256
+
+    reconstruct = _reconstruct(monkeypatch)
+    original = tmp_path / "big.mp4"
+    original.write_bytes(b"abc" * (1024 * 1024))
+    checksum = sha256(original)
+    target = tmp_path / "snapshot.mp4"
+    target.write_bytes(b"previous")
+    control = RunControl()
+    calls = 0
+
+    def stop_after_read() -> None:
+        nonlocal calls
+        calls += 1
+        # The previous snapshot consumes two checks; the first block is then copied.
+        if calls == 5:
+            control.request_stop()
+        control.check_preparation()
+
+    with pytest.raises(NativeStopped, match="stopped"):
+        reconstruct._stage_file(
+            original,
+            target,
+            checksum,
+            check=stop_after_read,
+            allow_hardlink=False,
+        )
+    assert sha256(original) == checksum
+    assert target.read_bytes() == b"previous"
+    assert not (tmp_path / ".snapshot.mp4.partial").exists()

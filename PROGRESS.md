@@ -1,10 +1,29 @@
 # Phase 0 progress and handoff
 
+## macOS Windows-parity preview
+
+Intel and Apple Silicon share this source on `feat/macos-windows-parity`. The Intel app was rebuilt as build 8 from the existing local x86_64 engines and installed over `/Applications/SplatVR Studio.app`; the previous build 7 remains at `/Applications/SplatVR Studio build7 backup.app`. The bundled launcher starts Tk and the COLMAP/Brush/FFmpeg health check. Live Mac counters reported CPU, RAM and free disk. Drag-and-drop loads the pinned tkinterdnd2 0.7.0 Intel tkdnd build. Keep-awake starts `/usr/bin/caffeinate`. Recent projects use `~/Library/Application Support/SplatVR`.
+
+Local `scripts/verify.sh` on this Intel Mac passed format, lint, types, unit tests (377 passed, 4 skipped, 85% branch-aware coverage), integration, contract, build, startup, doctor, e2e and secret scan. The dependency scan still reports the existing Pillow 13.0.0 advisory CVE-2026-137940.
+
+Apple Silicon uses the same builder and docs, but this Intel Mac cannot compile arm64 engines. Rebuild that preview on a native Silicon Mac. LingBot-Map v1/v2 still need CUDA and fail closed. Spirula needs a local binary. Vive viewing stays on Windows. COLMAP health still reports a commit mismatch while COLMAP 4.2.1 itself starts. No new reconstruction or headset pass was run.
+
+## macOS recovery navigation
+
+Intel macOS bundled Python/Tk verified that Browse projects selects the current project and Open selected returns to it without resetting project state. Four focused tests cover navigation, the existing-directory picker, preserving the active unfinished project, and the checkpoint check after an engine failure. No reconstruction was started.
+
 ## Baseline
 
 Workspace attachment SplatVR Studio Requirements & Implementation Guide v1.2, 24 pages. SHA-256 c093a4c4c2325fe02d506b25ea6edc3b8e1c6c634bbce4b6010d246c4e1c2366. The attachment remains under the parent workspace's .codex-attachments directory. The cover identifies v1.2 and running headers show v1.1. Use the supplied document and its stable FR/NFR/AT references.
 
 Topic branch windows-installer-mvp continues desktop-case-workspace. Follow [AGENTS.md](AGENTS.md), [README.md](README.md) and [BACKLOG.md](BACKLOG.md). The origin is the private GitHub repository Daan298261/splatvr-studio. Run quality gates locally per the owner's instruction to skip hosted CI and GitHub spending.
+
+## Intel Mac run-control recovery
+
+- Tested on Intel macOS with the app's local OOOSplat, FFmpeg and COLMAP. The no-budget masking path no longer passes a removal rate as a target rate or tries to save RGBA as JPEG. The mask path stages private PNGs, stages source snapshots with cooperative cancellation, and exposes the current preparation phase without a made-up percentage.
+- Native subprocesses now honor Stop during preparation and use an isolated process group; on macOS, child groups in the private session are included. Before checkpoints exist, Pause resolves to Stopped. An active reconstruction waits up to two minutes for a checkpoint before stopping; the previous result is preserved.
+- The Intel Mac's two-GPU configuration reproduced the native confirmation error. An offline inspect selects the engine's unambiguous recommended Radeon and logs the choice. Verified a 360° Balanced / 4 FPS fixture passed mask generation and registered 30 camera views and exported 28,309 verified sparse points; full reconstruction of the reported project remains unverified because its external drive was not mounted.
+- Local focused verification: 39 passing control, linked-source, masking and desktop tests (one Windows-only skip), plus 8 passing native diagnostics/inspection tests. No hosted CI or dependency download.
 
 ## Browser preview detail
 
@@ -113,6 +132,11 @@ Sharp-frame selection keeps a spread of the sharper frames when a LingBot photo 
 2. Stage recovery shipped in Preview19; INST-02/UX-02 in Preview20. PERF-01, STAB-02, multi-clip 360°, LingBot-Map and drag-and-drop shipped in Preview22. Next: Brush training time on 360° (it dominates ERP runs), LingBot checkpoints for resume, a real OLE drag test, then the open lock-screen, reboot, disk-full and OOM tests. Native dual-fisheye input remains future work. Existing stitched ERP results can exercise the viewer packaging path.
 3. Pin a compatible Godot/GDGS pair and exercise an attached HTC Vive. SteamVR OpenXR runtime is installed. No attached Vive was detected. Use a real viewer-only station for air-gap and portability tests. See [risks](docs/RISKS.md). `pack-vive` and `viewer/godot` now prepare that file from a Gaussian result; the unit tests above do not close POC-03 or VR-01.
 4. Validate the installer on a separate clean offline Windows machine. Complete redistribution review, full network-isolation checks, stage recovery and image-folder intake. Deferred AI and Unity work remain outside this phase.
+
+## Spirulae preferred on compatible Windows jobs (2026-12-18)
+
+- The Windows Desktop and CLI select Spirulae automatically for perspective splats with a local trainer installed. Auto selects OOOSplat before launch for ERP, masking, cloud-only and resume. Explicit engine selection still works; a failed Spirula run does not silently switch engines.
+- The installed VRPC executable matches the previously validated fork SHA-256. The upstream project supports broader input and meshing, but this adapter does not yet expose those capabilities. See [ADR 0016](docs/adr/0016-reconstruction-backend-registry.md).
 
 ## Backend registry and Spirula (2026-12-05)
 

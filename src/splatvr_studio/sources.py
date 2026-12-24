@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import struct
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -118,9 +119,17 @@ def _jpeg_size(stream: BinaryIO) -> tuple[int, int]:
         seek(length - 2, 1)
 
 
-def sha256(path: Path) -> str:
+def sha256(path: Path, *, check: Callable[[], None] | None = None) -> str:
     with local_path(path).open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        if check is None:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = hashlib.sha256()
+        while True:
+            check()
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                return digest.hexdigest()
+            digest.update(chunk)
 
 
 def _copy_and_sha256(source: Path, target: Path) -> str:
@@ -528,7 +537,12 @@ def _import_sets(
 
 
 def _image_set_members(
-    project: Path, folder: Path, entry: dict[str, object], *, referenced: bool
+    project: Path,
+    folder: Path,
+    entry: dict[str, object],
+    *,
+    referenced: bool,
+    check: Callable[[], None] | None = None,
 ) -> list[tuple[str, Path, str]]:
     images = entry.get("images")
     if not isinstance(images, list) or not MIN_SET_IMAGES <= len(images) <= MAX_IMAGES:
@@ -555,7 +569,7 @@ def _image_set_members(
         )
         if not image.is_file() or not is_image(image):
             raise ValueError(f"Imported photo is missing: {name}")
-        digest = sha256(image)
+        digest = sha256(image, check=check)
         if digest != row.get("sha256"):
             raise ValueError(f"Photo checksum differs from the project: {name}")
         result.append((name, image, digest))
@@ -565,7 +579,12 @@ def _image_set_members(
 
 
 def verify_image_set(
-    project: Path, entry: dict[str, object], index: int, *, allow_references: bool = False
+    project: Path,
+    entry: dict[str, object],
+    index: int,
+    *,
+    allow_references: bool = False,
+    check: Callable[[], None] | None = None,
 ) -> tuple[Path, str]:
     """Re-hash every listed photo before the set can be used."""
     name = entry.get("relativePath")
@@ -588,7 +607,7 @@ def verify_image_set(
     marker = local_path(folder / _LINKED_SET)
     if referenced != marker.is_file():
         raise ValueError("Image set storage mode differs from the project manifest.")
-    _image_set_members(project, folder, entry, referenced=referenced)
+    _image_set_members(project, folder, entry, referenced=referenced, check=check)
     return folder, str(entry["sha256"])
 
 
@@ -596,14 +615,16 @@ def is_referenced_image_set(folder: Path) -> bool:
     return local_path(folder / _LINKED_SET).is_file()
 
 
-def image_set_members(folder: Path) -> list[tuple[str, Path, str]]:
+def image_set_members(
+    folder: Path, *, check: Callable[[], None] | None = None
+) -> list[tuple[str, Path, str]]:
     """Return (managed name, real input path, SHA-256) for exactly the selected photos."""
     folder = local_path(folder)
     if not is_referenced_image_set(folder):
         from .reconstruction import file_sha256
 
         items = [local_path(p) for p in sorted(folder.iterdir()) if is_image(p) and p.is_file()]
-        return [(p.name, p, file_sha256(p)) for p in items]
+        return [(p.name, p, file_sha256(p, check=check)) for p in items]
 
     if len(folder.parents) < 3 or folder.parent.parent.name != "source":
         raise ValueError("Linked image set is not inside a SplatVR project.")
@@ -619,7 +640,7 @@ def image_set_members(folder: Path) -> list[tuple[str, Path, str]]:
             and entry.get("storage") == "reference"
             and entry.get("relativePath") == rel
         ):
-            return _image_set_members(project, folder, entry, referenced=True)
+            return _image_set_members(project, folder, entry, referenced=True, check=check)
     raise ValueError("Linked image set is missing from the project manifest.")
 
 

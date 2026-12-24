@@ -111,6 +111,8 @@ def main() -> int:
     print(lingbot_v2.LICENSE_NOTICE, flush=True)
     if not args.accept_license:
         raise SystemExit("Pass --accept-license after reading the CC BY-NC 4.0 and FAIR terms.")
+    if limit := lingbot_v2.platform_limit():
+        raise SystemExit(limit)
     inst = lingbot_v2.installation(args.root)
     inst.root.mkdir(parents=True, exist_ok=True)
     if not lingbot_v2.status(inst):

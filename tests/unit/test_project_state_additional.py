@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -17,8 +18,14 @@ def test_recent_location_unset_and_saved_rows_are_filtered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("LOCALAPPDATA")
-    with pytest.raises(OSError, match="LOCALAPPDATA"):
-        recent_path()
+    if sys.platform == "darwin":
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        assert (
+            recent_path() == tmp_path / "Library/Application Support/SplatVR/recent-projects.json"
+        )
+    else:
+        with pytest.raises(OSError, match="LOCALAPPDATA"):
+            recent_path()
     assert recent() == []
 
     real = tmp_path / "existing"
@@ -146,6 +153,9 @@ def test_unreadable_native_task_records_do_not_invent_jobs(
 def test_long_project_does_not_invent_work_root_without_local_app_data(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(checkpoints, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.delenv("LOCALAPPDATA")
     monkeypatch.setattr(checkpoints, "MAX_PROJECT_LOCAL_ROOT", 1)
     project = tmp_path / "case"

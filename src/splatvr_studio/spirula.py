@@ -13,7 +13,9 @@ from .sparse_only import MODEL_FILES, authoritative_model
 
 ID = "spirula"
 LABEL = "Spirulae-Splat (experimental) · COLMAP + Spirula"
-INSTALL_HELP = "Set SPLATVR_SPIRULA_EXE to the absolute path of a local spirula.exe."
+INSTALL_HELP = (
+    "Set SPLATVR_SPIRULA_EXE to the absolute path of a local spirula.exe or spirula binary."
+)
 PRESETS = {
     "fast": (3000, 250_000),
     "balanced": (7000, 750_000),
@@ -23,10 +25,9 @@ PRESETS = {
 
 
 def executable() -> Path:
-    default = Path(os.environ.get("LOCALAPPDATA") or Path.home())
-    default = (
-        default / "SplatVR Studio" / "spirula" / ("spirula.exe" if os.name == "nt" else "spirula")
-    )
+    from .app_paths import studio_directory
+
+    default = studio_directory("spirula", "spirula.exe" if os.name == "nt" else "spirula")
     raw = os.environ.get("SPLATVR_SPIRULA_EXE", str(default)).strip()
     if not raw or not Path(raw).is_absolute():
         raise FileNotFoundError(INSTALL_HELP)

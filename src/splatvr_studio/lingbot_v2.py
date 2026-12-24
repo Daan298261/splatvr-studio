@@ -81,7 +81,19 @@ def home() -> Path:
     override = os.environ.get("SPLATVR_LINGBOT_V2_HOME")
     if override:
         return Path(override)
-    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "SplatVR Studio" / "lingbot-map-v2"
+    from .app_paths import studio_directory
+
+    return studio_directory("lingbot-map-v2")
+
+
+def platform_limit() -> str:
+    """Empty when this OS can host the CUDA LingBot v2 runtime."""
+    if lingbot.platform_limit():
+        return (
+            "LingBot-Map v2 needs an NVIDIA CUDA GPU. This Mac uses OOOSplat"
+            " (CPU COLMAP + Brush Metal)."
+        )
+    return ""
 
 
 def installation(root: Path | None = None) -> lingbot.Installation:
