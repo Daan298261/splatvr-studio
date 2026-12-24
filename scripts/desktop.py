@@ -1001,8 +1001,7 @@ class CaseWorkspace:
             self.dropin_button,
             self.alignment_button,
         ]
-        if sys.platform != "darwin":
-            result_buttons.append(self.godot_button)
+        result_buttons.append(self.godot_button)
         self.button_grid(actions, tuple(result_buttons))
         for widget, hint in (
             (self.switch_button, "Return to the list of projects."),
@@ -1819,9 +1818,9 @@ class CaseWorkspace:
         for name in methods:
             problem = ""
             if name == "lingbot-map":
-                problem = lingbot.status()
+                problem = lingbot.platform_limit() or lingbot.status()
             elif name == "lingbot-map-v2":
-                problem = lingbot_v2.status()
+                problem = lingbot_v2.platform_limit() or lingbot_v2.status()
             elif name == "spirula":
                 problem = BACKEND_REGISTRY[name].availability()
             if problem:
@@ -2548,6 +2547,16 @@ class CaseWorkspace:
         self.backend_note.set(problem or backend.note)
         if not backend.selectable:
             self.backend.set(BACKEND_REGISTRY[DEFAULT_BACKEND].label)
+        mac_limit = ""
+        if key == LINGBOT_KEY:
+            mac_limit = lingbot.platform_limit()
+        elif key == LINGBOT_V2_KEY:
+            mac_limit = lingbot_v2.platform_limit()
+        if mac_limit:
+            self.backend.set(BACKEND_REGISTRY[DEFAULT_BACKEND].label)
+            self.backend_note.set(mac_limit)
+            self.refresh_method_card()
+            return
         if problem and key == LINGBOT_KEY:
             self.backend.set(BACKEND_REGISTRY[DEFAULT_BACKEND].label)
             if not self.busy and messagebox.askyesno(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -17,8 +18,14 @@ def test_recent_location_unset_and_saved_rows_are_filtered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("LOCALAPPDATA")
-    with pytest.raises(OSError, match="LOCALAPPDATA"):
-        recent_path()
+    if sys.platform == "darwin":
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        assert (
+            recent_path() == tmp_path / "Library/Application Support/SplatVR/recent-projects.json"
+        )
+    else:
+        with pytest.raises(OSError, match="LOCALAPPDATA"):
+            recent_path()
     assert recent() == []
 
     real = tmp_path / "existing"

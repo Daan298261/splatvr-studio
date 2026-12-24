@@ -1,5 +1,13 @@
 # Phase 0 progress and handoff
 
+## macOS Windows-parity preview
+
+Intel and Apple Silicon share this source on `feat/macos-windows-parity`. The Intel app was rebuilt as build 8 from the existing local x86_64 engines and installed over `/Applications/SplatVR Studio.app`; the previous build 7 remains at `/Applications/SplatVR Studio build7 backup.app`. The bundled launcher starts Tk and the COLMAP/Brush/FFmpeg health check. Live Mac counters reported CPU, RAM and free disk. Drag-and-drop loads the pinned tkinterdnd2 0.7.0 Intel tkdnd build. Keep-awake starts `/usr/bin/caffeinate`. Recent projects use `~/Library/Application Support/SplatVR`.
+
+Local `scripts/verify.sh` on this Intel Mac passed format, lint, types, unit tests (377 passed, 4 skipped, 85% branch-aware coverage), integration, contract, build, startup, doctor, e2e and secret scan. The dependency scan still reports the existing Pillow 13.0.0 advisory CVE-2026-137940.
+
+Apple Silicon uses the same builder and docs, but this Intel Mac cannot compile arm64 engines. Rebuild that preview on a native Silicon Mac. LingBot-Map v1/v2 still need CUDA and fail closed. Spirula needs a local binary. Vive viewing stays on Windows. COLMAP health still reports a commit mismatch while COLMAP 4.2.1 itself starts. No new reconstruction or headset pass was run.
+
 ## macOS recovery navigation
 
 Intel macOS bundled Python/Tk verified that Browse projects selects the current project and Open selected returns to it without resetting project state. Four focused tests cover navigation, the existing-directory picker, preserving the active unfinished project, and the checkpoint check after an engine failure. No reconstruction was started.

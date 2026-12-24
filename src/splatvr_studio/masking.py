@@ -406,7 +406,7 @@ def _resolve_device(settings: MaskSettings) -> str | None:
             capture_output=True,
             text=True,
             check=False,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
         return probe.stdout.strip() or "cpu"
 
@@ -450,7 +450,7 @@ def _delegate_auto_mask_script(
             capture_output=True,
             text=True,
             timeout=timeout,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         ).stdout
     else:
         mask_log = masks_dir / "neural-mask.log"
@@ -635,7 +635,7 @@ def _extract_sample_frame(ffmpeg: Path, video: Path, target: Path) -> None:
                 capture_output=True,
                 check=False,
                 timeout=35,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
             )
         except subprocess.TimeoutExpired as error:
             raise RuntimeError("The video sample did not decode within 35 seconds.") from error
@@ -745,7 +745,7 @@ def extract_video_for_masking(
             check=True,
             stdout=stream,
             stderr=subprocess.STDOUT,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
     return frames
 

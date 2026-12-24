@@ -7,7 +7,9 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows Tk desktop workspace")
+pytestmark = pytest.mark.skipif(
+    sys.platform not in {"win32", "darwin"}, reason="Tk desktop workspace"
+)
 
 # One Tcl interpreter per test process, as in the app. Creating a fresh Tk() for every test
 # made Tcl start-up fail intermittently ("couldn't read file .../init.tcl") once earlier
@@ -343,14 +345,14 @@ def test_backend_selector_explains_unavailable_backends(
         app = desktop.CaseWorkspace(root, upstream=str(tmp_path))
         assert app.capture_height.get() == "165"
         names = list(desktop.BACKENDS)
-        assert app.backend.get() == names[0] and app.backend_note.get() == ""
+        assert app.backend.get() == names[0]
         assert tuple(app.backend_box.cget("values")) == tuple(names)
-        assert names[1] == desktop.LINGBOT
-        assert names[2].endswith("unavailable")
-        app.backend.set(names[2])
-        app.backend_box.event_generate("<<ComboboxSelected>>")
-        root.update()
-        assert app.backend.get() == names[0]  # Never left on an unusable backend.
+        assert names[1] == desktop.BACKEND_REGISTRY[desktop.DEFAULT_BACKEND].label
+        assert names[2] == desktop.LINGBOT
+        hybrid = next(name for name in names if name.endswith("unavailable"))
+        app.backend.set(hybrid)
+        app.choose_backend()
+        assert app.backend.get() == names[1]  # Never left on an unusable backend.
         assert "ADR 0003" in app.backend_note.get()
         # LingBot-Map not installed: the install is offered, and declining keeps OOOSplat.
         monkeypatch.setenv("SPLATVR_LINGBOT_HOME", str(tmp_path / "lingbot"))
@@ -362,25 +364,32 @@ def test_backend_selector_explains_unavailable_backends(
 
         monkeypatch.setattr(desktop.messagebox, "askyesno", decline)
         app.backend.set(desktop.LINGBOT)
-        app.backend_box.event_generate("<<ComboboxSelected>>")
-        root.update()
-        assert app.backend.get() == names[0] and not app.busy
-        assert app.backend_note.get() == desktop.lingbot.NOT_INSTALLED
-        assert len(offers) == 1 and "offline" in offers[0] and "9 GB" in offers[0]
+        app.choose_backend()
+        assert app.backend.get() == names[1] and not app.busy
+        if sys.platform == "darwin":
+            assert "NVIDIA CUDA GPU" in app.backend_note.get()
+            assert offers == []
+        else:
+            assert app.backend_note.get() == desktop.lingbot.NOT_INSTALLED
+            assert len(offers) == 1 and "offline" in offers[0] and "9 GB" in offers[0]
         # Installed: it stays selected and explains its limits.
         monkeypatch.setattr(desktop.lingbot, "status", lambda *_: "")
         app.backend.set(desktop.LINGBOT)
         app.choose_backend()
-        assert app.backend.get() == desktop.LINGBOT
-        assert "ADR 0008" in app.backend_note.get() and "SfM" in app.backend_note.get()
+        if sys.platform == "darwin":
+            assert app.backend.get() == names[1]
+            assert "NVIDIA CUDA GPU" in app.backend_note.get()
+        else:
+            assert app.backend.get() == desktop.LINGBOT
+            assert "ADR 0008" in app.backend_note.get() and "SfM" in app.backend_note.get()
         # Spirula has no network installer and does not silently fall back.
         monkeypatch.setenv("SPLATVR_SPIRULA_EXE", str(tmp_path / "spirula.exe"))
         app.backend.set(next(name for name in names if name.startswith("Spirulae-Splat")))
         app.choose_backend()
         assert app.backend.get().startswith("Spirulae-Splat")
         assert "SPLATVR_SPIRULA_EXE" in app.backend_note.get()
-        assert len(offers) == 1
-        app.backend.set(names[0])
+        assert len(offers) == (0 if sys.platform == "darwin" else 1)
+        app.backend.set(names[1])
         app.choose_backend()
         assert app.backend_note.get() == ""
     finally:

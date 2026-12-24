@@ -1,14 +1,15 @@
 # macOS preview candidate
 
-Target: native arm64 on Apple Silicon with macOS 15 or later. This is a local development
-preview, not a signed or self-contained download. This page documents Apple Silicon. See [the separate Intel build](MACOS-INTEL.md) for x86_64. Do not copy Windows binaries into the macOS runtime.
+Target: native arm64 on Apple Silicon with macOS 15 or later, from the same
+SplatVR source as the Intel preview. This is a local development preview, not a
+signed or self-contained download. See [the Intel build](MACOS-INTEL.md) for
+x86_64. Do not copy Windows binaries into the macOS runtime.
 
-The first reconstruction backend is OOOSplat: CPU COLMAP for camera poses and Brush on Metal
-for Gaussian training. The same project format, source admission, outputs, checkpoint
-validation and offline HTML viewer are used. LingBot v1/v2 and Spirula are deliberately
-unavailable in the Mac selector until their native runtimes are verified. No claim is made
-about speed or quality parity. Export for a separate Windows Vive PC is distinct from running
-a headset on macOS, which is not supported by this preview.
+The reconstruction default is OOOSplat: CPU COLMAP for camera poses and Brush on
+Metal for Gaussian training. The desktop selector lists the same backends as
+Windows. LingBot-Map v1/v2 need an NVIDIA CUDA GPU and fail closed on Mac.
+Spirula runs only when a local `spirula` binary is present. Vive headset viewing
+stays on a Windows PC; Mac can still export the Vive package.
 
 ## Prepare the Mac (build-time internet only)
 
@@ -22,14 +23,17 @@ git -C "$HOME/ooosplat-splatvr-mac" switch --detach d6ae37b46d507f67889a8da66070
 bash scripts/prepare-macos-engine.sh "$HOME/ooosplat-splatvr-mac"
 python3 -m venv .venv-mac
 .venv-mac/bin/python -m pip install numpy==2.4.6 pillow==13.0.0
-PYTHONPATH=src .venv-mac/bin/python scripts/build-macos-app.py "$HOME/ooosplat-splatvr-mac" "$HOME/SplatVR-mac-preview"
+PYTHONPATH=src .venv-mac/bin/python scripts/build-macos-app.py "$HOME/ooosplat-splatvr-mac" "$HOME/SplatVR-mac-preview" --build-number 8
 open "$HOME/SplatVR-mac-preview/SplatVR Studio.app"
 ```
 
-The app points to the exact local Python and engine used to build it. Keep those in place.
-It does not download components when launched. Use the Browse buttons; drag and drop is
-not required. Advanced masking is off by default and has not been validated on Mac.
-Preferences are in `~/Library/Application Support/SplatVR`; project data stays in your project.
+The default build copies the prepared backend into the app. `--reference-local`
+keeps the older layout that points at the exact local Python and engine used to
+build it. The app does not download components when launched. Preferences are in
+`~/Library/Application Support/SplatVR`; project data stays in your project.
+
+Apple Silicon engines cannot be produced on an Intel Mac. Rebuild this preview
+on a native arm64 machine from the same source revision.
 
 ## Native acceptance before calling it a release
 
@@ -45,5 +49,3 @@ Preferences are in `~/Library/Application Support/SplatVR`; project data stays i
    survive. Check double-click launch after copying the app folder on the same Mac.
 5. For distribution, review all bundled licenses, pin actual macOS binaries, sign and
    notarize a self-contained DMG. This local build script does not distribute engine binaries.
-
-No macOS render, native package or hardware acceptance has been recorded yet.

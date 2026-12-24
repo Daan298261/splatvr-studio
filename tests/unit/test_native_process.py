@@ -210,8 +210,15 @@ def test_power_request_is_released_when_the_run_raises(tmp_path: Path) -> None:
 
 def test_power_request_is_a_noop_without_windows(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("splatvr_studio.native_process.os.name", "posix")
+    monkeypatch.setattr("splatvr_studio.native_process.sys.platform", "linux")
     with PowerRequest() as request:
         assert not request.acquired
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS caffeinate keep-awake")
+def test_macos_power_request_starts_caffeinate() -> None:
+    with PowerRequest() as request:
+        assert request.acquired
 
 
 def test_pause_without_checkpoint_stops_without_claiming_pause(tmp_path: Path) -> None:

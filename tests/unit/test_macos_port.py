@@ -49,14 +49,14 @@ def test_mac_engine_layout_uses_native_payload(
 
 
 @pytest.mark.parametrize("arch", ["arm64", "x86_64"])
-def test_mac_rejects_unverified_optional_backend(
+def test_mac_lists_windows_backends_and_fails_closed_without_cuda(
     recon: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arch: str
 ) -> None:
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(platform, "machine", lambda: arch)
-    assert recon.supported_backends() == ("ooosplat",)
+    assert recon.supported_backends() == tuple(recon.BACKENDS)
     request = recon.BackendRequest(tmp_path, tmp_path, 3.0, "fast")
-    with pytest.raises(ValueError, match="not validated on macOS"):
+    with pytest.raises(ValueError, match="NVIDIA CUDA GPU"):
         recon.run_backend("lingbot-map-v2", request)
 
 

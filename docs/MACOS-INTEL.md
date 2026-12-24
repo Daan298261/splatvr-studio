@@ -1,9 +1,10 @@
 # Intel macOS reconstruction preview
 
-An experimental native x86_64 route for macOS 15 or later. This does not install
-or translate the Apple Silicon release. Camera poses use CPU COLMAP, and Brush
+An experimental native x86_64 route for macOS 15 or later, built from the same
+source as the Apple Silicon preview. Camera poses use CPU COLMAP, and Brush
 must prove Gaussian training on a Metal GPU; a Metal device listing alone does
-not prove Brush compatibility. LingBot and Spirula are intentionally disabled.
+not prove Brush compatibility. LingBot-Map v1/v2 need an NVIDIA CUDA GPU and
+fail closed. Spirula runs only when a local `spirula` binary is present.
 
 ## Build locally
 
@@ -23,13 +24,11 @@ bash scripts/prepare-macos-intel-engine.sh \
 python3 -m venv .venv-mac-intel
 .venv-mac-intel/bin/python -m pip install numpy==2.4.6 pillow==13.0.0
 PYTHONPATH=src .venv-mac-intel/bin/python scripts/build-macos-app.py \
-  "$HOME/ooosplat-splatvr-intel" "$HOME/SplatVR-Intel-preview"
+  "$HOME/ooosplat-splatvr-intel" "$HOME/SplatVR-Intel-preview" --build-number 8
 open "$HOME/SplatVR-Intel-preview/SplatVR Studio.app"
 ```
 
-The preview references its installed local Python and native runtime. Keep those
-paths in place. The engine is not signed/notarized or bundled for redistribution.
-Build verification requires a genuine perspective reconstruction, followed
-separately by real 360° footage, offline preview and VR export tests. No native
-Vive or SteamVR operation is promised on macOS. This preview does not replace
-any Windows or Apple Silicon setup.
+The default build copies the prepared backend into the app. Keep a previous
+`.app` until the new one launches. No native Vive or SteamVR operation is
+promised on macOS. This preview does not replace any Windows setup; Apple
+Silicon uses [MACOS.md](MACOS.md) on an arm64 Mac.

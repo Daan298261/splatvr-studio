@@ -19,7 +19,7 @@ Turn overlapping photos, phone videos, or a stitched 360° clip of a **static sp
 ## Platforms and guides
 
 - **Windows x64:** [offline installer and requirements](docs/INSTALLER.md) · [desktop guide](docs/DESKTOP.md) · [CLI workflow](docs/LOCAL-WORKFLOW.md).
-- **macOS preview:** [Intel](https://github.com/Daan298261/splatvr-studio/blob/codex/macos-port/docs/MACOS-INTEL.md) · [Apple Silicon](https://github.com/Daan298261/splatvr-studio/blob/codex/macos-port/docs/MACOS.md). These are separate native previews with OOOSplat only; they are not production releases or native headset clients.
+- **macOS preview:** [Intel](docs/MACOS-INTEL.md) · [Apple Silicon](docs/MACOS.md). Both architectures share this source. They are local native previews, not production releases or native headset clients.
 - **Evidence:** [phone footage](docs/PHONE-POC.md) · [360° footage](docs/ERP-POC.md) · [scene package](docs/SCENE-PACKAGE.md) · [acceptance matrix and VR limits](docs/MVP-ACCEPTANCE.md).
 - **Development:** [architecture](docs/ARCHITECTURE.md) · [upstream audit](docs/UPSTREAM.md) · [progress](PROGRESS.md) · [backlog](BACKLOG.md).
 

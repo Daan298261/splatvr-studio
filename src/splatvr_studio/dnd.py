@@ -8,6 +8,8 @@ If neither loads, nothing is registered and the Browse buttons keep working.
 from __future__ import annotations
 
 import importlib.util
+import platform
+import sys
 import tkinter as tk
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -15,12 +17,22 @@ from pathlib import Path
 SOURCE_SUFFIXES = frozenset({".mp4", ".mov", ".jpg", ".jpeg", ".png"})
 
 
+def _tkdnd_builds() -> tuple[str, ...]:
+    if sys.platform == "darwin":
+        arch = "osx-arm64" if platform.machine() == "arm64" else "osx-x64"
+        return (arch, f"{arch}-tcl9")
+    return ("win-x64", "win-x64-tcl9")
+
+
 def tkdnd_folders() -> list[Path]:
     """Where tkdnd may be found, installed layout first."""
-    folders = [Path(__file__).resolve().parent.parent / "vendor" / "tkdnd"]
+    vendor = Path(__file__).resolve().parent.parent / "vendor" / "tkdnd"
+    folders = [vendor]
+    folders.extend(vendor / build for build in _tkdnd_builds())
     spec = importlib.util.find_spec("tkinterdnd2")
     for location in (spec.submodule_search_locations or []) if spec else []:
-        folders.append(Path(location) / "tkdnd" / "win-x64")
+        root = Path(location) / "tkdnd"
+        folders.extend(root / build for build in _tkdnd_builds())
     return folders
 
 

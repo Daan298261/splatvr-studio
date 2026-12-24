@@ -12,7 +12,9 @@ def local_path(path: Path) -> Path:
     candidate = Path(os.path.abspath(path.expanduser()))
     if candidate.drive.startswith(("\\", "//")) or (
         os.name == "nt"
-        and ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(candidate.anchor))
+        and ctypes.windll.kernel32.GetDriveTypeW(  # type: ignore[attr-defined]
+            ctypes.c_wchar_p(candidate.anchor)
+        )
         == _REMOTE_DRIVE
     ):
         raise ValueError("Use a local drive for video, project and engine files.")

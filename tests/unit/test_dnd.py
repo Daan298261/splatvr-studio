@@ -1,3 +1,4 @@
+import sys
 import tkinter
 from pathlib import Path
 
@@ -29,3 +30,5 @@ def test_enable_is_false_without_tkdnd(tmp_path: Path) -> None:
 def test_installed_layout_is_searched_first() -> None:
     folders = dnd.tkdnd_folders()
     assert folders[0].parts[-2:] == ("vendor", "tkdnd")
+    if sys.platform == "darwin":
+        assert any(folder.name.startswith("osx-") for folder in folders)

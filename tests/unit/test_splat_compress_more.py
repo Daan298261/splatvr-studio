@@ -10,6 +10,9 @@ import pytest
 from splatvr_studio import splat_compress as sc
 from tests.unit.test_splat_compress import _write_gaussian_ply
 
+# venv Pythons on macOS are symlinks; local_path refuses those.
+RUNTIME = Path(sys.executable).resolve()
+
 
 @pytest.fixture
 def canonical_scene(tmp_path: Path) -> Path:
@@ -43,7 +46,7 @@ def test_compressor_boundary_preserves_input_and_accepts_nonempty_output(
             canonical_scene,
             target,
             target_format,
-            node_exe=Path(sys.executable),
+            node_exe=RUNTIME,
             splat_transform=script,
             timeout=10,
         )
@@ -77,7 +80,7 @@ def test_failed_encoder_reports_process_status_or_missing_output(
             canonical_scene,
             tmp_path / "preview.spz",
             "spz",
-            node_exe=Path(sys.executable),
+            node_exe=RUNTIME,
             splat_transform=encoder,
             timeout=10,
         )
@@ -99,7 +102,7 @@ def test_compress_formats_have_bounded_default_execution(
             canonical_scene,
             target,
             target_format,
-            node_exe=Path(sys.executable),
+            node_exe=RUNTIME,
             splat_transform=cli,
         )
     assert run.call_args.kwargs["timeout"] == seconds
@@ -124,7 +127,7 @@ def test_preview_cleans_failed_partial_and_works_without_vram_telemetry(
     asset = sc.prepare_preview_asset(
         canonical_scene,
         tmp_path,
-        node_exe=Path(sys.executable),
+        node_exe=RUNTIME,
         splat_transform=cli,
         free_vram_probe=lambda: None,
         compressor=partial,
@@ -140,7 +143,7 @@ def test_preview_cleans_failed_partial_and_works_without_vram_telemetry(
 def test_local_runtime_overrides_and_missing_dependencies(
     canonical_scene: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    runtime = Path(sys.executable)
+    runtime = RUNTIME
     cli = tmp_path / "encoder.mjs"
     cli.touch()
     missing = tmp_path / "missing"

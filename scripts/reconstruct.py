@@ -1148,7 +1148,11 @@ HYBRID_REASON = (
 
 
 def _lingbot_status() -> str:
-    return lingbot.status()
+    return lingbot.platform_limit() or lingbot.status()
+
+
+def _lingbot_v2_status() -> str:
+    return lingbot_v2.platform_limit() or lingbot_v2.status()
 
 
 BACKENDS = {
@@ -1169,7 +1173,7 @@ BACKENDS = {
     "lingbot-map-v2": Backend(
         "LingBot-Map v2 (experimental) \u00b7 learned poses + Brush",
         _run_lingbot_v2,
-        lingbot_v2.status,
+        _lingbot_v2_status,
         lingbot_v2.LICENSE_NOTICE,
     ),
     spirula.ID: Backend(
@@ -1182,8 +1186,8 @@ BACKENDS = {
 
 
 def supported_backends() -> tuple[str, ...]:
-    """The first macOS release uses the native COLMAP/Brush route only."""
-    return (DEFAULT_BACKEND,) if _running_on_macos() else tuple(BACKENDS)
+    """Desktop and CLI share the same backend registry on Windows and macOS."""
+    return tuple(BACKENDS)
 
 
 def automatic_backend(
@@ -1198,10 +1202,10 @@ def automatic_backend(
         return DEFAULT_BACKEND, "OOOSplat selected because masking is enabled."
     if outputs == "cloud":
         return DEFAULT_BACKEND, "OOOSplat selected for point-cloud-only output."
-    if sys.platform != "win32" or spirula.status():
+    if spirula.status():
         return (
             DEFAULT_BACKEND,
-            "OOOSplat selected because the Windows Spirula trainer is unavailable.",
+            "OOOSplat selected because the local Spirula trainer is unavailable.",
         )
     return spirula.ID, "Spirulae selected for perspective splat training."
 
@@ -1218,7 +1222,11 @@ def run_backend(key: str, request: BackendRequest) -> Path:
     if backend is None:
         raise ValueError(f"Unknown reconstruction backend: {key}")
     if key not in supported_backends():
-        raise ValueError(f"{backend.label} is not validated on macOS. Choose OOOSplat.")
+        raise ValueError(f"Unknown reconstruction backend: {key}")
+    if key in {"lingbot-map", "lingbot-map-v2"}:
+        limit = lingbot.platform_limit() if key == "lingbot-map" else lingbot_v2.platform_limit()
+        if limit:
+            raise ValueError(limit)
     if request.outputs not in {"both", "splat", "cloud"} or (
         request.preview and request.outputs == "cloud"
     ):

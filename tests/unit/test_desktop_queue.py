@@ -63,6 +63,7 @@ def test_height_starts_at_165_and_the_first_result_shows_before_the_second_retur
 
     monkeypatch.setattr(desktop, "run_backend", fake_backend)
     monkeypatch.setattr(desktop.lingbot, "status", lambda *_args, **_kwargs: "")
+    monkeypatch.setattr(desktop.lingbot, "platform_limit", lambda: "")
     monkeypatch.setattr(
         desktop,
         "engine_tools",

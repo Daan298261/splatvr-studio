@@ -37,7 +37,7 @@ _ES_SYSTEM_REQUIRED = 0x00000001
 
 @lru_cache(maxsize=1)
 def _kernel32() -> Any:
-    dll = ctypes.WinDLL("kernel32", use_last_error=True)
+    dll = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
     dll.CreateJobObjectW.restype = ctypes.c_void_p
     dll.OpenProcess.restype = ctypes.c_void_p
     dll.SetThreadExecutionState.argtypes = [ctypes.c_uint32]
@@ -130,12 +130,13 @@ class StageTimeline:
 
 
 class PowerRequest:
-    """Keep Windows from sleeping while a reconstruction is active.
+    """Keep the machine from sleeping while a reconstruction is active.
 
-    Uses SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) on a
+    Windows uses SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) on a
     dedicated thread so the request is bound to a thread we own for the whole
-    run. The display may still turn off and the session may lock; processing
-    continues because the native work does not depend on the interactive desktop.
+    run. macOS starts a private `/usr/bin/caffeinate -i` child. The display may
+    still turn off and the session may lock; processing continues because the
+    native work does not depend on the interactive desktop.
     """
 
     def __init__(self, setter: Callable[[int], int] | None = None) -> None:
@@ -143,6 +144,7 @@ class PowerRequest:
         self._release = threading.Event()
         self._ready = threading.Event()
         self._thread: threading.Thread | None = None
+        self._caffeinate: subprocess.Popen[bytes] | None = None
         self.acquired = False
 
     def _default_setter(self) -> Callable[[int], int] | None:
@@ -157,19 +159,46 @@ class PowerRequest:
         self._release.wait()
         setter(_ES_CONTINUOUS)
 
+    def _start_caffeinate(self) -> None:
+        try:
+            self._caffeinate = subprocess.Popen(  # noqa: S603 - fixed local macOS helper
+                ["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            self._caffeinate = None
+            return
+        self.acquired = self._caffeinate.poll() is None
+
+    def _stop_caffeinate(self) -> None:
+        process = self._caffeinate
+        self._caffeinate = None
+        if process is None or process.poll() is not None:
+            return
+        process.terminate()
+        try:
+            process.wait(5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(5)
+
     def __enter__(self) -> PowerRequest:
         setter = self._setter or self._default_setter()
-        if setter is None:
+        if setter is not None:
+            self._thread = threading.Thread(target=self._hold, args=(setter,), daemon=True)
+            self._thread.start()
+            self._ready.wait(5)
             return self
-        self._thread = threading.Thread(target=self._hold, args=(setter,), daemon=True)
-        self._thread.start()
-        self._ready.wait(5)
+        if sys.platform == "darwin" and self._setter is None:
+            self._start_caffeinate()
         return self
 
     def __exit__(self, *_: object) -> None:
         self._release.set()
         if self._thread is not None:
             self._thread.join(5)
+        self._stop_caffeinate()
 
 
 class _IoCounters(ctypes.Structure):
@@ -401,7 +430,7 @@ def run_supervised(
             stdout=output,
             stderr=subprocess.STDOUT,
             start_new_session=process_group,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
         with _owned(process, process_group=process_group) as tree:
             last_activity = probe(tree)
