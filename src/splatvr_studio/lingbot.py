@@ -13,12 +13,16 @@ import os
 import shutil
 import sys
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from . import brush_checkpoints
+from .checkpoints import RESUMABLE as RESUMABLE_STATUSES
+from .checkpoints import SCHEMA_VERSION, attempts, save_attempt, utc_now
 from .local_files import local_path
 from .native_process import (
     DEFAULT_IDLE_LIMIT_S,
@@ -29,6 +33,7 @@ from .native_process import (
 )
 from .ply import PlyInfo, validate_ply
 from .preview_camera import lingbot_camera_centers
+from .reconstruction import file_sha256
 from .resources import free_vram_mib, vram_preflight_warning
 from .sharpness import keep_sharpest
 from .sources import (
@@ -661,6 +666,103 @@ def _file_sha256(path: Path) -> str:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+LINGBOT_BACKENDS = frozenset({"lingbot-map", "lingbot-map-v2"})
+FRAMES_MARKER = "frames.complete.json"
+
+
+def tool_hashes(tools: dict[str, Path]) -> dict[str, str]:
+    """SHA-256 of each existing engine tool, recorded with the attempt."""
+    result: dict[str, str] = {}
+    for name, path in sorted(tools.items()):
+        try:
+            if Path(path).is_file():
+                result[name] = file_sha256(Path(path))
+        except OSError:
+            continue
+    return result
+
+
+def _set_aside(path: Path) -> None:
+    """Move an incomplete intermediate aside; nothing is deleted."""
+    if not path.exists():
+        return
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    path.rename(path.with_name(f"{path.name}.incomplete-{stamp}"))
+
+
+def _frames_complete(work: Path) -> tuple[list[str], list[dict[str, object]]] | None:
+    try:
+        data = json.loads((work / FRAMES_MARKER).read_text("utf-8"))
+        names = [str(name) for name in data["names"]]
+        ranges = list(data["clipRanges"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    frames = work / "frames"
+    if len(names) < 2 or not all((frames / name).is_file() for name in names):
+        return None
+    return names, ranges
+
+
+def _inference_complete(work: Path) -> dict[str, Any] | None:
+    """The LingBot summary when the dataset was written completely (lingbot.json is last)."""
+    dataset = work / "dataset"
+    try:
+        summary = json.loads((work / "lingbot.json").read_text("utf-8"))
+        json.loads((dataset / "transforms.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(summary, dict) or not (dataset / "images").is_dir():
+        return None
+    try:
+        validate_ply(dataset / "points.ply", "sparse")
+    except (OSError, ValueError):
+        return None
+    return summary
+
+
+def resume_attempt(
+    project: Path, *, sources: Sequence[tuple[Path, str]], engines: dict[str, str] | None = None
+) -> tuple[dict[str, Any], tuple[str, ...]] | None:
+    """Newest unfinished LingBot attempt with every reason it cannot continue."""
+    rows = attempts(local_path(project))
+    if not rows or rows[0].get("status") not in RESUMABLE_STATUSES:
+        return None
+    row = rows[0]
+    if row.get("backend") not in LINGBOT_BACKENDS:
+        return None
+    problems: list[str] = []
+    if row.get("schemaVersion") != SCHEMA_VERSION:
+        problems.append("The checkpoint was written by an unsupported version.")
+    recorded = [tuple(item) for item in row.get("sources", [])]
+    if recorded != [(Path(src).name, digest) for src, digest in sources]:
+        problems.append("Source files changed since the checkpoint was saved.")
+    if engines is not None and row.get("engineBinarySha256") != engines:
+        problems.append("The reconstruction engine changed since the checkpoint was saved.")
+    work_root = Path(str(row.get("workRoot", "")))
+    if not work_root.is_absolute() or not (work_root / "work").is_dir():
+        problems.append("The LingBot-Map work folder is missing.")
+    return row, tuple(problems)
+
+
+def lingbot_training_checkpoint(attempt: dict[str, Any]) -> tuple[int, int] | None:
+    """Newest Brush checkpoint (step, total) kept for a LingBot attempt, if its plan matches."""
+    saved = attempt.get("brushPlan")
+    if not isinstance(saved, dict):
+        return None
+    staged = Path(str(attempt.get("workRoot", ""))) / "result.partial"
+    try:
+        manifest = json.loads(
+            (staged / brush_checkpoints.DIRECTORY / brush_checkpoints.MANIFEST).read_text("utf-8")
+        )
+        step, total = int(manifest["iteration"]), int(manifest["total"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    found = brush_checkpoints.latest(staged, str(manifest.get("fingerprint")), total)
+    if found is None or saved.get("total") != total:
+        return None
+    return step, total
+
+
 def run(
     project: Path,
     sources: Sequence[tuple[Path, str]],
@@ -688,8 +790,16 @@ def run(
     prepared_frames: Path | None = None,
     outputs: str = "both",
     idle_limit_s: float = DEFAULT_IDLE_LIMIT_S,
+    resume: bool = False,
+    engine_hashes: dict[str, str] | None = None,
 ) -> Path:
-    """Run LingBot-Map then Brush into runs/<id>/result; returns its result.json."""
+    """Run LingBot-Map then Brush into runs/<id>/result; returns its result.json.
+
+    Every attempt is recorded in checkpoints/manifest.json. resume=True continues
+    the newest stopped, paused, failed, hung or interrupted LingBot-Map attempt in its
+    own job folder: completed frame extraction and LingBot inference are reused, and
+    Brush training continues from its newest matching checkpoint.
+    """
     if outputs not in {"both", "cloud", "splat"} or (preview and outputs == "cloud"):
         raise ValueError("Choose an output. The HTML preview requires Gaussian splats.")
     inst = installation or Installation(home())
@@ -708,12 +818,69 @@ def run(
             raise FileNotFoundError("Build the offline viewer with npm run build:html-viewer.")
     control = control or RunControl()
     project = local_path(project)
-    job = project / "runs" / f"{job_prefix}-{uuid.uuid4().hex[:12]}"
+    source_rows = [[Path(src).name, digest] for src, digest in sources]
+    hashes = tool_hashes(tools) if engine_hashes is None else dict(engine_hashes)
+    resumed_from: dict[str, Any] | None = None
+    if resume:
+        candidate = resume_attempt(project, sources=sources, engines=hashes)
+        if candidate is None:
+            raise ValueError(
+                "This project has no stopped, paused or failed LingBot-Map run to resume."
+            )
+        resumed_from, problems = candidate
+        if problems:
+            raise ValueError("The saved checkpoint cannot be resumed: " + " ".join(problems))
+        saved = resumed_from.get("settings", {})
+        if saved.get("backend", resumed_from.get("backend")) != backend_name:
+            raise ValueError("The saved run used a different LingBot-Map version. Start a new run.")
+        fps, quality = float(saved["samplingFps"]), str(saved["quality"])
+        projection = str(saved["projection"])
+        outputs, preview = str(saved["requestedOutputs"]), bool(saved["preview"])
+        if preview and preview_upstream is None and upstream is not None:
+            preview_upstream = local_path(upstream)
+        job = Path(str(resumed_from["workRoot"]))
+    else:
+        job = project / "runs" / f"{job_prefix}-{uuid.uuid4().hex[:12]}"
     work, staged = job / "work", job / "result.partial"
     dataset = work / "dataset"
-    staged.mkdir(parents=True)
+    staged.mkdir(parents=True, exist_ok=resume)
     log = job / "native.log"
     log.touch()
+    attempt: dict[str, Any] = {
+        "schemaVersion": SCHEMA_VERSION,
+        "runId": (
+            job.name if resumed_from is None else f"{job.name}-resume-{uuid.uuid4().hex[:6]}"
+        ),
+        "backend": backend_name,
+        "status": "running",
+        "ownerPid": os.getpid(),
+        "startedAt": utc_now(),
+        "settings": {
+            "backend": backend_name,
+            "samplingFps": fps,
+            "quality": quality,
+            "projection": projection,
+            "requestedOutputs": outputs,
+            "preview": preview,
+        },
+        "sources": source_rows,
+        "engineBinarySha256": hashes,
+        "workRoot": str(job),
+        "nativeLog": f"runs/{job.name}/native.log",
+        "resumedFrom": resumed_from["runId"] if resumed_from else None,
+    }
+    if resumed_from is not None and "brushPlan" in resumed_from:
+        attempt["brushPlan"] = resumed_from["brushPlan"]
+    save_attempt(project, attempt)
+    if resumed_from is not None:
+        resumed_from.update(status="resumed", resumedBy=attempt["runId"])
+        save_attempt(project, resumed_from)
+
+    def finish(status: str) -> None:
+        attempt.update(status=status, endedAt=utc_now())
+        attempt.pop("ownerPid", None)
+        save_attempt(project, attempt)
+
     if on_log is not None:
         on_log(log)
     env = offline_env()
@@ -747,170 +914,256 @@ def run(
         if outcome != "completed":
             raise ValueError(f"A LingBot-Map step failed ({Path(command[0]).name}). Log: {log}")
 
-    started = datetime.now(UTC)
-    work.mkdir(parents=True, exist_ok=True)
-    warning = (
-        vram_warning_probe()
-        if vram_warning_probe is not None
-        else vram_preflight_warning(low_free_mib=MIN_RECOMMENDED_VRAM_MIB)
-    )
-    if warning:
-        with log.open("a", encoding="utf-8") as stream:
-            stream.write(f"Preflight warning: {warning}\n")
-    note(2, "ExtractingFrames", "Extracting frames for LingBot-Map")
-    if prepared_frames is not None and any(local_path(prepared_frames).iterdir()):
-        names, clip_ranges = _adopt_frames(local_path(prepared_frames), work / "frames")
-    else:
-        names, clip_ranges = stage_sources_frames(
-            sources,
-            work / "frames",
-            fps,
-            tools["ffmpeg"],
-            step,
-            ffprobe=tools.get("ffprobe"),
-            quality=quality,
-            project=project if project_uses_references(project) else None,
+    if resume and (job / "result" / "result.json").is_file():
+        # The previous attempt published its result but ended before recording completion.
+        finish("completed")
+        return job / "result" / "result.json"
+
+    def execute() -> Path:
+        started = datetime.now(UTC)
+        work.mkdir(parents=True, exist_ok=True)
+        warning = (
+            vram_warning_probe()
+            if vram_warning_probe is not None
+            else vram_preflight_warning(low_free_mib=MIN_RECOMMENDED_VRAM_MIB)
         )
-    note(15, "Reconstructing", f"LingBot-Map is estimating {len(names)} camera poses")
-    step(infer_command(inst, scripts / infer_script, package, work / "frames", dataset))
-    summary = json.loads((work / "lingbot.json").read_text("utf-8"))
-    if len(sources) > 1:
-        transforms_path = dataset / "transforms.json"
-        if transforms_path.is_file():
-            doc = json.loads(transforms_path.read_text("utf-8"))
-            if isinstance(doc, dict):
-                doc["clipRanges"] = clip_ranges
-                transforms_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-    scene_info = None
-    if outputs != "cloud":
-        available_vram = vram_mib_probe()
-        note(35, "TrainingSplats", "Training Gaussian splats with Brush from LingBot-Map poses")
-        step(
-            brush_command(
-                tools["brush"], dataset, staged, quality, available_vram_mib=available_vram
+        if warning:
+            with log.open("a", encoding="utf-8") as stream:
+                stream.write(f"Preflight warning: {warning}\n")
+        kept_frames = _frames_complete(work) if resume else None
+        note(2, "ExtractingFrames", "Extracting frames for LingBot-Map")
+        if kept_frames is not None:
+            names, clip_ranges = kept_frames
+            note(2, "ExtractingFrames", f"Reusing {len(names)} frames from the interrupted run")
+        else:
+            if resume:
+                # Frame staging creates work/frames itself; keep an incomplete extraction aside.
+                _set_aside(work / "frames")
+            if prepared_frames is not None and any(local_path(prepared_frames).iterdir()):
+                names, clip_ranges = _adopt_frames(local_path(prepared_frames), work / "frames")
+            else:
+                names, clip_ranges = stage_sources_frames(
+                    sources,
+                    work / "frames",
+                    fps,
+                    tools["ffmpeg"],
+                    step,
+                    ffprobe=tools.get("ffprobe"),
+                    quality=quality,
+                    project=project if project_uses_references(project) else None,
+                )
+        if kept_frames is None:
+            (work / FRAMES_MARKER).write_text(
+                json.dumps({"names": names, "clipRanges": clip_ranges}, indent=2) + "\n",
+                encoding="utf-8",
             )
-        )
-        scene_info = validate_ply(staged / "scene.ply", "gaussian")
-    note(97, "Exporting", "Validating exports")
-
-    def entry(path: str, kind: str, info: PlyInfo) -> dict[str, object]:
-        return {
-            "path": path,
-            "format": kind,
-            "vertices": info.vertices,
-            "sha256": info.sha256,
-            "minimum": list(info.minimum),
-            "maximum": list(info.maximum),
-        }
-
-    exports: dict[str, object] = {
-        "schemaVersion": 1,
-        "backend": backend_name,
-        "coordinateFrame": {"world": coordinate_world, "scale": "arbitrary"},
-    }
-    poses_src = dataset / "transforms.json"
-    if not poses_src.is_file():
-        raise ValueError("Missing LingBot transforms.json")
-    expected_cameras = summary.get("cameras") if isinstance(summary, dict) else None
-    if (
-        isinstance(expected_cameras, bool)
-        or not isinstance(expected_cameras, int)
-        or expected_cameras < 1
-    ):
-        raise ValueError("Invalid LingBot summary cameras count")
-    poses_sha_before = _file_sha256(poses_src)
-    poses_dst = staged / "transforms.json"
-    shutil.copyfile(local_path(poses_src), local_path(poses_dst))
-    poses_sha = _file_sha256(poses_dst)
-    if poses_sha != poses_sha_before:
-        raise ValueError("Staged transforms.json SHA-256 mismatch")
-    centers = list(lingbot_camera_centers(staged) or ())
-    if len(centers) != expected_cameras or any(
-        len(c) != 3 or not all(not isinstance(v, bool) and math.isfinite(v) for v in c)
-        for c in centers
-    ):
-        raise ValueError("Invalid or non-finite LingBot camera poses")
-    exports["cameraPoses"] = {
-        "path": "transforms.json",
-        "format": "nerfstudio-transforms",
-        "sha256": poses_sha,
-        "world": coordinate_world,
-        "count": len(centers),
-    }
-    if scene_info is not None:
-        exports["scene"] = entry("scene.ply", "gaussian-ply", scene_info)
-    points_info = validate_ply(dataset / "points.ply", "sparse")
-    if outputs != "splat":
-        _link_or_copy(dataset / "points.ply", staged / "points_predicted.ply")
-        exports["points"] = entry("points_predicted.ply", "lingbot-predicted-rgb-ply", points_info)
-    if preview_upstream is not None and scene_info is not None:
-        note(98, "Exporting", "Building offline HTML preview with LingBot-Map minimap")
-        python = Path(sys.executable)
-        if python.name.lower() == "pythonw.exe":
-            python = python.with_name("python.exe")
-        preview_path = staged / "preview.html"
-        preview_cmd = [
-            str(python),
-            "-B",
-            str(scripts / "build-poc-preview.py"),
-            str(preview_upstream),
-            str(staged / "scene.ply"),
-            str(dataset),
-            str(preview_path),
-            "--lingbot-dataset",
-            "--splat-count",
-            str(scene_info.vertices),
-        ]
-        if quality == "ultra":
-            preview_cmd.extend(["--preview-format", "detail"])
+        kept_summary = _inference_complete(work) if resume else None
+        if kept_summary is not None:
+            summary = kept_summary
+            note(
+                15,
+                "Reconstructing",
+                "Reusing the LingBot-Map poses and points from the interrupted run",
+            )
+        else:
+            if resume:
+                # Inference creates dataset/images itself, so a partial dataset must move aside.
+                _set_aside(dataset)
+                _set_aside(work / "lingbot.json")
+            note(15, "Reconstructing", f"LingBot-Map is estimating {len(names)} camera poses")
+            step(infer_command(inst, scripts / infer_script, package, work / "frames", dataset))
+            summary = json.loads((work / "lingbot.json").read_text("utf-8"))
         if len(sources) > 1:
-            preview_cmd.extend(f"--clip-name={local_path(src).name}" for src, _ in sources)
-        step(preview_cmd)
-        exports["preview"] = {
-            "path": preview_path.name,
-            "format": "offline-html",
-            "sha256": _file_sha256(preview_path),
-        }
-    report: dict[str, object] = {
-        "schemaVersion": 1,
-        "backend": backend_name,
-        "completedAt": datetime.now(UTC).isoformat(),
-        **(
-            {"sourceSha256": sources[0][1]}
-            if len(sources) == 1
-            else {
-                "sources": [
-                    {"clip": local_path(src).name, "sha256": digest} for src, digest in sources
-                ],
-                "clipRanges": clip_ranges,
+            transforms_path = dataset / "transforms.json"
+            if transforms_path.is_file():
+                doc = json.loads(transforms_path.read_text("utf-8"))
+                if isinstance(doc, dict):
+                    doc["clipRanges"] = clip_ranges
+                    transforms_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        scene_info = None
+        if outputs != "cloud":
+            available_vram = vram_mib_probe()
+            total_steps = QUALITY_PRESETS[quality].total_steps
+            base_command = brush_checkpoints.with_checkpoints(
+                brush_command(
+                    tools["brush"], dataset, staged, quality, available_vram_mib=available_vram
+                ),
+                total_steps,
+            )
+            plan = brush_checkpoints.fingerprint(base_command, dataset)
+            attempt["brushPlan"] = {"fingerprint": plan, "total": total_steps}
+            save_attempt(project, attempt)
+            if resume and brush_checkpoints.training_complete(staged, plan, total_steps):
+                note(
+                    35,
+                    "TrainingSplats",
+                    "Reusing the completed Brush training from the interrupted run",
+                )
+            else:
+                command = base_command
+                checkpoint = brush_checkpoints.latest(staged, plan, total_steps) if resume else None
+                if checkpoint is not None:
+                    start, checkpoint_path = checkpoint
+                    shadow = brush_checkpoints.resume_dataset(staged, dataset, checkpoint_path)
+                    command = brush_checkpoints.resume_args(
+                        base_command, start, total_steps, shadow
+                    )
+                    note(
+                        35,
+                        "TrainingSplats",
+                        f"Continuing Brush training from checkpoint at step {start}/{total_steps}",
+                    )
+                else:
+                    note(
+                        35,
+                        "TrainingSplats",
+                        "Training Gaussian splats with Brush from LingBot-Map poses",
+                    )
+                offset = log.stat().st_size if log.exists() else 0
+                watcher = brush_checkpoints.ExportWatcher(
+                    log, staged, plan, total_steps, offset=offset
+                )
+                watcher.start()
+                try:
+                    step(command)
+                finally:
+                    watcher.stop()
+            scene_info = validate_ply(staged / "scene.ply", "gaussian")
+        note(97, "Exporting", "Validating exports")
+
+        def entry(path: str, kind: str, info: PlyInfo) -> dict[str, object]:
+            return {
+                "path": path,
+                "format": kind,
+                "vertices": info.vertices,
+                "sha256": info.sha256,
+                "minimum": list(info.minimum),
+                "maximum": list(info.maximum),
             }
-        ),
-        "requestedOutputs": outputs,
-        "quality": quality,
-        "projection": projection,
-        "samplingFps": fps,
-        "lingbot": {
-            "sourceCommit": SOURCE_COMMIT,
-            "modelRevision": MODEL_REVISION,
-            "checkpointSha256": CHECKPOINT_SHA256,
-            **summary,
-        },
-        "candidateViews": len(names),
-        "registeredViews": int(summary.get("cameras", 0)),
-        "registrationRatio": int(summary.get("cameras", 0)) / len(names),
-        # Learned poses carry no SfM track evidence (ADR 0003): always inspect the scene.
-        "coverageNeedsReview": True,
-        "exports": "exports.json",
-        "nativeLog": "../native.log",
-        "supervision": {"elapsedSeconds": round((datetime.now(UTC) - started).total_seconds(), 1)},
-    }
-    if "preview" in exports:
-        report["preview"] = "preview.html"
-    (staged / "exports.json").write_text(json.dumps(exports, indent=2) + "\n", encoding="utf-8")
-    (staged / "result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    staged.rename(job / "result")
-    note(100, "Exporting", "LingBot-Map export complete")
-    return job / "result" / "result.json"
+
+        exports: dict[str, object] = {
+            "schemaVersion": 1,
+            "backend": backend_name,
+            "coordinateFrame": {"world": coordinate_world, "scale": "arbitrary"},
+        }
+        poses_src = dataset / "transforms.json"
+        if not poses_src.is_file():
+            raise ValueError("Missing LingBot transforms.json")
+        expected_cameras = summary.get("cameras") if isinstance(summary, dict) else None
+        if (
+            isinstance(expected_cameras, bool)
+            or not isinstance(expected_cameras, int)
+            or expected_cameras < 1
+        ):
+            raise ValueError("Invalid LingBot summary cameras count")
+        poses_sha_before = _file_sha256(poses_src)
+        poses_dst = staged / "transforms.json"
+        shutil.copyfile(local_path(poses_src), local_path(poses_dst))
+        poses_sha = _file_sha256(poses_dst)
+        if poses_sha != poses_sha_before:
+            raise ValueError("Staged transforms.json SHA-256 mismatch")
+        centers = list(lingbot_camera_centers(staged) or ())
+        if len(centers) != expected_cameras or any(
+            len(c) != 3 or not all(not isinstance(v, bool) and math.isfinite(v) for v in c)
+            for c in centers
+        ):
+            raise ValueError("Invalid or non-finite LingBot camera poses")
+        exports["cameraPoses"] = {
+            "path": "transforms.json",
+            "format": "nerfstudio-transforms",
+            "sha256": poses_sha,
+            "world": coordinate_world,
+            "count": len(centers),
+        }
+        if scene_info is not None:
+            exports["scene"] = entry("scene.ply", "gaussian-ply", scene_info)
+        points_info = validate_ply(dataset / "points.ply", "sparse")
+        if outputs != "splat":
+            _link_or_copy(dataset / "points.ply", staged / "points_predicted.ply")
+            exports["points"] = entry(
+                "points_predicted.ply", "lingbot-predicted-rgb-ply", points_info
+            )
+        if preview_upstream is not None and scene_info is not None:
+            note(98, "Exporting", "Building offline HTML preview with LingBot-Map minimap")
+            python = Path(sys.executable)
+            if python.name.lower() == "pythonw.exe":
+                python = python.with_name("python.exe")
+            preview_path = staged / "preview.html"
+            preview_cmd = [
+                str(python),
+                "-B",
+                str(scripts / "build-poc-preview.py"),
+                str(preview_upstream),
+                str(staged / "scene.ply"),
+                str(dataset),
+                str(preview_path),
+                "--lingbot-dataset",
+                "--splat-count",
+                str(scene_info.vertices),
+            ]
+            if quality == "ultra":
+                preview_cmd.extend(["--preview-format", "detail"])
+            if len(sources) > 1:
+                preview_cmd.extend(f"--clip-name={local_path(src).name}" for src, _ in sources)
+            step(preview_cmd)
+            exports["preview"] = {
+                "path": preview_path.name,
+                "format": "offline-html",
+                "sha256": _file_sha256(preview_path),
+            }
+        report: dict[str, object] = {
+            "schemaVersion": 1,
+            "backend": backend_name,
+            "completedAt": datetime.now(UTC).isoformat(),
+            **(
+                {"sourceSha256": sources[0][1]}
+                if len(sources) == 1
+                else {
+                    "sources": [
+                        {"clip": local_path(src).name, "sha256": digest} for src, digest in sources
+                    ],
+                    "clipRanges": clip_ranges,
+                }
+            ),
+            "requestedOutputs": outputs,
+            "quality": quality,
+            "projection": projection,
+            "samplingFps": fps,
+            "lingbot": {
+                "sourceCommit": SOURCE_COMMIT,
+                "modelRevision": MODEL_REVISION,
+                "checkpointSha256": CHECKPOINT_SHA256,
+                **summary,
+            },
+            "candidateViews": len(names),
+            "registeredViews": int(summary.get("cameras", 0)),
+            "registrationRatio": int(summary.get("cameras", 0)) / len(names),
+            # Learned poses carry no SfM track evidence (ADR 0003): always inspect the scene.
+            "coverageNeedsReview": True,
+            "exports": "exports.json",
+            "nativeLog": "../native.log",
+            "supervision": {
+                "elapsedSeconds": round((datetime.now(UTC) - started).total_seconds(), 1)
+            },
+        }
+        if "preview" in exports:
+            report["preview"] = "preview.html"
+        (staged / "exports.json").write_text(json.dumps(exports, indent=2) + "\n", encoding="utf-8")
+        (staged / "result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        brush_checkpoints.clear(staged)
+        staged.rename(job / "result")
+        note(100, "Exporting", "LingBot-Map export complete")
+        finish("completed")
+        return job / "result" / "result.json"
+
+    try:
+        return execute()
+    except LingBotInterrupted as interrupted:
+        finish(interrupted.status)
+        raise
+    except BaseException:
+        finish("failed")
+        raise
 
 
 class LingBotInterrupted(ValueError):
