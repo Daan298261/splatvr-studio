@@ -28,6 +28,7 @@ from uuid import uuid4
 from splatvr_studio import lingbot, lingbot_v2, spirula
 from splatvr_studio.checkpoints import (
     SCHEMA_VERSION,
+    attempts,
     durable_work_root,
     native_task,
     resume_candidate,
@@ -226,6 +227,17 @@ class ContinueCheck:
 def _continue_check(
     project: Path, source_rows: list[list[str]], binaries: dict[str, str], cli: Path
 ) -> ContinueCheck | None:
+    rows = attempts(project)
+    if rows and rows[0].get("backend") in lingbot.LINGBOT_BACKENDS:
+        checked = lingbot.resume_attempt(
+            project, sources=[(Path(a), b) for a, b in source_rows], engines=binaries
+        )
+        if checked is None:
+            return None
+        attempt, lingbot_problems = checked
+        return ContinueCheck(
+            attempt, lingbot_problems, lingbot.lingbot_training_checkpoint(attempt)
+        )
     candidate = resume_candidate(
         project, sources=[(a, b) for a, b in source_rows], engines=binaries
     )
@@ -580,6 +592,40 @@ def reconstruct(
     source_rows = [[source.name, digest] for source, digest in sources]
     resumed_from = None
     if resume:
+        newest = attempts(project)
+        if newest and newest[0].get("backend") in lingbot.LINGBOT_BACKENDS:
+            check = _continue_check(project, source_rows, binaries, cli)
+            if check is None:
+                raise ValueError("This project has no stopped, paused or failed run to resume.")
+            if not check.can_continue:
+                raise ValueError(
+                    "The saved checkpoint cannot be resumed: " + " ".join(check.problems)
+                )
+            backend = str(newest[0].get("backend"))
+            v2 = backend == lingbot_v2.BACKEND
+            return lingbot.run(
+                project,
+                sources,
+                tools,
+                fps,
+                quality,
+                projection=projection,
+                preview=preview,
+                upstream=upstream,
+                scripts=Path(__file__).resolve().parent,
+                package=Path(lingbot.__file__).resolve().parents[1],
+                on_log=on_log,
+                control=control,
+                idle_limit_s=idle_limit_s,
+                resume=True,
+                engine_hashes=binaries,
+                installation=lingbot_v2.installation() if v2 else None,
+                backend_name=backend,
+                coordinate_world=lingbot_v2.COORDINATES if v2 else lingbot.COORDINATES,
+                job_prefix="lingbot-v2" if v2 else "lingbot",
+                infer_script="lingbot_v2_infer.py" if v2 else "lingbot_infer.py",
+                status_check=lingbot_v2.status if v2 else None,
+            )
         check = _continue_check(project, source_rows, binaries, cli)
         if check is None:
             raise ValueError("This project has no stopped, paused or failed run to resume.")
@@ -1100,8 +1146,6 @@ def _run_spirula(request: BackendRequest) -> Path:
 
 
 def _run_lingbot(request: BackendRequest, *, v2: bool = False) -> Path:
-    if request.resume:
-        raise ValueError("LingBot-Map cannot resume. Start a new run.")
     if request.mask_settings and request.mask_settings.mode.active:
         raise ValueError("Masking is not supported with LingBot-Map.")
     if request.max_total_frames is not None or not request.auto_budget:
@@ -1124,6 +1168,7 @@ def _run_lingbot(request: BackendRequest, *, v2: bool = False) -> Path:
         outputs=request.outputs,
         idle_limit_s=request.idle_limit_s,
         prepared_frames=request.prepared_frames,
+        resume=request.resume,
         installation=lingbot_v2.installation() if v2 else None,
         backend_name=lingbot_v2.BACKEND if v2 else "lingbot-map",
         coordinate_world=lingbot_v2.COORDINATES if v2 else lingbot.COORDINATES,

@@ -1,5 +1,13 @@
 # Phase 0 progress and handoff
 
+## LingBot-Map resume (2026-12-27)
+
+LingBot-Map v1 and v2 runs are now recorded in checkpoints/manifest.json, and --resume or the desktop Continue run continues the newest unfinished LingBot run in its own job folder. Completed frame extraction and completed LingBot inference are reused. Brush exports every 20% of steps and keeps the newest complete intermediate export, so training continues from that checkpoint with --start-iter and the continued learning-rate schedule ([ADR 0018](docs/adr/0018-lingbot-resume.md)). Thirteen unit tests cover the interval rule, checkpoint binding, resume arguments (including keeping the Brush executable first), checkpoint resume, retraining without a checkpoint, partial-inference set-aside, changed sources, a missing work folder, watcher edge cases and reuse of completed training.
+
+Live VRPC check on a copy of the kort project (LingBot-Map v1, Quick, 3 fps, RTX 5070 Ti): the run was stopped during Brush training after the step-3200 export. --resume reused 59 frames and the saved poses, logged start_iter=3200, and finished in 43 s with exit 0: 59/59 views, 518,261 Gaussian splats and 50,000 predicted points, both PLYs validated. An earlier resume attempt exposed that --start-iter was placed before the Brush executable; the regression test now checks the executable stays first.
+
+LingBot inference stopped mid-way still restarts inference. Restart from a chosen stage remains open.
+
 ## macOS Windows-parity preview
 
 Intel and Apple Silicon share this source on `feat/macos-windows-parity`. The Intel app was rebuilt as build 8 from the existing local x86_64 engines and installed over `/Applications/SplatVR Studio.app`; the previous build 7 remains at `/Applications/SplatVR Studio build7 backup.app`. The bundled launcher starts Tk and the COLMAP/Brush/FFmpeg health check. Live Mac counters reported CPU, RAM and free disk. Drag-and-drop loads the pinned tkinterdnd2 0.7.0 Intel tkdnd build. Keep-awake starts `/usr/bin/caffeinate`. Recent projects use `~/Library/Application Support/SplatVR`.
